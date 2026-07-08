@@ -1,0 +1,291 @@
+you are restricted to D:\sql-chat-app folder only. 
+never go outside this directory. 
+never delete any files without asking me first.
+
+---
+
+# QueryFloor — Full Project Documentation
+
+The content below is the complete, current project documentation (kept in sync with `PROJECT_DOCUMENTATION.md` — that file has the same content in a form meant for humans/READMEs; this copy exists so it's automatically loaded into context every session).
+
+**Text-to-SQL SaaS for insurance/healthcare enterprise clients**
+Backend: FastAPI (Python) · Frontend: React + Vite
+
+---
+
+## 1. What this software does
+
+A user asks a question in plain English/Hinglish (e.g. *"TPA ka naam batao is claim ke against"*). The system:
+
+1. Looks up the connected database's schema
+2. Resolves business terms and finds relevant tables/relationships
+3. Sends everything to an LLM (Groq) to generate a SQL `SELECT` statement
+4. Validates the SQL is safe (read-only, no dangerous keywords)
+5. Executes it against the customer's database (via a role-restricted connection)
+6. Returns results + a plain-language summary
+
+This app's multi-tenancy model is **many users within one deployment**, isolated by role/access-rules — not separate customer organizations sharing one deployment. Each customer connects their own database(s) (`connections` table); access within that deployment is controlled per-user-group via row/column-level rules.
+
+---
+
+## 2. Architecture — the query pipeline
+
+```
+User Question
+     ↓
+Schema Fetcher          (app/schema_fetcher.py)     — reads live DB structure
+     ↓
+Relationship Analyzer    (app/relationship_analyzer.py) — naming-convention join detection
+     ↓
+Business Glossary        (app/glossary.py + glossary_generator.py) — domain term → table/column
+     ↓
+Semantic Layer           (app/semantic_layer.py)    — table purposes + combines everything above
+     ↓
+Prompt Builder           (app/prompt_builder.py)    — assembles final LLM messages
+     ↓
+LLM (Groq)                (app/sql_generator.py)     — generates SQL
+     ↓
+SQL Validator             (app/sql_validator.py)     — blocks anything but SELECT
+     ↓
+Query Executor            (app/query_executor.py)    — runs it, with timeout protection
+     ↓
+Result + Summary
+```
+
+**Key design principle**: every LLM-assisted step (Relationship Analyzer, Business Glossary Generator, Semantic Layer) produces *suggestions only*. Nothing reaches a real query until an admin reviews and confirms it in the UI. This prevents an LLM hallucination from silently corrupting how the system understands the customer's data.
+
+---
+
+## 3. Backend modules (`backend/app/`)
+
+| File | Responsibility |
+|---|---|
+| `main.py` | All API routes, request handling, orchestrates the full query pipeline. Also: request-audit logging middleware and the global unhandled-exception handler |
+| `models.py` | SQLAlchemy ORM models (see §5) + self-migrating `init_db()` |
+| `config.py` | All environment-driven settings, with production safety checks and hard-clamped query-timeout ceiling |
+| `auth.py` | Password hashing, JWT creation/validation, API key hashing/lookup — `get_current_user` accepts EITHER a JWT bearer token OR an `X-API-Key` header |
+| `input_sanitizer.py` | Identifier validation (table/column names that get concatenated into raw SQL) + free-text control-character stripping (chat questions, names) |
+| `security.py` | Encrypts/decrypts customer DB passwords (Fernet) |
+| `db_connector.py` | Builds SQLAlchemy engines for customer DBs (Postgres/MySQL/MSSQL/SQLite); caches one pooled engine per connection_id (`get_cached_engine`) instead of opening a fresh pool every request |
+| `schema_fetcher.py` | Reads table/column/FK metadata from a customer DB; naive keyword-based table relevance scoring |
+| `relationship_analyzer.py` | Detects likely joins via column-naming convention where no FK constraint exists |
+| `glossary.py` | Matches business terms in a question against confirmed glossary entries |
+| `glossary_generator.py` | LLM-assisted auto-suggestion of glossary terms from schema |
+| `semantic_layer.py` | LLM-assisted table-purpose descriptions; combines schema+relationships+glossary into one context block |
+| `prompt_builder.py` | Assembles the final system+user messages sent to the LLM |
+| `sql_generator.py` | Calls Groq to generate SQL from the assembled prompt |
+| `sql_validator.py` | SELECT-only enforcement, blocked-keyword check, row-limit enforcement, aggregate/WHERE detection |
+| `query_executor.py` | Executes validated SQL with dialect-specific + universal timeout protection (hard-capped at 30s) |
+| `cache_manager.py` | Caches repeated identical queries |
+| `access_rules.py` | Row/column-level access rules per user group |
+| `capabilities.py` | Role-level feature gating (e.g. can this group run aggregate queries?) |
+| `rate_limiter.py` | Per-user query rate limiting + IP-based login brute-force protection (in-memory or Redis) |
+| `logging_config.py` | Structured JSON logging |
+
+---
+
+## 4. Frontend (`src/`)
+
+- **`api.js`** — single source of truth for all backend API calls. On any `401` response it clears the stored session AND dispatches a `window` `auth:expired` event, so an expired/invalidated token drops the user back to the login screen immediately instead of leaving a stale chat UI on screen.
+- **`App.jsx`** — main React app: chat interface + full Admin panel (Connections, Access Rules, Capabilities, Users, Relationship Analyzer, Business Glossary, Semantic Layer, SQL Prompt editor, Audit Log). Listens for `auth:expired` and shows "Your session expired — please log in again." on the login screen. Every query result with rows has a **Download CSV** button (client-side, from the already-fetched/already-access-controlled result — no extra backend round trip). Signup always requests `group: "admin"`; the backend only ever actually grants it to the very first account on a fresh deployment (see §6), so this is what lets a brand-new deployment's first admin be created through the product UI at all, instead of requiring a raw API call or `promote_admin.py`.
+- Interactive elements carry `data-testid` attributes (login form, nav, chat input/send, connection form, user menu/logout, CSV export button) for the Playwright e2e suite in `e2e/` (see §9).
+
+Config: `VITE_API_URL` in the frontend's `.env` points to the backend.
+
+---
+
+## 5. Database schema (app's own metadata DB — SQLite by default)
+
+This is **not** the customer's data — it's QueryFloor's own operational database.
+
+| Table | Purpose |
+|---|---|
+| `users` | Login accounts, group (role) membership, `is_active` (admin-disable flag — checked on every request, not just at login) |
+| `api_keys` | Long-lived enterprise-integration credentials (`X-API-Key` header, alternative to a JWT). Only a SHA-256 hash is stored; the plaintext key is shown exactly once, at creation |
+| `connections` | Saved customer DB connections (password stored encrypted) |
+| `access_rules` | Row/column visibility rules per group per connection |
+| `role_capabilities` / `user_capability_overrides` | Feature-level permission gating |
+| `user_identity_map` | Maps a QueryFloor user to their identity in the customer's own data (for "my own records" style rules) |
+| `chat_sessions` / `queries` (QueryLog) | Chat history + full audit trail (question, generated SQL, tokens used, status) |
+| `query_cache` | Cached results for repeated identical queries |
+| `app_settings` | Key-value store — currently used for the admin-editable SQL system prompt |
+| `business_glossary_terms` | Domain term → table/column mappings (status: suggested/confirmed/rejected) |
+| `inferred_relationships` | Naming-convention-detected joins (status: suggested/confirmed/rejected) |
+| `table_descriptions` | Business-purpose description per table (status: suggested/confirmed/rejected) |
+
+`init_db()` in `models.py` is **self-migrating**: it auto-adds new columns to existing tables on startup (tested against a simulated pre-migration DB — existing data is preserved).
+
+---
+
+## 6. Security measures
+
+| Measure | Detail |
+|---|---|
+| Password hashing | bcrypt |
+| Customer DB passwords | Encrypted at rest (Fernet), decrypted only in-memory when connecting |
+| JWT session tokens | Signed with `JWT_SECRET_KEY` |
+| API key auth | `X-API-Key` header, alternative to a JWT for enterprise server-to-server integrations. `get_current_user` accepts either. Only a SHA-256 hash is stored (`app/auth.py`); revoking sets a flag, doesn't delete the row (audit trail preserved) |
+| Account disable | Admins can set `is_active=False` on a user (`PATCH /users/{id}/status`) — checked on **every** authenticated request (both JWT and API key paths), not just at login, so a disabled account's existing token stops working immediately |
+| Production key enforcement | App **refuses to start** under `ENV=production` if `JWT_SECRET_KEY`/`ENCRYPTION_KEY` are missing — no silent insecure fallback |
+| Signup privilege escalation | Only the very first account (empty `users` table) can become admin via signup; every account after that is forced to `"user"` regardless of what the request asks for. The frontend always *requests* `group: "admin"` on signup — safe, because the backend is what actually enforces the one-time-only rule |
+| Login brute-force | IP-based rate limiting (5/min, 20/hour by default) on `/auth/login` and `/auth/signup` |
+| Query rate limiting | Per-user (10/min, 300/day by default) on `/chat/query` — protects LLM cost and customer DB load. Redis-backed (`REDIS_URL`) when set, so the limit is correctly shared across multiple uvicorn workers/instances instead of being multiplied by worker count; falls back to in-memory automatically when unset |
+| Input sanitization | `app/input_sanitizer.py` — free-text fields (chat question, names) have control characters stripped and length-bounded (`ChatQueryIn.question` capped at 2000 chars); admin-supplied identifiers that get concatenated directly into raw SQL (`AccessRuleIn`/`IdentityMapIn` table/column/owner-column names, used by `access_rules.py`'s row-level-filter rewriting) are validated against a plain alphanumeric/underscore pattern, rejecting anything injection-shaped |
+| IDOR protection | Chat sessions, chat history, and query feedback are all scoped to `current_user.id` at the query-filter level (never just checked after fetching by raw id) — covered by `backend/tests/test_idor.py` |
+| SQL injection / destructive queries | Multi-layer: LLM only ever shown a read-only framing → `sql_validator.py` blocks non-SELECT and blocked keywords → query runs through a read-only DB role |
+| CORS | Configurable via `FRONTEND_URLS`, not hardcoded to localhost |
+| Query timeout | Real server-side cancellation on Postgres/MySQL; universal wall-clock cutoff as a fallback for any DB dialect (including MSSQL). **Hard-capped at 30s** regardless of `.env` values — `QUERY_TIMEOUT_SECONDS` and `QUERY_HARD_TIMEOUT_SECONDS` are both clamped in `config.py`, and `query_executor.py` clamps again defensively — no query can hold a customer-DB connection open longer than that even with a misconfigured `.env` |
+| Audit trail | Every request logged (JSON) with method/path/status/latency/**caller identity**/**timestamp**/client IP (`main.py`'s `log_requests` middleware) — the caller identity is decoded best-effort from the JWT/API-key header without a DB round trip, for audit visibility only (never used for authorization) |
+| Unhandled errors | A global `@app.exception_handler(Exception)` catches anything a route didn't already turn into an `HTTPException`, logs full structured context (path, caller, exception type, traceback), and returns a generic 500 to the client — never leaks internals like a stack trace or DB connection string |
+
+---
+
+## 7. Environment variables (`.env`)
+
+```bash
+# Core
+APP_DB_URL=sqlite:///./app_data.db
+JWT_SECRET_KEY=<generate: python -c "import secrets; print(secrets.token_hex(32))">
+ENCRYPTION_KEY=<generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())">
+GROQ_API_KEY=<from console.groq.com/keys>
+GROQ_MODEL=llama-3.1-8b-instant
+ENV=production                     # "production" hard-fails on missing secrets above
+
+# Frontend/CORS
+FRONTEND_URLS=https://your-frontend-domain.com    # comma-separated for multiple
+
+# Limits
+MAX_ROWS=500
+QUERY_TIMEOUT_SECONDS=10
+QUERY_HARD_TIMEOUT_SECONDS=15
+MAX_SQL_GEN_TOKENS=600
+CACHE_TTL_MINUTES=30
+
+# Rate limiting
+RATE_LIMIT_PER_MINUTE=10
+RATE_LIMIT_PER_DAY=300
+LOGIN_RATE_LIMIT_PER_MINUTE=5
+LOGIN_RATE_LIMIT_PER_HOUR=20
+
+# Optional — scales rate limiting across multiple workers/instances
+REDIS_URL=
+
+# Optional — observability
+LOG_LEVEL=INFO
+SENTRY_DSN=
+
+# Connection pooling for CUSTOMER database engines (db_connector.py caches one
+# pooled engine per connection_id — these size each pool; no effect on SQLite
+# customer connections, which have no real pool concept)
+DB_POOL_SIZE=5
+DB_MAX_OVERFLOW=10
+```
+
+Frontend `.env`:
+```bash
+VITE_API_URL=https://your-backend-domain.com
+```
+
+---
+
+## 8. Deployment
+
+### Docker (recommended for a fresh deployment)
+
+- **`backend/Dockerfile`** — non-root user, `HEALTHCHECK` against `/health`, `--workers` controlled by `WEB_CONCURRENCY` (default 1)
+- **`docker-compose.yml`** (project root) — backend + Redis + MySQL, wired together (`APP_DB_URL` points at the `mysql` service, `REDIS_URL` at the `redis` service). MySQL and Redis both gate the backend's startup via `depends_on: condition: service_healthy`.
+- **`.env.example`** (project root) — copy to `.env`, fill in `JWT_SECRET_KEY`/`ENCRYPTION_KEY`/`GROQ_API_KEY` (compose refuses to start without them — see the `${VAR:?...}` entries in `docker-compose.yml`), then:
+  ```bash
+  docker compose up -d --build
+  ```
+  Safe to raise `WEB_CONCURRENCY` above 1 in this setup since `REDIS_URL` is always set — the rate limiter's Redis path is what makes that safe (see §6).
+
+### Bare-metal / systemd (original deployment path, still supported)
+
+- **`deploy/textsql-backend.service`** — systemd unit (auto-restart, single worker — see note below)
+- **`deploy/nginx-textsql.conf`** — HTTPS reverse proxy, forwards real client IP (needed for login rate limiting to work correctly)
+- **`deploy/backup.sh`** — daily SQLite backup with 30-day retention (tested: backup → restore → data verified intact)
+
+**Important**: keep `--workers 1` in the systemd service unless `REDIS_URL` is configured — the rate limiter's in-memory mode doesn't share state across multiple processes.
+
+---
+
+## 9. Testing
+
+### Backend — pytest (`backend/tests/`), **124 tests, all passing**
+
+| File | Covers |
+|---|---|
+| `test_sql_validator.py` | SELECT-only enforcement, blocked keywords, row limits, aggregate/WHERE detection |
+| `test_relationship_analyzer.py` | Naming-convention join detection, false-positive avoidance |
+| `test_glossary.py` | Business term matching, word-boundary correctness |
+| `test_rate_limiter.py` | In-memory limiter: sliding-window enforcement, per-key isolation |
+| `test_redis_rate_limiter.py` | Redis-backed limiter (via `fakeredis`): same semantics, plus key-prefix isolation between the query and login limiters |
+| `test_auth_security.py` | Signup privilege-escalation fix, login brute-force protection, auth flows (end-to-end via real FastAPI TestClient) |
+| `test_idor.py` | Cross-user chat session/history access is rejected (404, not leaked data); non-admins blocked from admin-only endpoints |
+| `test_api_keys.py` | API key create/use/revoke, scoping to the owning user, rejection of invalid/revoked keys |
+| `test_admin_panel.py` | User list includes `is_active`; disable/re-enable immediately affects an already-issued token; self-disable blocked; usage-stats shape |
+| `test_input_sanitization.py` | SQL-injection-shaped table/column/owner-column names rejected (422); oversized/empty chat questions rejected; short passwords rejected |
+| *(all other existing test files)* | Schema profiling, embeddings, conversation context, learning store, metadata store, permission-error detection, schema retriever, SQL cost estimator, SQL repair, viz planner |
+
+Run with:
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+### Frontend — Playwright e2e (`e2e/`), **5 tests, all passing**
+
+| File | Covers |
+|---|---|
+| `01-query.spec.js` | Runs first (fresh DB → this signup becomes the bootstrap admin): add a SQLite connection, ask a real question through the actual Groq LLM pipeline, verify a result renders, download the CSV export |
+| `02-auth.spec.js` | Signup → logout → login again with the same credentials; wrong-password error; duplicate-email rejection |
+| `03-multi-tenant.spec.js` | Two independent regular-user browser sessions never see each other's chat sessions, even sharing the same connection |
+
+Run with:
+```bash
+npm run test:e2e
+```
+This spins up a real backend (isolated `backend/e2e_test.db`, deleted and recreated fresh on every run — never touches `app_data.db`) and the Vite dev server via Playwright's `webServer`, then drives everything through a real Chromium browser — including a real LLM call, not a mock. `playwright.config.js` relaxes the login/signup rate limit for this run only (the suite naturally signs up/logs in many times in quick succession from `127.0.0.1`; the brute-force limiter itself is covered separately by `test_auth_security.py`).
+
+---
+
+## 10. Known limitations (honest, not hidden)
+
+- **Schema-linking** (`find_relevant_tables`) is naive keyword matching, not embeddings — may miss relevant tables on very large/differently-worded schemas.
+- **Query timeout** has real server-side cancellation for Postgres/MySQL only; other dialects (MSSQL, SQLite) rely on a wall-clock cutoff (hard-capped at 30s) that protects the API from hanging but can't guarantee the DB-side query stops running.
+- **No SSO** (SAML/OAuth) — only email/password + API keys. Would need to be built against a specific customer's identity provider when required.
+- **Primary-key detection** in the Relationship Analyzer assumes a column literally named `id` — tables using a different convention won't get relationship suggestions (safe under-suggestion, not a wrong guess).
+- **CSV export** is client-side from the already-fetched result set (bounded by `MAX_ROWS`/capability `max_rows` like every other query result) — there's no separate "export more than what's on screen" path, by design.
+- **Usage-stats admin endpoint** (`GET /admin/usage-stats`) isn't paginated or date-range-filterable yet — fine at current expected data volumes, would need one before becoming a high-volume deployment's primary dashboard.
+- Docker Compose deployment has not been build-tested on this machine (Docker isn't installed in this environment) — the `Dockerfile`/`docker-compose.yml` were written and reviewed carefully against the existing `requirements.txt`/`config.py`, but treat a first real `docker compose up --build` as a verification step, not a formality.
+
+---
+
+## 11. Admin panel API (enterprise)
+
+All under `require_admin`:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /users` | List all users, including `is_active` |
+| `PATCH /users/{id}/status` | Disable/re-enable a user (`{"is_active": false}`) — takes effect immediately, can't be used on your own account |
+| `GET /admin/usage-stats` | Total/active/disabled user counts, total queries, queries by status, per-user query count + token usage |
+
+## 12. API key authentication (enterprise integration)
+
+Any authenticated user (JWT or existing API key) can manage their own keys:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api-keys` | Create a new key (`{"name": "..."}`) — plaintext key returned **once**, in this response only |
+| `GET /api-keys` | List your own keys (name, prefix, created/last-used timestamps — never the plaintext or full hash) |
+| `DELETE /api-keys/{id}` | Revoke a key |
+
+Send the key as `X-API-Key: sk_live_...` instead of an `Authorization: Bearer` header on any endpoint.
+
+---
+
+## 13. Current status
+
+Solid, tested (124 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. SSO/SAML and per-organization data partitioning).

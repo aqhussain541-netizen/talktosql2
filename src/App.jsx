@@ -1,0 +1,2047 @@
+import React, { useState, useEffect } from "react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown } from "lucide-react";
+import { api, getToken, setToken, getStoredUser, setStoredUser } from "./api";
+
+const palette = {
+  bg: "#0F1419",
+  surface: "#171D26",
+  surfaceAlt: "#1C232E",
+  border: "#2A323D",
+  textPrimary: "#E8EAED",
+  textSecondary: "#8A94A6",
+  amber: "#E8A33D",
+  teal: "#4FB286",
+  danger: "#D96C6C",
+};
+
+// The picker still lists these; only "Groq" models are actually callable by the
+// backend today (GROQ_MODEL in .env). Others are shown so the roadmap stays
+// visible, but selecting them currently falls back to the configured Groq model.
+const models = [
+  { id: "llama-3.3-70b-versatile", name: "Llama 3.3 70B", provider: "Groq", cost: "$" },
+  { id: "gpt-4o", name: "GPT-4o", provider: "OpenAI (soon)", cost: "$$$" },
+  { id: "claude-sonnet", name: "Claude Sonnet", provider: "Anthropic (soon)", cost: "$$" },
+];
+
+function csvEscape(value) {
+  const s = value === null || value === undefined ? "" : String(value);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function downloadResultAsCsv(columns, rows) {
+  const lines = [columns.map(csvEscape).join(",")];
+  for (const row of rows) lines.push(row.map(csvEscape).join(","));
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `query-result-${Date.now()}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function SqlBlock({ sql }) {
+  const [openSql, setOpenSql] = useState(false);
+  return (
+    <div style={{ marginTop: 8, border: `1px solid ${palette.border}`, borderRadius: 8, overflow: "hidden" }}>
+      <div
+        onClick={() => setOpenSql(!openSql)}
+        style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 10px", background: palette.surfaceAlt, cursor: "pointer", fontSize: 11.5, color: palette.textSecondary }}
+      >
+        {openSql ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        <span style={{ fontFamily: "'JetBrains Mono', monospace" }}>generated SQL</span>
+      </div>
+      {openSql && (
+        <pre style={{ margin: 0, padding: "12px 14px", fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: palette.amber, background: "#10141B", overflowX: "auto", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>
+          {sql}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function KpiCard({ label, value }) {
+  return (
+    <div style={{ padding: "16px 20px", background: palette.surfaceAlt, borderRadius: 8, border: `1px solid ${palette.border}`, minWidth: 120 }}>
+      <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>{label}</div>
+      <div style={{ fontSize: 22, color: palette.amber, fontWeight: 600 }}>{value}</div>
+    </div>
+  );
+}
+
+function ResultTable({ columns, rows, visualization }) {
+  const vizType = visualization?.type;
+
+  // KPI / KPI-group: a single row of headline numbers — no table/chart toggle needed.
+  if (vizType === "kpi" && rows.length === 1) {
+    return (
+      <div style={{ marginTop: 10, display: "flex" }}>
+        <KpiCard label={columns[0]} value={rows[0][0]} />
+      </div>
+    );
+  }
+  if (vizType === "kpi_group" && rows.length === 1) {
+    return (
+      <div style={{ marginTop: 10, display: "flex", gap: 10, flexWrap: "wrap" }}>
+        {columns.map((col, i) => <KpiCard key={col} label={col} value={rows[0][i]} />)}
+      </div>
+    );
+  }
+
+  return <ResultTableView columns={columns} rows={rows} defaultView={["bar", "line", "pie"].includes(vizType) ? "chart" : "table"} />;
+}
+
+function ResultTableView({ columns, rows, defaultView }) {
+  const [view, setView] = useState(defaultView || "table");
+  const numericCol = columns.findIndex((_, i) => rows.every((r) => typeof r[i] === "number"));
+  const max = numericCol >= 0 ? Math.max(...rows.map((r) => r[numericCol])) : 0;
+
+  const exportCsv = () => {
+    const csv = [columns.join(","), ...rows.map((r) => r.join(","))].join("\n");
+    const blob = new Blob([csv], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "result.csv";
+    a.click();
+  };
+
+  return (
+    <div style={{ marginTop: 10, border: `1px solid ${palette.border}`, borderRadius: 8, overflow: "hidden" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", background: palette.surfaceAlt, borderBottom: `1px solid ${palette.border}` }}>
+        <div style={{ display: "flex", gap: 4 }}>
+          <button onClick={() => setView("table")} style={{ background: view === "table" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
+            <TableIcon size={13} color={palette.textPrimary} />
+          </button>
+          {numericCol >= 0 && (
+            <button onClick={() => setView("chart")} style={{ background: view === "chart" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
+              <BarChart3 size={13} color={palette.textPrimary} />
+            </button>
+          )}
+        </div>
+        <Download size={13} color={palette.textSecondary} style={{ cursor: "pointer" }} onClick={exportCsv} />
+      </div>
+
+      {view === "table" ? (
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+            <thead>
+              <tr>
+                {columns.map((h) => (
+                  <th key={h} style={{ textAlign: "left", padding: "8px 12px", color: palette.textSecondary, fontWeight: 500, borderBottom: `1px solid ${palette.border}`, whiteSpace: "nowrap" }}>
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i}>
+                  {r.map((c, j) => (
+                    <td key={j} style={{ padding: "8px 12px", color: palette.textPrimary, borderBottom: i < rows.length - 1 ? `1px solid ${palette.border}` : "none", whiteSpace: "nowrap" }}>
+                      {c}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div style={{ padding: "16px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
+          {rows.map((r, i) => (
+            <div key={i} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={{ width: 130, fontSize: 11.5, color: palette.textSecondary, flexShrink: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{r[0]}</div>
+              <div style={{ flex: 1, background: palette.surfaceAlt, borderRadius: 4, height: 14 }}>
+                <div style={{ width: `${(r[numericCol] / max) * 100}%`, background: palette.amber, height: 14, borderRadius: 4 }} />
+              </div>
+              <div style={{ fontSize: 11.5, color: palette.textPrimary, width: 70, textAlign: "right" }}>{r[numericCol]}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FeedbackButtons({ queryLogId }) {
+  const [given, setGiven] = useState(null);
+  const [showCorrection, setShowCorrection] = useState(false);
+  const [correctedSql, setCorrectedSql] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  if (!queryLogId) return null;
+
+  const send = async (feedback, sql) => {
+    setGiven(feedback);
+    try {
+      await api.submitFeedback(queryLogId, feedback, sql);
+      setSaved(true);
+      setShowCorrection(false);
+    } catch {
+      setGiven(null);
+    }
+  };
+
+  if (saved) {
+    return <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 6 }}>Thanks for the feedback!</div>;
+  }
+
+  return (
+    <div style={{ marginTop: 6 }}>
+      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <button
+          onClick={() => send("up")}
+          style={{ background: "none", border: "none", cursor: "pointer", opacity: given === "up" ? 1 : 0.5, padding: 2 }}
+          title="Correct"
+        >
+          <ThumbsUp size={13} color={palette.teal} />
+        </button>
+        <button
+          onClick={() => setShowCorrection(true)}
+          style={{ background: "none", border: "none", cursor: "pointer", opacity: given === "down" ? 1 : 0.5, padding: 2 }}
+          title="Wrong"
+        >
+          <ThumbsDown size={13} color={palette.danger} />
+        </button>
+      </div>
+      {showCorrection && (
+        <div style={{ marginTop: 6, display: "flex", gap: 6 }}>
+          <input
+            value={correctedSql}
+            onChange={(e) => setCorrectedSql(e.target.value)}
+            placeholder="Optional: what should the SQL have been?"
+            style={{ flex: 1, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.textPrimary, fontSize: 11 }}
+          />
+          <PillButton tone="danger" onClick={() => send("down", correctedSql || null)}>Submit</PillButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ChatMessage({ msg, showSql }) {
+  if (msg.role === "user") {
+    return (
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 14 }}>
+        <div style={{ maxWidth: "70%", background: palette.surfaceAlt, color: palette.textPrimary, padding: "9px 13px", borderRadius: "10px 10px 2px 10px", fontSize: 13.5 }}>
+          {msg.text}
+        </div>
+      </div>
+    );
+  }
+  if (msg.role === "guard") {
+    return (
+      <div style={{ display: "flex", justifyContent: "flex-start", marginBottom: 14 }}>
+        <div style={{ maxWidth: "75%", border: `1px solid ${palette.amber}55`, background: "#E8A33D14", color: palette.amber, padding: "9px 13px", borderRadius: 10, fontSize: 12.5, display: "flex", gap: 8, alignItems: "flex-start" }}>
+          <ShieldCheck size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>{msg.text}</span>
+        </div>
+      </div>
+    );
+  }
+  if (msg.role === "error") {
+    return (
+      <div style={{ display: "flex", justifyContent: "flex-start", marginBottom: 14 }}>
+        <div style={{ maxWidth: "75%", border: `1px solid ${palette.danger}55`, background: "#D96C6C14", color: palette.danger, padding: "9px 13px", borderRadius: 10, fontSize: 12.5, display: "flex", gap: 8, alignItems: "flex-start" }}>
+          <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>{msg.text}</span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div style={{ display: "flex", justifyContent: "flex-start", marginBottom: 20 }}>
+      <div style={{ maxWidth: "82%" }}>
+        <div style={{ color: palette.textPrimary, fontSize: 13.5, lineHeight: 1.5 }}>{msg.text}</div>
+        {showSql && msg.sql && <SqlBlock sql={msg.sql} />}
+        {msg.columns && <ResultTable columns={msg.columns} rows={msg.rows} visualization={msg.visualization} />}
+        {msg.fromCache && <div style={{ fontSize: 10, color: palette.textSecondary, marginTop: 4 }}>from cache</div>}
+        {msg.columns && msg.rows && (
+          <div
+            data-testid="export-csv-button"
+            onClick={() => downloadResultAsCsv(msg.columns, msg.rows)}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5, marginTop: 8, fontSize: 11, color: palette.textSecondary, cursor: "pointer" }}
+          >
+            <Download size={12} /> Download CSV
+          </div>
+        )}
+        <FeedbackButtons queryLogId={msg.queryLogId} />
+      </div>
+    </div>
+  );
+}
+
+function Sidebar({ schema, connectionName, sessions, activeSessionId, onSelectSession, onNewChat, onDeleteSession, isAdmin }) {
+  const [open, setOpen] = useState(true);
+  const tables = schema ? Object.entries(schema) : [];
+
+  return (
+    <div style={{ width: 240, background: palette.surface, borderRight: `1px solid ${palette.border}`, display: "flex", flexDirection: "column", flexShrink: 0 }}>
+      <div style={{ padding: "16px 16px 12px", borderBottom: `1px solid ${palette.border}` }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontFamily: "'JetBrains Mono', monospace", fontSize: 15, color: palette.textPrimary, fontWeight: 600 }}>
+          <Database size={16} color={palette.amber} />
+          queryfloor
+        </div>
+      </div>
+
+      <div style={{ padding: 12 }}>
+        <div
+          onClick={onNewChat}
+          style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.amber, cursor: "pointer", border: `1px solid ${palette.amber}55`, borderRadius: 6, padding: "7px 10px" }}
+        >
+          <Plus size={13} /> New chat
+        </div>
+      </div>
+
+      <div style={{ padding: "0 12px", flex: isAdmin ? "0 0 auto" : 1, maxHeight: isAdmin ? "35%" : "none", overflowY: "auto" }}>
+        <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 6, letterSpacing: 0.4 }}>RECENT</div>
+        {sessions.length === 0 && <div style={{ fontSize: 11, color: palette.textSecondary }}>Koi purani chat nahi hai.</div>}
+        {sessions.map((s) => (
+          <div
+            key={s.id}
+            onClick={() => onSelectSession(s.id)}
+            style={{
+              fontSize: 12, padding: "6px 8px", borderRadius: 6, cursor: "pointer", marginBottom: 2,
+              color: s.id === activeSessionId ? palette.textPrimary : palette.textSecondary,
+              background: s.id === activeSessionId ? palette.surfaceAlt : "transparent",
+              display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6,
+            }}
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.title}</span>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteSession(s.id);
+              }}
+              title="Delete chat"
+              style={{ background: "transparent", border: "none", padding: 2, cursor: "pointer", opacity: 0.65, flexShrink: 0 }}
+            >
+              <Trash2 size={12} color={palette.textSecondary} />
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {isAdmin && (
+        <div style={{ padding: 12, flex: 1, overflowY: "auto", borderTop: `1px solid ${palette.border}` }}>
+          <div
+            onClick={() => setOpen(!open)}
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", fontSize: 11.5, color: palette.textSecondary, marginBottom: open ? 8 : 0 }}
+          >
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Table2 size={13} /> SCHEMA {connectionName ? `· ${connectionName}` : ""}
+            </span>
+            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </div>
+          {open && (
+            <div style={{ fontSize: 11.5 }}>
+              {tables.length === 0 && <div style={{ color: palette.textSecondary, fontSize: 11 }}>No connection selected.</div>}
+              {tables.map(([tableName, meta]) => (
+                <div key={tableName} style={{ marginBottom: 6 }}>
+                  <div style={{ color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{tableName}</div>
+                  <div style={{ color: palette.textSecondary, paddingLeft: 10, lineHeight: 1.6 }}>
+                    {meta.columns.map((c) => (
+                      <div key={c.name}>{c.name}</div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TopBar({ model, setModel, connections, activeConnectionId, setActiveConnectionId, user, onLogout }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [connMenuOpen, setConnMenuOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const active = connections.find((c) => c.id === activeConnectionId);
+
+  return (
+    <div style={{ height: 52, borderBottom: `1px solid ${palette.border}`, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 16px", flexShrink: 0, background: palette.bg }}>
+      <div style={{ position: "relative" }}>
+        <div onClick={() => setConnMenuOpen(!connMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+          <Circle size={8} fill={active?.status === "connected" ? palette.teal : palette.danger} color={active?.status === "connected" ? palette.teal : palette.danger} />
+          <span style={{ fontSize: 12.5, color: palette.textSecondary }}>
+            {active ? `${active.name} (${active.db_type})` : connections.length ? "select a connection" : "no connections — add one in Admin"}
+          </span>
+          <ChevronDown size={12} color={palette.textSecondary} />
+        </div>
+        {connMenuOpen && (
+          <div style={{ position: "absolute", top: 30, left: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, minWidth: 200, zIndex: 10 }}>
+            {connections.map((c) => (
+              <div key={c.id} onClick={() => { setActiveConnectionId(c.id); setConnMenuOpen(false); }} style={{ padding: "8px 12px", fontSize: 12.5, color: palette.textPrimary, cursor: "pointer", borderBottom: `1px solid ${palette.border}` }}>
+                {c.name} <span style={{ color: palette.textSecondary }}>· {c.db_type}</span>
+              </div>
+            ))}
+            {connections.length === 0 && <div style={{ padding: "8px 12px", fontSize: 11.5, color: palette.textSecondary }}>Add a connection in the Admin tab first.</div>}
+          </div>
+        )}
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 10, position: "relative" }}>
+        <div onClick={() => setMenuOpen(!menuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, background: palette.surface, border: `1px solid ${palette.border}`, padding: "6px 10px", borderRadius: 6, cursor: "pointer" }}>
+          {model.name}
+          <span style={{ color: palette.amber, fontSize: 10 }}>{model.cost}</span>
+          <ChevronDown size={12} />
+        </div>
+        {menuOpen && (
+          <div style={{ position: "absolute", top: 38, right: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, width: 220, zIndex: 10, overflow: "hidden" }}>
+            {models.map((m) => {
+              const disabled = m.provider !== "Groq";
+              return (
+                <div
+                  key={m.id}
+                  onClick={() => { if (!disabled) { setModel(m); setMenuOpen(false); } }}
+                  style={{ padding: "9px 12px", fontSize: 12.5, cursor: disabled ? "not-allowed" : "pointer", borderBottom: `1px solid ${palette.border}`, display: "flex", justifyContent: "space-between", opacity: disabled ? 0.45 : 1 }}
+                >
+                  <div>
+                    <div style={{ color: palette.textPrimary }}>{m.name}</div>
+                    <div style={{ color: palette.textSecondary, fontSize: 10.5 }}>{m.provider}</div>
+                  </div>
+                <span style={{ color: palette.amber, fontSize: 11 }}>{disabled ? "soon" : m.cost}</span>
+              </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div style={{ position: "relative" }}>
+        <div data-testid="user-menu-trigger" onClick={() => setUserMenuOpen(!userMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: palette.textSecondary, cursor: "pointer", padding: "6px 10px" }}>
+          {user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "admin" ? palette.amber : palette.textSecondary }}>{user?.group}</span>
+          <ChevronDown size={11} />
+        </div>
+        {userMenuOpen && (
+          <div style={{ position: "absolute", top: 32, right: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, minWidth: 120, zIndex: 10 }}>
+            <div data-testid="logout-button" onClick={() => onLogout()} style={{ padding: "8px 12px", fontSize: 12, color: palette.danger, cursor: "pointer" }}>Log out</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RailButton({ icon, label, active, onClick }) {
+  return (
+    <div data-testid={`nav-${label.toLowerCase()}`} onClick={onClick} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "10px 6px", cursor: "pointer", color: active ? palette.amber : palette.textSecondary, borderLeft: active ? `2px solid ${palette.amber}` : "2px solid transparent", background: active ? palette.surfaceAlt : "transparent" }}>
+      {icon}
+      <span style={{ fontSize: 9, letterSpacing: 0.3 }}>{label}</span>
+    </div>
+  );
+}
+
+function NavRail({ view, setView, isAdmin }) {
+  return (
+    <div style={{ width: 56, background: palette.bg, borderRight: `1px solid ${palette.border}`, flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "center", paddingTop: 14, gap: 2 }}>
+      <div style={{ marginBottom: 14 }}><Database size={18} color={palette.amber} /></div>
+      <RailButton icon={<MessageSquare size={17} />} label="Chat" active={view === "chat"} onClick={() => setView("chat")} />
+      {isAdmin && <RailButton icon={<SlidersHorizontal size={17} />} label="Admin" active={view === "admin"} onClick={() => setView("admin")} />}
+    </div>
+  );
+}
+
+function SectionCard({ title, icon, children, action }) {
+  return (
+    <div style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, marginBottom: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "13px 16px", borderBottom: `1px solid ${palette.border}` }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: palette.textPrimary, fontWeight: 600 }}>{icon} {title}</div>
+        {action}
+      </div>
+      <div style={{ padding: 16 }}>{children}</div>
+    </div>
+  );
+}
+
+function PillButton({ children, onClick, tone = "default", disabled }) {
+  const tones = {
+    default: { border: palette.border, color: palette.textSecondary },
+    amber: { border: `${palette.amber}66`, color: palette.amber },
+    danger: { border: `${palette.danger}66`, color: palette.danger },
+    teal: { border: `${palette.teal}66`, color: palette.teal },
+  };
+  const t = tones[tone];
+  return (
+    <button onClick={onClick} disabled={disabled} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: t.color, background: "transparent", border: `1px solid ${t.border}`, borderRadius: 6, padding: "5px 10px", cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1 }}>
+      {children}
+    </button>
+  );
+}
+
+function TextInput({ value, onChange, placeholder, testId }) {
+  return (
+    <input
+      data-testid={testId}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+    />
+  );
+}
+
+function AddConnectionForm({ onSaved, onCancel }) {
+  const [form, setForm] = useState({ name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await api.createConnection({ ...form, port: Number(form.port) });
+      onSaved();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <TextInput testId="conn-name-input" value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="Connection name (e.g. hr_db)" />
+        <select data-testid="conn-db-type-select" value={form.db_type} onChange={(e) => setForm({ ...form, db_type: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          <option value="postgresql">PostgreSQL</option>
+          <option value="mysql">MySQL</option>
+          <option value="sqlite">SQLite</option>
+          <option value="mssql">SQL Server</option>
+        </select>
+        {form.db_type !== "sqlite" && (
+          <>
+            <TextInput value={form.host} onChange={(v) => setForm({ ...form, host: v })} placeholder="Host" />
+            <TextInput value={form.port} onChange={(v) => setForm({ ...form, port: v })} placeholder="Port" />
+            <TextInput value={form.username} onChange={(v) => setForm({ ...form, username: v })} placeholder="Username (read-only role)" />
+            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder="Password" />
+          </>
+        )}
+        <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
+      </div>
+      {error && <div data-testid="conn-form-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 6 }}>
+        <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : "Save connection"}</span></PillButton>
+        <PillButton onClick={onCancel}>Cancel</PillButton>
+      </div>
+    </div>
+  );
+}
+
+function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, onCancel }) {
+  const tableNames = schema ? Object.keys(schema) : [];
+  const [form, setForm] = useState(
+    editingRule
+      ? {
+          table_name: editingRule.table,
+          column_name: editingRule.column === "*" ? "" : editingRule.column,
+          rule_type: editingRule.rule_type,
+          owner_column: editingRule.owner_column || "",
+          applies_to_group: editingRule.group,
+        }
+      : { table_name: tableNames[0] || "", column_name: "", rule_type: "block", owner_column: "", applies_to_group: "" }
+  );
+  const [blockScope, setBlockScope] = useState(editingRule && editingRule.column === "*" ? "table" : "column");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const save = async () => {
+    setError(null);
+    if (!form.table_name) {
+      setError("Table select karo.");
+      return;
+    }
+    if (!form.applies_to_group.trim()) {
+      setError("Role daalo (jaise 'Accountant', 'hr') — kisi user ka naam nahi, ROLE ka naam.");
+      return;
+    }
+    if (form.rule_type === "block" && blockScope === "column" && !form.column_name.trim()) {
+      setError("Column naam daalo, ya 'Poori table block karo' select karo.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        ...form,
+        column_name: form.rule_type === "block" && blockScope === "table" ? "*" : form.column_name,
+      };
+      if (editingRule) {
+        await api.updateRule(editingRule.id, { ...payload, connection_id: connectionId });
+      } else {
+        await api.addRule({ ...payload, connection_id: connectionId });
+      }
+      onSaved();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <select value={form.table_name} onChange={(e) => setForm({ ...form, table_name: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          {tableNames.length === 0 && <option value="">No schema loaded</option>}
+          {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+        </select>
+        <select value={form.rule_type} onChange={(e) => setForm({ ...form, rule_type: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          <option value="block">Block</option>
+          <option value="own_row">Own row only</option>
+        </select>
+      </div>
+
+      {form.rule_type === "block" && (
+        <div style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 6 }}>Kya block karna hai?</div>
+          <div style={{ display: "flex", gap: 14, marginBottom: blockScope === "column" ? 8 : 0 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
+              <input type="radio" checked={blockScope === "table"} onChange={() => setBlockScope("table")} />
+              Poori table block karo
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
+              <input type="radio" checked={blockScope === "column"} onChange={() => setBlockScope("column")} />
+              Sirf column(s) block karo
+            </label>
+          </div>
+          {blockScope === "table" && (
+            <div style={{ fontSize: 11, color: palette.textSecondary }}>
+              Is role ke liye "{form.table_name || "yeh"}" table poori tarah gayab ho jayegi — na data, na is bare mein koi jawab.
+            </div>
+          )}
+          {blockScope === "column" && (
+            <select value={form.column_name} onChange={(e) => setForm({ ...form, column_name: e.target.value })} style={{ width: "100%", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              <option value="">Column select karo</option>
+              {schema?.[form.table_name]?.columns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4 }}>Role (naam nahi — jaise "Accountant", "hr")</div>
+          <input
+            list="known-groups"
+            value={form.applies_to_group}
+            onChange={(e) => setForm({ ...form, applies_to_group: e.target.value })}
+            placeholder="e.g. Accountant, hr"
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+          />
+          <datalist id="known-groups">
+            {knownGroups.map((g) => <option key={g} value={g} />)}
+          </datalist>
+        </div>
+        {form.rule_type === "own_row" && (
+          <TextInput value={form.owner_column} onChange={(v) => setForm({ ...form, owner_column: v })} placeholder="Owner column (e.g. user_id)" />
+        )}
+      </div>
+
+      {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 6 }}>
+        <PillButton tone="amber" onClick={save}>{saving ? "Saving..." : editingRule ? "Update rule" : "Save rule"}</PillButton>
+        <PillButton onClick={onCancel}>Cancel</PillButton>
+      </div>
+    </div>
+  );
+}
+
+function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, onCancel }) {
+  const tableNames = schema ? Object.keys(schema) : [];
+  const [form, setForm] = useState(
+    editingMap
+      ? { user_id: editingMap.user_id, table_name: editingMap.table_name, match_column: editingMap.match_column, match_value: editingMap.match_value }
+      : { user_id: users[0]?.id || "", table_name: tableNames[0] || "", match_column: "", match_value: "" }
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const columnsForTable = schema?.[form.table_name]?.columns || [];
+
+  const save = async () => {
+    if (!form.table_name || !form.match_column) {
+      setError("Table aur column dono select karo.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      if (editingMap) {
+        await api.updateIdentityMap(editingMap.id, { ...form, user_id: Number(form.user_id), connection_id: connectionId });
+      } else {
+        await api.addIdentityMap({ ...form, user_id: Number(form.user_id), connection_id: connectionId });
+      }
+      onSaved();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <select value={form.user_id} onChange={(e) => setForm({ ...form, user_id: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          {users.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.email})</option>)}
+        </select>
+        <select value={form.table_name} onChange={(e) => setForm({ ...form, table_name: e.target.value, match_column: "" })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          {tableNames.length === 0 && <option value="">No schema loaded</option>}
+          {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+        </select>
+        <select value={form.match_column} onChange={(e) => setForm({ ...form, match_column: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          <option value="">Match column select karo</option>
+          {columnsForTable.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+        </select>
+        <TextInput value={form.match_value} onChange={(v) => setForm({ ...form, match_value: v })} placeholder="Match value (e.g. fatima@company.sa)" />
+      </div>
+      {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 6 }}>
+        <PillButton tone="amber" onClick={save}>{saving ? "Saving..." : editingMap ? "Update mapping" : "Save mapping"}</PillButton>
+        <PillButton onClick={onCancel}>Cancel</PillButton>
+      </div>
+    </div>
+  );
+}
+
+function LoginScreen({ onAuthed, notice }) {
+  const [mode, setMode] = useState("login"); // "login" | "signup"
+  const [form, setForm] = useState({ name: "", email: "", password: "" });
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = mode === "login"
+        ? await api.login({ email: form.email, password: form.password })
+        // "admin" is only ever actually granted by the backend to the very
+        // first account created on a fresh deployment (see main.py:signup) —
+        // every signup after that is forced to "user" regardless of this
+        // value. Requesting it here is what lets a brand-new deployment's
+        // first admin be bootstrapped through the product UI at all, instead
+        // of requiring a raw API call or promote_admin.py.
+        : await api.signup({ name: form.name, email: form.email, password: form.password, group: "admin" });
+      setToken(res.token);
+      setStoredUser(res.user);
+      onAuthed(res.user);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", background: palette.bg, fontFamily: "Inter, system-ui, sans-serif" }}>
+      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+      <form onSubmit={submit} style={{ width: 320, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 12, padding: 24 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontFamily: "'JetBrains Mono', monospace", fontSize: 17, color: palette.textPrimary, fontWeight: 600, marginBottom: 4 }}>
+          <Database size={18} color={palette.amber} />
+          queryfloor
+        </div>
+        <div style={{ fontSize: 12, color: palette.textSecondary, marginBottom: 20 }}>
+          {mode === "login" ? "Apne account mein login karo" : "Naya account banao"}
+        </div>
+
+        {notice && <div data-testid="session-notice" style={{ color: palette.amber, fontSize: 11.5, marginBottom: 10 }}>{notice}</div>}
+
+        {mode === "signup" && (
+          <div style={{ marginBottom: 10 }}>
+            <TextInput testId="signup-name-input" value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="Full name" />
+          </div>
+        )}
+        <div style={{ marginBottom: 10 }}>
+          <TextInput testId="email-input" value={form.email} onChange={(v) => setForm({ ...form, email: v })} placeholder="Email" />
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <input
+            data-testid="password-input"
+            type="password"
+            value={form.password}
+            onChange={(e) => setForm({ ...form, password: e.target.value })}
+            placeholder="Password"
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+          />
+        </div>
+
+        {error && <div data-testid="login-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 10 }}>{error}</div>}
+
+        <button
+          data-testid="auth-submit"
+          type="submit"
+          disabled={loading}
+          style={{ width: "100%", background: palette.amber, color: "#0F1419", border: "none", borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer", marginBottom: 10 }}
+        >
+          {loading ? "..." : mode === "login" ? "Log in" : "Sign up"}
+        </button>
+
+        <div style={{ fontSize: 11.5, color: palette.textSecondary, textAlign: "center" }}>
+          {mode === "login" ? (
+            <>Naya user ho? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up karo</span></>
+          ) : (
+            <>Pehle se account hai? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in karo</span></>
+          )}
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function UserRoleRow({ user, onUpdated }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(user.group);
+  const [saving, setSaving] = useState(false);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api.updateUserGroup(user.id, value.trim());
+      setEditing(false);
+      onUpdated();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
+      <div>
+        <div style={{ fontSize: 12.5, color: palette.textPrimary }}>{user.name}</div>
+        <div style={{ fontSize: 10.5, color: palette.textSecondary }}>{user.email}</div>
+      </div>
+      {editing ? (
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <input
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            style={{ width: 100, background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.textPrimary, fontSize: 12 }}
+          />
+          <PillButton tone="amber" onClick={save}>{saving ? "..." : "Save"}</PillButton>
+          <PillButton onClick={() => { setEditing(false); setValue(user.group); }}>Cancel</PillButton>
+        </div>
+      ) : (
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ fontSize: 10.5, padding: "3px 8px", borderRadius: 5, background: user.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user.group === "admin" ? palette.amber : palette.textSecondary }}>
+            {user.group}
+          </span>
+          <PillButton onClick={() => setEditing(true)}><Pencil size={11} /></PillButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RoleCapabilitiesCard({ activeConnectionId, knownGroups, schema }) {
+  const [caps, setCaps] = useState([]);
+  const [selectedGroup, setSelectedGroup] = useState("");
+  const [selectedTable, setSelectedTable] = useState("");
+  const [reports, setReports] = useState(true);
+  const [bulkList, setBulkList] = useState(true);
+  const [exportAllowed, setExportAllowed] = useState(true);
+  const [maxRows, setMaxRows] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const tableNames = schema ? Object.keys(schema) : [];
+
+  const load = async () => {
+    if (!activeConnectionId) return setCaps([]);
+    setCaps(await api.listCapabilities(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  useEffect(() => {
+    if (!knownGroups.length) return;
+    if (!selectedGroup) setSelectedGroup(knownGroups[0]);
+  }, [knownGroups]);
+
+  useEffect(() => {
+    if (!tableNames.length) return;
+    if (!selectedTable) setSelectedTable(tableNames[0]);
+  }, [schema]);
+
+  const save = async () => {
+    if (!selectedGroup || !selectedTable || !activeConnectionId) return;
+    setSaving(true);
+    try {
+      await api.setCapability({
+        connection_id: activeConnectionId,
+        group: selectedGroup,
+        table_name: selectedTable,
+        can_view_reports: reports,
+        can_bulk_list: bulkList,
+        can_export: exportAllowed,
+        max_rows: maxRows === "" ? null : Number(maxRows),
+      });
+      load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <SectionCard title="Role Capabilities" icon={<SlidersHorizontal size={14} color={palette.amber} />}>
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Har role ke liye, har table ke liye alag se set karo — "insurance" role claims table pe reports chala sake, lekin employees table pe salary sirf specific lookup se hi (bulk list ya total nahi).
+      </div>
+
+      {activeConnectionId && (
+        <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <div>
+              <select
+                value={knownGroups.includes(selectedGroup) ? selectedGroup : "__new__"}
+                onChange={(e) => setSelectedGroup(e.target.value === "__new__" ? "" : e.target.value)}
+                style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: knownGroups.includes(selectedGroup) ? 0 : 6 }}
+              >
+                {knownGroups.map((g) => <option key={g} value={g}>{g}</option>)}
+                <option value="__new__">+ Naya role type karo</option>
+              </select>
+              {!knownGroups.includes(selectedGroup) && (
+                <input
+                  value={selectedGroup}
+                  onChange={(e) => setSelectedGroup(e.target.value)}
+                  placeholder="Role naam (e.g. insurance)"
+                  style={{ width: "100%", boxSizing: "border-box", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+                />
+              )}
+            </div>
+            <select value={selectedTable} onChange={(e) => setSelectedTable(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              {tableNames.length === 0 && <option value="">Select a connection with schema</option>}
+              <option value="*">★ All tables (default for everything)</option>
+              {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
+              <input type="checkbox" checked={bulkList} onChange={(e) => setBulkList(e.target.checked)} />
+              Full list allowed (agar off — sirf ek specific record lookup chalega, jaise "Ahmed ki salary")
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
+              <input type="checkbox" checked={reports} onChange={(e) => setReports(e.target.checked)} />
+              Reports / totals allowed (SUM, AVG, COUNT, GROUP BY)
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
+              <input type="checkbox" checked={exportAllowed} onChange={(e) => setExportAllowed(e.target.checked)} />
+              CSV export allowed
+            </label>
+          </div>
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 4 }}>Max rows per query (khali chhodo default ke liye)</div>
+            <input
+              type="number"
+              value={maxRows}
+              onChange={(e) => setMaxRows(e.target.value)}
+              placeholder="e.g. 100"
+              style={{ width: 140, boxSizing: "border-box", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+          </div>
+          <PillButton tone="amber" onClick={save}>{saving ? "Saving..." : `Save for "${selectedGroup}" on "${selectedTable === "*" ? "all tables" : selectedTable}"`}</PillButton>
+        </div>
+      )}
+
+      {caps.map((c) => (
+        <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+          <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{c.group} <span style={{ color: palette.textSecondary }}>· {c.table_name === "*" ? "★ all tables" : c.table_name}</span></div>
+          <div style={{ fontSize: 11, color: palette.textSecondary, display: "flex", gap: 10 }}>
+            <span>{c.can_bulk_list ? "✅ full list" : "🔒 lookup only"}</span>
+            <span>{c.can_view_reports ? "✅ reports" : "❌ reports"}</span>
+            <span>{c.can_export ? "✅ export" : "❌ export"}</span>
+            <span>max: {c.max_rows ?? "default"}</span>
+          </div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <PillButton onClick={() => {
+              setSelectedGroup(c.group);
+              setSelectedTable(c.table_name);
+              setBulkList(c.can_bulk_list);
+              setReports(c.can_view_reports);
+              setExportAllowed(c.can_export);
+              setMaxRows(c.max_rows ?? "");
+            }}><Pencil size={11} /></PillButton>
+            <PillButton tone="danger" onClick={async () => { await api.deleteCapability(c.id); load(); }}><Trash2 size={11} /></PillButton>
+          </div>
+        </div>
+      ))}
+    </SectionCard>
+  );
+}
+
+function TriStateSelect({ value, onChange, label }) {
+  // value: null (inherit) | true (allow) | false (block)
+  const toStr = (v) => (v === null ? "inherit" : v ? "allow" : "block");
+  const fromStr = (s) => (s === "inherit" ? null : s === "allow");
+  return (
+    <div>
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 4 }}>{label}</div>
+      <select
+        value={toStr(value)}
+        onChange={(e) => onChange(fromStr(e.target.value))}
+        style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12 }}
+      >
+        <option value="inherit">Inherit (role default)</option>
+        <option value="allow">Allow</option>
+        <option value="block">Block</option>
+      </select>
+    </div>
+  );
+}
+
+function UserOverridesCard({ activeConnectionId, users, schema }) {
+  const [overrides, setOverrides] = useState([]);
+  const [selectedUser, setSelectedUser] = useState("");
+  const [selectedTable, setSelectedTable] = useState("");
+  const [reports, setReports] = useState(null);
+  const [bulkList, setBulkList] = useState(null);
+  const [exportAllowed, setExportAllowed] = useState(null);
+  const [saving, setSaving] = useState(false);
+
+  const tableNames = schema ? Object.keys(schema) : [];
+
+  const load = async () => {
+    if (!activeConnectionId) return setOverrides([]);
+    setOverrides(await api.listCapabilityOverrides(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+  useEffect(() => { if (users.length && !selectedUser) setSelectedUser(users[0].id); }, [users]);
+  useEffect(() => { if (tableNames.length && !selectedTable) setSelectedTable(tableNames[0]); }, [schema]);
+
+  const save = async () => {
+    if (!selectedUser || !selectedTable || !activeConnectionId) return;
+    setSaving(true);
+    try {
+      await api.setCapabilityOverride({
+        user_id: Number(selectedUser),
+        connection_id: activeConnectionId,
+        table_name: selectedTable,
+        can_view_reports: reports,
+        can_bulk_list: bulkList,
+        can_export: exportAllowed,
+      });
+      setReports(null); setBulkList(null); setExportAllowed(null);
+      load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const labelFor = (v) => (v === null ? "inherit" : v ? "allow" : "block");
+
+  return (
+    <SectionCard title="User Overrides" icon={<Pencil size={14} color={palette.amber} />}>
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Ek specific user ke liye role ke default se hatke exception do — baaki sab role ke rules se hi chalega, sirf jo yahan set karo wahi override hoga.
+      </div>
+
+      {activeConnectionId && (
+        <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <select value={selectedUser} onChange={(e) => setSelectedUser(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              {users.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.group})</option>)}
+            </select>
+            <select value={selectedTable} onChange={(e) => setSelectedTable(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, marginBottom: 12 }}>
+            <TriStateSelect label="Full list" value={bulkList} onChange={setBulkList} />
+            <TriStateSelect label="Reports" value={reports} onChange={setReports} />
+            <TriStateSelect label="Export" value={exportAllowed} onChange={setExportAllowed} />
+          </div>
+          <PillButton tone="amber" onClick={save}>{saving ? "Saving..." : "Save override"}</PillButton>
+        </div>
+      )}
+
+      {overrides.map((o) => (
+        <div key={o.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+          <div style={{ fontSize: 12.5, color: palette.textPrimary }}>{o.user_name} <span style={{ color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace" }}>· {o.table_name}</span></div>
+          <div style={{ fontSize: 11, color: palette.textSecondary, display: "flex", gap: 10 }}>
+            <span>list: {labelFor(o.can_bulk_list)}</span>
+            <span>reports: {labelFor(o.can_view_reports)}</span>
+            <span>export: {labelFor(o.can_export)}</span>
+          </div>
+          <PillButton tone="danger" onClick={async () => { await api.deleteCapabilityOverride(o.id); load(); }}><Trash2 size={11} /></PillButton>
+        </div>
+      ))}
+    </SectionCard>
+  );
+}
+
+function SqlPromptCard() {
+  const [prompt, setPrompt] = useState("");
+  const [isDefault, setIsDefault] = useState(true);
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  const load = async () => {
+    const res = await api.getSqlPrompt();
+    setPrompt(res.prompt);
+    setIsDefault(res.is_default);
+    setUpdatedAt(res.updated_at);
+    setDirty(false);
+    setLoaded(true);
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api.updateSqlPrompt(prompt);
+      await load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const reset = async () => {
+    if (!confirm("Reset karke default prompt pe wapas jaana hai? Aapke changes gum ho jaayenge.")) return;
+    setSaving(true);
+    try {
+      await api.resetSqlPrompt();
+      await load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <SectionCard
+      title="SQL Generation Prompt"
+      icon={<FileClock size={14} color={palette.amber} />}
+      action={
+        <div style={{ display: "flex", gap: 6 }}>
+          {!isDefault && <PillButton onClick={reset} disabled={saving}>Reset to default</PillButton>}
+          <PillButton tone="amber" onClick={save} disabled={saving || !dirty}>{saving ? "Saving..." : "Save prompt"}</PillButton>
+        </div>
+      }
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+        Yeh woh system prompt hai jo LLM ko har query pe schema ke saath bheja jaata hai — yahan se edit karo,
+        code change ya restart ki zaroorat nahi. {isDefault ? "Abhi default prompt use ho raha hai." : `Custom prompt active hai${updatedAt ? ` · last saved ${new Date(updatedAt).toLocaleString()}` : ""}.`}
+      </div>
+      {loaded && (
+        <textarea
+          value={prompt}
+          onChange={(e) => { setPrompt(e.target.value); setDirty(true); }}
+          rows={14}
+          style={{
+            width: "100%", boxSizing: "border-box", background: palette.surface,
+            border: `1px solid ${palette.border}`, borderRadius: 6, padding: 10,
+            color: palette.textPrimary, fontSize: 12, fontFamily: "'JetBrains Mono', monospace",
+            resize: "vertical", lineHeight: 1.5,
+          }}
+        />
+      )}
+      <div style={{ marginTop: 8, fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
+        <AlertCircle size={10} /> Prompt ko galat edit karne se SQL generation break ho sakta hai — save karne se pehle test query zaroor chala lena.
+      </div>
+    </SectionCard>
+  );
+}
+
+function BusinessGlossaryCard({ activeConnectionId, schema }) {
+  const [terms, setTerms] = useState([]);
+  const [editingId, setEditingId] = useState(null);
+  const [term, setTerm] = useState("");
+  const [synonyms, setSynonyms] = useState("");
+  const [selectedTable, setSelectedTable] = useState("");
+  const [column, setColumn] = useState("");
+  const [description, setDescription] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [lastGenResult, setLastGenResult] = useState(null);
+
+  const tableNames = schema ? Object.keys(schema) : [];
+  const columnsForTable = schema?.[selectedTable]?.columns || [];
+
+  const load = async () => {
+    if (!activeConnectionId) return setTerms([]);
+    setTerms(await api.listGlossaryTerms(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+  useEffect(() => { if (tableNames.length && !selectedTable) setSelectedTable(tableNames[0]); }, [schema]);
+
+  const resetForm = () => {
+    setEditingId(null); setTerm(""); setSynonyms(""); setColumn(""); setDescription("");
+  };
+
+  const save = async () => {
+    if (!term.trim() || !selectedTable || !activeConnectionId) return;
+    setSaving(true);
+    try {
+      const payload = {
+        connection_id: activeConnectionId, term: term.trim(),
+        synonyms: synonyms.trim() || null, table_name: selectedTable,
+        column_name: column || null, description: description.trim() || null,
+      };
+      if (editingId) await api.updateGlossaryTerm(editingId, payload);
+      else await api.addGlossaryTerm(payload);
+      resetForm();
+      load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const generate = async () => {
+    setGenerating(true);
+    try {
+      const res = await api.generateGlossary(activeConnectionId);
+      setLastGenResult(res);
+      await load();
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const review = async (id, status) => {
+    await api.reviewGlossaryTerm(id, status);
+    load();
+  };
+
+  const suggested = terms.filter((t) => t.status === "suggested");
+  const confirmed = terms.filter((t) => t.status !== "suggested" && t.status !== "rejected");
+  const rejected = terms.filter((t) => t.status === "rejected");
+
+  const TermRow = ({ t, showReview }) => (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+      <div>
+        <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>
+          "{t.term}" {t.synonyms && <span style={{ color: palette.textSecondary, fontFamily: "inherit", fontSize: 11 }}>({t.synonyms})</span>}
+        </div>
+        <div style={{ fontSize: 11, color: palette.textSecondary }}>
+          → {t.table_name}{t.column_name ? `.${t.column_name}` : " (whole table)"} {t.description && `· ${t.description}`}
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+        {showReview ? (
+          <>
+            <PillButton tone="teal" onClick={() => review(t.id, "confirmed")}>Confirm</PillButton>
+            <PillButton tone="danger" onClick={() => review(t.id, "rejected")}>Reject</PillButton>
+          </>
+        ) : (
+          <>
+            <PillButton onClick={() => {
+              setEditingId(t.id); setTerm(t.term); setSynonyms(t.synonyms || "");
+              setSelectedTable(t.table_name); setColumn(t.column_name || ""); setDescription(t.description || "");
+            }}><Pencil size={11} /></PillButton>
+            <PillButton tone="danger" onClick={async () => { await api.deleteGlossaryTerm(t.id); load(); }}><Trash2 size={11} /></PillButton>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <SectionCard
+      title="Business Glossary"
+      icon={<FileClock size={14} color={palette.amber} />}
+      action={<PillButton tone="amber" onClick={generate} disabled={!activeConnectionId || generating}>{generating ? "Generating..." : "Auto-suggest terms"}</PillButton>}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Domain terms ko real table/column se map karo — jaise "TPA" ya "claim status". Manually add karo,
+        ya "Auto-suggest terms" se LLM se schema ke unclear/abbreviated column names ke liye suggestions
+        generate karwao — woh bhi pehle yahan review ke liye aate hain, seedha live nahi hote.
+      </div>
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+      {lastGenResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastGenResult.new_suggestions} naye suggestions mile ({lastGenResult.total_candidates_found} total is baar).</div>}
+
+      {activeConnectionId && (
+        <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <input
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+              placeholder='Business term (e.g. "TPA")'
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+            <input
+              value={synonyms}
+              onChange={(e) => setSynonyms(e.target.value)}
+              placeholder="Synonyms, comma-separated (optional)"
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+            <select value={selectedTable} onChange={(e) => { setSelectedTable(e.target.value); setColumn(""); }} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              {tableNames.length === 0 && <option value="">Select a connection with schema</option>}
+              {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+            <select value={column} onChange={(e) => setColumn(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              <option value="">★ Whole table (no specific column)</option>
+              {columnsForTable.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+            </select>
+          </div>
+          <input
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Short business-meaning note (optional) — shown to the LLM"
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: 10 }}
+          />
+          <div style={{ display: "flex", gap: 8 }}>
+            <PillButton tone="amber" onClick={save} disabled={saving}>{saving ? "Saving..." : editingId ? "Update term" : "Add term"}</PillButton>
+            {editingId && <PillButton onClick={resetForm}>Cancel</PillButton>}
+          </div>
+        </div>
+      )}
+
+      {suggested.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.amber, fontWeight: 600, margin: "8px 0 4px" }}>Review pending ({suggested.length})</div>
+          {suggested.map((t) => <TermRow key={t.id} t={t} showReview />)}
+        </>
+      )}
+
+      {confirmed.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.teal, fontWeight: 600, margin: "12px 0 4px" }}>Active ({confirmed.length})</div>
+          {confirmed.map((t) => <TermRow key={t.id} t={t} showReview={false} />)}
+        </>
+      )}
+
+      {rejected.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.textSecondary, fontWeight: 600, margin: "12px 0 4px" }}>Rejected ({rejected.length})</div>
+          {rejected.map((t) => <TermRow key={t.id} t={t} showReview={false} />)}
+        </>
+      )}
+
+      {terms.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi glossary term nahi hai — upar se add karo ya auto-suggest karwao.</div>}
+    </SectionCard>
+  );
+}
+
+function RelationshipAnalyzerCard({ activeConnectionId }) {
+  const [rels, setRels] = useState([]);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [lastResult, setLastResult] = useState(null);
+
+  const load = async () => {
+    if (!activeConnectionId) return setRels([]);
+    setRels(await api.listRelationships(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  const runAnalyze = async () => {
+    setAnalyzing(true);
+    try {
+      const res = await api.analyzeRelationships(activeConnectionId);
+      setLastResult(res);
+      await load();
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const review = async (id, status) => {
+    await api.reviewRelationship(id, status);
+    load();
+  };
+
+  const suggested = rels.filter((r) => r.status === "suggested");
+  const confirmed = rels.filter((r) => r.status === "confirmed");
+  const rejected = rels.filter((r) => r.status === "rejected");
+
+  const RelRow = ({ r, showActions }) => (
+    <div style={{ padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>
+          {r.from_table}.{r.from_column} → {r.to_table}.{r.to_column}
+          <span style={{ marginLeft: 8, fontSize: 10, color: r.confidence === "high" ? palette.teal : palette.textSecondary }}>{r.confidence}</span>
+        </div>
+        {showActions && (
+          <div style={{ display: "flex", gap: 6 }}>
+            <PillButton tone="teal" onClick={() => review(r.id, "confirmed")}>Confirm</PillButton>
+            <PillButton tone="danger" onClick={() => review(r.id, "rejected")}>Reject</PillButton>
+          </div>
+        )}
+        {!showActions && (
+          <PillButton onClick={() => review(r.id, "suggested")}>Undo</PillButton>
+        )}
+      </div>
+      <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 2 }}>{r.reason}</div>
+    </div>
+  );
+
+  return (
+    <SectionCard
+      title="Relationship Analyzer"
+      icon={<FileClock size={14} color={palette.amber} />}
+      action={<PillButton tone="amber" onClick={runAnalyze} disabled={!activeConnectionId || analyzing}>{analyzing ? "Analyzing..." : "Analyze schema"}</PillButton>}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+        Schema mein columns ke naam se joins detect karta hai jaha FK constraint declared nahi hai
+        (bahut common hota hai real-world DBs mein). Sirf tumhare "Confirm" karne ke baad hi
+        yeh relationship LLM ko bheji jaati hai — bina review ke koi bhi guess query mein use nahi hoti.
+      </div>
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+      {lastResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastResult.new_suggestions} naye suggestions mile ({lastResult.total_candidates_found} total candidates is baar).</div>}
+
+      {suggested.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.amber, fontWeight: 600, margin: "8px 0 4px" }}>Review pending ({suggested.length})</div>
+          {suggested.map((r) => <RelRow key={r.id} r={r} showActions />)}
+        </>
+      )}
+
+      {confirmed.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.teal, fontWeight: 600, margin: "12px 0 4px" }}>Confirmed — active in prompts ({confirmed.length})</div>
+          {confirmed.map((r) => <RelRow key={r.id} r={r} showActions={false} />)}
+        </>
+      )}
+
+      {rejected.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.textSecondary, fontWeight: 600, margin: "12px 0 4px" }}>Rejected ({rejected.length})</div>
+          {rejected.map((r) => <RelRow key={r.id} r={r} showActions={false} />)}
+        </>
+      )}
+
+      {activeConnectionId && rels.length === 0 && (
+        <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi relationship analyze nahi hui — "Analyze schema" pe click karo.</div>
+      )}
+    </SectionCard>
+  );
+}
+
+function SemanticLayerCard({ activeConnectionId }) {
+  const [descriptions, setDescriptions] = useState([]);
+  const [generating, setGenerating] = useState(false);
+  const [lastResult, setLastResult] = useState(null);
+  const [editingId, setEditingId] = useState(null);
+  const [editText, setEditText] = useState("");
+
+  const load = async () => {
+    if (!activeConnectionId) return setDescriptions([]);
+    setDescriptions(await api.listTableDescriptions(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  const generate = async () => {
+    setGenerating(true);
+    try {
+      const res = await api.generateTableDescriptions(activeConnectionId);
+      setLastResult(res);
+      await load();
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const review = async (id, status, description) => {
+    await api.reviewTableDescription(id, status, description);
+    setEditingId(null);
+    load();
+  };
+
+  const suggested = descriptions.filter((d) => d.status === "suggested");
+  const confirmed = descriptions.filter((d) => d.status === "confirmed");
+  const rejected = descriptions.filter((d) => d.status === "rejected");
+
+  const DescRow = ({ d, showReview }) => (
+    <div style={{ padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+      <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace", marginBottom: 3 }}>{d.table_name}</div>
+      {editingId === d.id ? (
+        <div style={{ display: "flex", gap: 6 }}>
+          <input
+            value={editText}
+            onChange={(e) => setEditText(e.target.value)}
+            style={{ flex: 1, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12 }}
+          />
+          <PillButton tone="teal" onClick={() => review(d.id, "confirmed", editText)}>Save & confirm</PillButton>
+        </div>
+      ) : (
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+          <div style={{ fontSize: 11.5, color: palette.textSecondary, flex: 1 }}>{d.description}</div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            {showReview ? (
+              <>
+                <PillButton onClick={() => { setEditingId(d.id); setEditText(d.description); }}><Pencil size={11} /></PillButton>
+                <PillButton tone="teal" onClick={() => review(d.id, "confirmed")}>Confirm</PillButton>
+                <PillButton tone="danger" onClick={() => review(d.id, "rejected")}>Reject</PillButton>
+              </>
+            ) : (
+              <PillButton onClick={() => review(d.id, "suggested")}>Undo</PillButton>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <SectionCard
+      title="Semantic Layer"
+      icon={<FileClock size={14} color={palette.amber} />}
+      action={<PillButton tone="amber" onClick={generate} disabled={!activeConnectionId || generating}>{generating ? "Generating..." : "Generate table purposes"}</PillButton>}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+        Har table ka ek short business-purpose description — LLM ko sirf column names se nahi,
+        yeh bhi pata chalta hai ki table asal mein represent kya karti hai. Sirf "Confirm" kiye
+        descriptions hi query-time prompt mein jaate hain.
+      </div>
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+      {lastResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastResult.new_suggestions} naye tables mile ({lastResult.total_candidates_found} total is baar).</div>}
+
+      {suggested.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.amber, fontWeight: 600, margin: "8px 0 4px" }}>Review pending ({suggested.length})</div>
+          {suggested.map((d) => <DescRow key={d.id} d={d} showReview />)}
+        </>
+      )}
+      {confirmed.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.teal, fontWeight: 600, margin: "12px 0 4px" }}>Active ({confirmed.length})</div>
+          {confirmed.map((d) => <DescRow key={d.id} d={d} showReview={false} />)}
+        </>
+      )}
+      {rejected.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.textSecondary, fontWeight: 600, margin: "12px 0 4px" }}>Rejected ({rejected.length})</div>
+          {rejected.map((d) => <DescRow key={d.id} d={d} showReview={false} />)}
+        </>
+      )}
+      {activeConnectionId && descriptions.length === 0 && (
+        <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi description nahi hai — "Generate table purposes" pe click karo.</div>
+      )}
+    </SectionCard>
+  );
+}
+
+function SchemaProfilerCard({ activeConnectionId }) {
+  const [profile, setProfile] = useState(null);
+  const [profiling, setProfiling] = useState(false);
+  const [includeSamples, setIncludeSamples] = useState(false);
+  const [expandedTable, setExpandedTable] = useState(null);
+
+  const load = async () => {
+    if (!activeConnectionId) return setProfile(null);
+    const res = await api.getSchemaProfile(activeConnectionId);
+    setProfile(res.profiled ? res : null);
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  const runProfile = async () => {
+    setProfiling(true);
+    try {
+      await api.profileSchema(activeConnectionId, includeSamples);
+      await load();
+    } finally {
+      setProfiling(false);
+    }
+  };
+
+  const tableEntries = profile ? Object.entries(profile.tables) : [];
+  const lookupCount = tableEntries.filter(([, t]) => t.is_lookup_table).length;
+
+  return (
+    <SectionCard
+      title="Schema Profiler"
+      icon={<FileClock size={14} color={palette.amber} />}
+      action={<PillButton tone="amber" onClick={runProfile} disabled={!activeConnectionId || profiling}>{profiling ? "Profiling..." : "Profile schema"}</PillButton>}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 8 }}>
+        Har table ka ek bounded sample padhta hai (poora table scan nahi) — null%, distinct values,
+        aur lookup/reference tables detect karta hai. Yeh full accuracy nahi, ek estimate hai.
+      </div>
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: palette.textSecondary, marginBottom: 10, cursor: "pointer" }}>
+        <input type="checkbox" checked={includeSamples} onChange={(e) => setIncludeSamples(e.target.checked)} />
+        Include sample values (sensitive-looking columns jaise password/salary/SSN kabhi include nahi hote, chahe yeh on ho)
+      </label>
+
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+      {!profile && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi profile nahi hai — "Profile schema" pe click karo.</div>}
+
+      {profile && (
+        <>
+          <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>
+            {tableEntries.length} tables profiled · {lookupCount} lookup/reference tables detected · last run {new Date(profile.profiled_at).toLocaleString()}
+          </div>
+          {tableEntries.map(([tableName, t]) => (
+            <div key={tableName} style={{ borderBottom: `1px solid ${palette.border}`, padding: "6px 0" }}>
+              <div
+                onClick={() => setExpandedTable(expandedTable === tableName ? null : tableName)}
+                style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}
+              >
+                <span style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>
+                  {tableName} {t.is_lookup_table && <span style={{ color: palette.teal, fontSize: 10 }}>· lookup table</span>}
+                  {t.error && <span style={{ color: palette.danger, fontSize: 10 }}>· error</span>}
+                </span>
+                <span style={{ fontSize: 10.5, color: palette.textSecondary }}>{t.row_count_sampled ?? "?"} rows sampled</span>
+              </div>
+              {expandedTable === tableName && !t.error && (
+                <div style={{ marginTop: 6, paddingLeft: 10 }}>
+                  {Object.entries(t.columns || {}).map(([col, stats]) => (
+                    <div key={col} style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 3 }}>
+                      <span style={{ color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{col}</span>
+                      {" — "}{stats.null_pct_sampled}% null, {stats.distinct_count_sampled} distinct
+                      {stats.sample_values && ` · e.g. ${stats.sample_values.slice(0, 3).join(", ")}`}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {expandedTable === tableName && t.error && (
+                <div style={{ marginTop: 6, fontSize: 11, color: palette.danger }}>{t.error}</div>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+    </SectionCard>
+  );
+}
+
+function LearningStoreCard({ activeConnectionId }) {
+  const [stats, setStats] = useState(null);
+  const [negatives, setNegatives] = useState([]);
+  const [showNegatives, setShowNegatives] = useState(false);
+
+  const load = async () => {
+    setStats(await api.getLearningStats(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  const loadNegatives = async () => {
+    setNegatives(await api.getNegativeExamples(activeConnectionId));
+    setShowNegatives(true);
+  };
+
+  const exportData = async () => {
+    const data = await api.exportLearningData(activeConnectionId);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "learning_store_export.json";
+    a.click();
+  };
+
+  return (
+    <SectionCard
+      title="Learning Store"
+      icon={<FileClock size={14} color={palette.amber} />}
+      action={<PillButton tone="amber" onClick={exportData}><Download size={11} /> Export</PillButton>}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+        User feedback (👍/👎) yahan consolidate hota hai — 👎 wale corrections future mein prompt/glossary
+        improve karne ke kaam aayenge. Kuch bhi automatically apply nahi hota, sirf review ke liye hai.
+      </div>
+      {stats && (
+        <div style={{ display: "flex", gap: 16, marginBottom: 10, fontSize: 12 }}>
+          <div><span style={{ color: palette.teal, fontWeight: 600 }}>{stats.positive_feedback}</span> <span style={{ color: palette.textSecondary }}>👍</span></div>
+          <div><span style={{ color: palette.danger, fontWeight: 600 }}>{stats.negative_feedback}</span> <span style={{ color: palette.textSecondary }}>👎</span></div>
+          <div><span style={{ color: palette.textPrimary, fontWeight: 600 }}>{stats.negative_with_correction}</span> <span style={{ color: palette.textSecondary }}>with correction</span></div>
+          <div><span style={{ color: palette.textSecondary }}>{stats.no_feedback} no feedback</span></div>
+        </div>
+      )}
+      {!showNegatives && <PillButton onClick={loadNegatives}>View 👎 worklist</PillButton>}
+      {showNegatives && negatives.map((n, i) => (
+        <div key={i} style={{ padding: "8px 0", borderBottom: `1px solid ${palette.border}`, fontSize: 11.5 }}>
+          <div style={{ color: palette.textPrimary }}>{n.question}</div>
+          <div style={{ color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, marginTop: 2 }}>generated: {n.generated_sql}</div>
+          {n.corrected_sql && <div style={{ color: palette.teal, fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, marginTop: 2 }}>corrected: {n.corrected_sql}</div>}
+        </div>
+      ))}
+      {showNegatives && negatives.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>Koi 👎 feedback abhi tak nahi hai.</div>}
+    </SectionCard>
+  );
+}
+
+function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema }) {
+  const [showAddConn, setShowAddConn] = useState(false);
+  const [showAddRule, setShowAddRule] = useState(false);
+  const [editingRule, setEditingRule] = useState(null);
+  const [showAddMap, setShowAddMap] = useState(false);
+  const [editingMap, setEditingMap] = useState(null);
+  const [rules, setRules] = useState([]);
+  const [identityMaps, setIdentityMaps] = useState([]);
+  const [users, setUsers] = useState([]);
+  const [auditLog, setAuditLog] = useState([]);
+  const [testResults, setTestResults] = useState({});
+
+  const loadRules = async () => {
+    if (!activeConnectionId) return setRules([]);
+    setRules(await api.listRules(activeConnectionId));
+  };
+  const loadIdentityMaps = async () => {
+    if (!activeConnectionId) return setIdentityMaps([]);
+    setIdentityMaps(await api.listIdentityMaps(activeConnectionId));
+  };
+  const loadUsers = async () => setUsers(await api.listUsers());
+  const loadAuditLog = async () => setAuditLog(await api.getAuditLog());
+
+  useEffect(() => {
+    loadRules();
+    loadIdentityMaps();
+    loadUsers();
+    loadAuditLog();
+  }, [activeConnectionId]);
+
+  const testConn = async (id) => {
+    const res = await api.testConnection(id);
+    setTestResults({ ...testResults, [id]: res });
+    refreshConnections();
+  };
+
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
+      <div style={{ maxWidth: 860, margin: "0 auto" }}>
+        <div style={{ fontSize: 18, fontWeight: 600, color: palette.textPrimary, marginBottom: 2, fontFamily: "'JetBrains Mono', monospace" }}>Admin</div>
+        <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users aur rules — sab yahin se, live backend ke saath.</div>
+
+        <SectionCard title="Connections" icon={<Database size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddConn(!showAddConn)}><span data-testid="toggle-add-connection"><Plus size={12} /> Add connection</span></PillButton>}>
+          {showAddConn && <AddConnectionForm onSaved={() => { setShowAddConn(false); refreshConnections(); }} onCancel={() => setShowAddConn(false)} />}
+          {connections.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No connections yet — add one above.</div>}
+          {connections.map((c) => (
+            <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <Circle size={7} fill={c.status === "connected" ? palette.teal : palette.danger} color={c.status === "connected" ? palette.teal : palette.danger} />
+                <div>
+                  <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{c.name}</div>
+                  <div style={{ fontSize: 10.5, color: palette.textSecondary }}>{c.db_type} {testResults[c.id] && `· ${testResults[c.id].message}`}</div>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <PillButton onClick={() => testConn(c.id)}>Test</PillButton>
+                <PillButton tone="danger" onClick={async () => { await api.deleteConnection(c.id); refreshConnections(); }}><Trash2 size={11} /></PillButton>
+              </div>
+            </div>
+          ))}
+        </SectionCard>
+
+        <SectionCard title="Users & Roles" icon={<Users size={14} color={palette.amber} />}>
+          <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+            Har user ko koi bhi role naam de sakte ho — "hr", "account", "finance" — sirf "admin"/"user" tak limited nahi. Access Rules mein isi role naam se restrictions banti hain.
+          </div>
+          {users.map((u) => (
+            <UserRoleRow key={u.id} user={u} onUpdated={loadUsers} />
+          ))}
+        </SectionCard>
+
+        <SectionCard title="Model Settings" icon={<Cpu size={14} color={palette.amber} />}>
+          {models.map((m) => (
+            <div key={m.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}`, opacity: m.provider === "Groq" ? 1 : 0.5 }}>
+              <div style={{ fontSize: 12.5, color: palette.textPrimary }}>{m.name} <span style={{ color: palette.textSecondary, fontWeight: 400 }}>· {m.provider}</span></div>
+              <span style={{ fontSize: 10.5, color: m.provider === "Groq" ? palette.teal : palette.textSecondary }}>{m.provider === "Groq" ? "live" : "not connected"}</span>
+            </div>
+          ))}
+          <div style={{ marginTop: 10, fontSize: 11, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
+            <Lock size={10} /> API keys are set via .env for now — key management UI is a Phase 2 item.
+          </div>
+        </SectionCard>
+
+        <SqlPromptCard />
+
+        <SectionCard title="Access Rules" icon={<ShieldCheck size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => { setEditingRule(null); setShowAddRule(!showAddRule); }} disabled={!activeConnectionId}><Plus size={12} /> Add rule</PillButton>}>
+          {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+          {(showAddRule || editingRule) && activeConnectionId && (
+            <AddRuleForm
+              connectionId={activeConnectionId}
+              knownGroups={[...new Set(users.map((u) => u.group))]}
+              schema={activeSchema}
+              editingRule={editingRule}
+              onSaved={() => { setShowAddRule(false); setEditingRule(null); loadRules(); }}
+              onCancel={() => { setShowAddRule(false); setEditingRule(null); }}
+            />
+          )}
+          {rules.map((r) => (
+            <div key={r.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
+              <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{r.table}{r.column !== "*" ? `.${r.column}` : ""}</div>
+              <div style={{ fontSize: 11.5, color: palette.textSecondary }}>{r.rule_type === "block" ? (r.column === "*" ? "Whole table blocked" : "Column blocked") : `Own row (${r.owner_column})`} · {r.group}</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <PillButton onClick={() => { setShowAddRule(false); setEditingRule(r); }}><Pencil size={11} /></PillButton>
+                <PillButton tone="danger" onClick={async () => { await api.deleteRule(r.id); loadRules(); }}><Trash2 size={11} /></PillButton>
+              </div>
+            </div>
+          ))}
+        </SectionCard>
+
+        <SectionCard title="User Identity Mapping" icon={<Users size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => { setEditingMap(null); setShowAddMap(!showAddMap); }} disabled={!activeConnectionId}><Plus size={12} /> Add mapping</PillButton>}>
+          {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+          <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+            Links an app user to their row in the client database — required for any "Own row only" rule to work (e.g. "meri salary" only works once Fatima is mapped to employees.email = fatima@company.sa).
+          </div>
+          {(showAddMap || editingMap) && activeConnectionId && (
+            <AddIdentityMapForm
+              connectionId={activeConnectionId}
+              users={users}
+              schema={activeSchema}
+              editingMap={editingMap}
+              onSaved={() => { setShowAddMap(false); setEditingMap(null); loadIdentityMaps(); }}
+              onCancel={() => { setShowAddMap(false); setEditingMap(null); }}
+            />
+          )}
+          {identityMaps.map((m) => (
+            <div key={m.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
+              <div style={{ fontSize: 12.5, color: palette.textPrimary }}>{m.user_name}</div>
+              <div style={{ fontSize: 11.5, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace" }}>{m.table_name}.{m.match_column} = {m.match_value}</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <PillButton onClick={() => { setShowAddMap(false); setEditingMap(m); }}><Pencil size={11} /></PillButton>
+                <PillButton tone="danger" onClick={async () => { await api.deleteIdentityMap(m.id); loadIdentityMaps(); }}><Trash2 size={11} /></PillButton>
+              </div>
+            </div>
+          ))}
+        </SectionCard>
+
+        <RoleCapabilitiesCard activeConnectionId={activeConnectionId} knownGroups={[...new Set(users.map((u) => u.group))]} schema={activeSchema} />
+
+        <LearningStoreCard activeConnectionId={activeConnectionId} />
+
+        <SchemaProfilerCard activeConnectionId={activeConnectionId} />
+
+        <SemanticLayerCard activeConnectionId={activeConnectionId} />
+
+        <RelationshipAnalyzerCard activeConnectionId={activeConnectionId} />
+
+        <BusinessGlossaryCard activeConnectionId={activeConnectionId} schema={activeSchema} />
+
+        <UserOverridesCard activeConnectionId={activeConnectionId} users={users} schema={activeSchema} />
+
+        <SectionCard title="Cache" icon={<SlidersHorizontal size={14} color={palette.amber} />}>
+          <PillButton tone="danger" onClick={async () => { await api.clearCache(activeConnectionId); alert("Cache cleared"); }}><Trash2 size={11} /> Clear cache{activeConnectionId ? " for this connection" : " (all)"}</PillButton>
+        </SectionCard>
+
+        <SectionCard title="Audit Log" icon={<FileClock size={14} color={palette.amber} />}>
+          {auditLog.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No queries logged yet.</div>}
+          {auditLog.map((l, i) => (
+            <div key={i} style={{ padding: "8px 0", borderBottom: `1px solid ${palette.border}`, fontSize: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span style={{ color: palette.textPrimary }}>user #{l.user_id}</span>
+                <span style={{ color: palette.textSecondary, flex: 1, margin: "0 12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{l.question}</span>
+                <span style={{ color: l.status === "ok" ? palette.teal : palette.danger }}>{l.status}</span>
+              </div>
+              <div style={{ display: "flex", gap: 12, marginTop: 3, fontSize: 10.5, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace" }}>
+                {l.model_used && <span>model: {l.model_used}</span>}
+                <span>in: {l.input_tokens ?? 0} tok</span>
+                <span>out: {l.output_tokens ?? 0} tok</span>
+                <span>rows: {l.row_count ?? 0}</span>
+              </div>
+              {l.sql && <div style={{ marginTop: 3, fontSize: 10.5, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace", whiteSpace: "pre-wrap" }}>{l.sql}</div>}
+              {l.error_message && <div style={{ marginTop: 3, fontSize: 10.5, color: palette.danger }}>{l.error_message}</div>}
+            </div>
+          ))}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [user, setUser] = useState(getStoredUser());
+  const [model, setModel] = useState(models[0]);
+  const [input, setInput] = useState("");
+  const [messages, setMessages] = useState([]);
+  const [view, setView] = useState("chat");
+  const [connections, setConnections] = useState([]);
+  const [activeConnectionId, setActiveConnectionId] = useState(null);
+  const [schema, setSchema] = useState(null);
+  const [sessionId, setSessionId] = useState(null);
+  const [sessions, setSessions] = useState([]);
+  const [sending, setSending] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+  const [sessionNotice, setSessionNotice] = useState(null);
+
+  const refreshConnections = async () => {
+    try {
+      const list = await api.listConnections();
+      setConnections(list);
+      if (!activeConnectionId && list.length > 0) setActiveConnectionId(list[0].id);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError("Can't reach the backend at localhost:8000 — is `uvicorn app.main:app --reload` running?");
+    }
+  };
+
+  const loadSessions = async (connectionId) => {
+    const list = await api.listSessions(connectionId);
+    setSessions(list);
+    return list;
+  };
+
+  const newChat = async () => {
+    if (!activeConnectionId) return;
+    const s = await api.createSession(activeConnectionId);
+    setSessionId(s.id);
+    setMessages([]);
+    loadSessions(activeConnectionId);
+  };
+
+  const selectSession = async (id) => {
+    setSessionId(id);
+    const history = await api.getHistory(id);
+    setMessages(
+      history.map((h) => ({
+        role: "user",
+        text: h.question,
+        _historical: true,
+      })).flatMap((m, i) => [
+        m,
+        { role: "assistant", text: history[i].status === "ok" ? `${history[i].row_count} row(s) returned.` : history[i].status, sql: history[i].sql },
+      ])
+    );
+  };
+
+  const deleteSession = async (id) => {
+    await api.deleteSession(id);
+    const remaining = sessions.filter((s) => s.id !== id);
+    setSessions(remaining);
+    if (id !== sessionId) return;
+    setMessages([]);
+    if (remaining.length > 0) {
+      selectSession(remaining[0].id);
+    } else {
+      setSessionId(null);
+      newChat();
+    }
+  };
+
+  useEffect(() => { if (user) refreshConnections(); }, [user]);
+
+  useEffect(() => {
+    if (!activeConnectionId) return;
+    if (user.group === "admin") {
+      api.getSchema(activeConnectionId).then(setSchema).catch(() => setSchema(null));
+    }
+    loadSessions(activeConnectionId).then((list) => {
+      if (list.length > 0) selectSession(list[0].id);
+      else newChat();
+    });
+  }, [activeConnectionId]);
+
+  const activeConnection = connections.find((c) => c.id === activeConnectionId);
+
+  const logout = (reason) => {
+    setToken(null);
+    setStoredUser(null);
+    setUser(null);
+    setConnections([]);
+    setActiveConnectionId(null);
+    setMessages([]);
+    setSessionNotice(reason || null);
+  };
+
+  // api.js dispatches this the moment any request comes back 401 (expired/invalid
+  // token) — without this, a stale `user` object in state would keep the chat UI
+  // rendered even though the backend has already stopped honoring the session.
+  useEffect(() => {
+    const onExpired = () => logout("Your session expired — please log in again.");
+    window.addEventListener("auth:expired", onExpired);
+    return () => window.removeEventListener("auth:expired", onExpired);
+  }, []);
+
+  const send = async () => {
+    if (!input.trim() || !activeConnectionId || sending) return;
+    const question = input.trim();
+    setMessages((m) => [...m, { role: "user", text: question }]);
+    setInput("");
+    setSending(true);
+
+    try {
+      const res = await api.sendQuery({
+        connection_id: activeConnectionId,
+        session_id: sessionId,
+        question,
+        model: model.provider === "Groq" ? model.id : undefined,
+      });
+
+      if (res.needs_clarification) {
+        setMessages((m) => [...m, { role: "guard", text: res.clarification_question }]);
+      } else {
+        setMessages((m) => [...m, {
+          role: "assistant",
+          text: res.summary || `${res.row_count} row(s) returned.`,
+          sql: res.sql,
+          columns: res.columns,
+          rows: res.rows,
+          fromCache: res.from_cache,
+          queryLogId: res.query_log_id,
+          visualization: res.visualization,
+        }]);
+      }
+    } catch (e) {
+      setMessages((m) => [...m, { role: "error", text: e.message }]);
+    } finally {
+      setSending(false);
+      loadSessions(activeConnectionId);
+    }
+  };
+
+  if (!user) {
+    return <LoginScreen onAuthed={(u) => { setSessionNotice(null); setUser(u); }} notice={sessionNotice} />;
+  }
+
+  return (
+    <div style={{ display: "flex", height: "100vh", background: palette.bg, fontFamily: "Inter, system-ui, sans-serif" }}>
+      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+      <NavRail view={view} setView={setView} isAdmin={user.group === "admin"} />
+      {view === "chat" && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={user.group === "admin"} />}
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+        <TopBar model={model} setModel={setModel} connections={connections} activeConnectionId={activeConnectionId} setActiveConnectionId={setActiveConnectionId} user={user} onLogout={logout} />
+
+        {loadError && (
+          <div style={{ margin: 16, padding: 12, border: `1px solid ${palette.danger}66`, background: "#D96C6C14", color: palette.danger, borderRadius: 8, fontSize: 12.5 }}>
+            {loadError}
+          </div>
+        )}
+
+        {view === "chat" ? (
+          <>
+            <div data-testid="messages-container" style={{ flex: 1, overflowY: "auto", padding: "20px 24px" }}>
+              <div style={{ maxWidth: 720, margin: "0 auto" }}>
+                {messages.length === 0 && !loadError && (
+                  <div style={{ color: palette.textSecondary, fontSize: 13, textAlign: "center", marginTop: 60 }}>
+                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : user.group === "admin" ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
+                  </div>
+                )}
+                {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={user.group === "admin"} />)}
+                {sending && (
+                  <div data-testid="sending-indicator" style={{ display: "flex", alignItems: "center", gap: 8, color: palette.textSecondary, fontSize: 12.5 }}>
+                    <Loader2 size={13} /> generating SQL...
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div style={{ padding: "14px 24px 20px", borderTop: `1px solid ${palette.border}` }}>
+              <div style={{ maxWidth: 720, margin: "0 auto", position: "relative" }}>
+                <input
+                  data-testid="chat-input"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && send()}
+                  placeholder="apna database se ek sawal pucho..."
+                  disabled={!activeConnectionId}
+                  style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: "12px 44px 12px 14px", color: palette.textPrimary, fontSize: 13.5, outline: "none", boxSizing: "border-box" }}
+                />
+                <Send data-testid="send-button" size={16} color={palette.amber} style={{ position: "absolute", right: 14, top: 12, cursor: "pointer" }} onClick={send} />
+              </div>
+              <div style={{ maxWidth: 720, margin: "6px auto 0", fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
+                <Lock size={10} /> Row-level rules active — restricted columns hidden per user
+              </div>
+            </div>
+          </>
+        ) : user.group === "admin" ? (
+          <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} />
+        ) : (
+          <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>Ye section aapke account ke liye available nahi hai.</div>
+        )}
+      </div>
+    </div>
+  );
+}

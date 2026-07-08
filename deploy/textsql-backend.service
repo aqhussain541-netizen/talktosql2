@@ -1,0 +1,28 @@
+[Unit]
+Description=Text-to-SQL Backend (FastAPI/uvicorn)
+After=network.target
+
+[Service]
+# Adjust these two paths to match your actual server layout:
+WorkingDirectory=/opt/textsql/backend
+ExecStart=/opt/textsql/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+# --workers 1 is intentional right now: the rate limiter and query timeout are
+# in-process memory (see rate_limiter.py). Multiple workers would each keep a
+# separate counter, silently multiplying your rate limits. Bump this only after
+# moving the limiter to Redis.
+
+Restart=on-failure
+RestartSec=5
+User=textsql
+Group=textsql
+
+# Reads secrets from here — keep this file's permissions tight (chmod 600),
+# never commit it to git.
+EnvironmentFile=/opt/textsql/backend/.env
+
+# Basic hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

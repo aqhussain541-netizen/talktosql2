@@ -1,0 +1,140 @@
+// In dev, Vite falls back to localhost:8000 automatically. In production, set
+// VITE_API_URL in the frontend's .env (or build-time env) to the real deployed
+// backend URL — e.g. VITE_API_URL=https://api.yourproduct.com
+const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+
+export function getToken() {
+  return localStorage.getItem("token");
+}
+
+export function setToken(token) {
+  if (token) localStorage.setItem("token", token);
+  else localStorage.removeItem("token");
+}
+
+export function getStoredUser() {
+  const raw = localStorage.getItem("user");
+  return raw ? JSON.parse(raw) : null;
+}
+
+export function setStoredUser(user) {
+  if (user) localStorage.setItem("user", JSON.stringify(user));
+  else localStorage.removeItem("user");
+}
+
+async function request(path, options = {}) {
+  const token = getToken();
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    ...options,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      setToken(null);
+      setStoredUser(null);
+      // Only the API layer knows a request just got rejected as unauthenticated —
+      // App.jsx listens for this to drop back to the login screen immediately
+      // instead of the user only noticing on their next click.
+      window.dispatchEvent(new CustomEvent("auth:expired"));
+    }
+    throw new Error(body.detail || `Request failed: ${res.status}`);
+  }
+  return res.json();
+}
+
+export const api = {
+  // Auth
+  signup: (data) => request("/auth/signup", { method: "POST", body: JSON.stringify(data) }),
+  login: (data) => request("/auth/login", { method: "POST", body: JSON.stringify(data) }),
+  me: () => request("/auth/me"),
+
+  // Connections
+  listConnections: () => request("/connections"),
+  createConnection: (data) =>
+    request("/connections", { method: "POST", body: JSON.stringify(data) }),
+  testConnection: (id) => request(`/connections/${id}/test`, { method: "POST" }),
+  deleteConnection: (id) => request(`/connections/${id}`, { method: "DELETE" }),
+  getSchema: (id) => request(`/connections/${id}/schema`),
+
+  // Access rules
+  listRules: (connectionId) => request(`/access-rules/${connectionId}`),
+  addRule: (data) => request("/access-rules", { method: "POST", body: JSON.stringify(data) }),
+  updateRule: (id, data) => request(`/access-rules/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteRule: (id) => request(`/access-rules/${id}`, { method: "DELETE" }),
+
+  // Users
+  listUsers: () => request("/users"),
+  updateUserGroup: (userId, group) =>
+    request(`/users/${userId}/group`, { method: "PATCH", body: JSON.stringify({ group }) }),
+  listIdentityMaps: (connectionId) => request(`/identity-map/${connectionId}`),
+  addIdentityMap: (data) => request("/identity-map", { method: "POST", body: JSON.stringify(data) }),
+  updateIdentityMap: (id, data) => request(`/identity-map/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteIdentityMap: (id) => request(`/identity-map/${id}`, { method: "DELETE" }),
+
+  // Capabilities (role-level feature gating, separate from column/row data rules)
+  listCapabilities: (connectionId) => request(`/capabilities/${connectionId}`),
+  setCapability: (data) => request("/capabilities", { method: "POST", body: JSON.stringify(data) }),
+  deleteCapability: (id) => request(`/capabilities/${id}`, { method: "DELETE" }),
+  myCapabilities: (connectionId, tableName) => request(`/capabilities/${connectionId}/me?table_name=${encodeURIComponent(tableName)}`),
+
+  // Per-user capability overrides (exceptions to the group default)
+  listCapabilityOverrides: (connectionId) => request(`/capability-overrides/${connectionId}`),
+  setCapabilityOverride: (data) => request("/capability-overrides", { method: "POST", body: JSON.stringify(data) }),
+  deleteCapabilityOverride: (id) => request(`/capability-overrides/${id}`, { method: "DELETE" }),
+
+  // Chat
+  createSession: (connectionId) =>
+    request(`/chat/sessions?connection_id=${connectionId}`, { method: "POST" }),
+  listSessions: (connectionId) => request(`/chat/sessions?connection_id=${connectionId}`),
+  deleteSession: (sessionId) => request(`/chat/sessions/${sessionId}`, { method: "DELETE" }),
+  sendQuery: (payload) =>
+    request("/chat/query", { method: "POST", body: JSON.stringify(payload) }),
+  getHistory: (sessionId) => request(`/chat/history/${sessionId}`),
+  submitFeedback: (queryLogId, feedback, correctedSql) =>
+    request(`/chat/feedback/${queryLogId}`, { method: "POST", body: JSON.stringify({ feedback, corrected_sql: correctedSql }) }),
+
+  // Learning Store — consolidated feedback signal for future prompt/glossary improvements
+  getLearningStats: (connectionId) => request(`/learning-store/stats${connectionId ? `?connection_id=${connectionId}` : ""}`),
+  getNegativeExamples: (connectionId) => request(`/learning-store/negative${connectionId ? `?connection_id=${connectionId}` : ""}`),
+  getPositiveExamples: (connectionId) => request(`/learning-store/positive${connectionId ? `?connection_id=${connectionId}` : ""}`),
+  exportLearningData: (connectionId) => request(`/learning-store/export${connectionId ? `?connection_id=${connectionId}` : ""}`),
+
+  // Admin
+  getAuditLog: () => request("/audit-log"),
+  clearCache: (connectionId) =>
+    request(`/settings/clear-cache${connectionId ? `?connection_id=${connectionId}` : ""}`, { method: "POST" }),
+
+  // SQL-generation system prompt (admin-editable, DB-backed)
+  getSqlPrompt: () => request("/settings/sql-prompt"),
+  updateSqlPrompt: (prompt) =>
+    request("/settings/sql-prompt", { method: "PATCH", body: JSON.stringify({ prompt }) }),
+  resetSqlPrompt: () => request("/settings/sql-prompt/reset", { method: "POST" }),
+
+  // Business glossary (domain term -> table/column mapping, per connection)
+  listGlossaryTerms: (connectionId) => request(`/glossary/${connectionId}`),
+  addGlossaryTerm: (data) => request("/glossary", { method: "POST", body: JSON.stringify(data) }),
+  updateGlossaryTerm: (id, data) => request(`/glossary/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteGlossaryTerm: (id) => request(`/glossary/${id}`, { method: "DELETE" }),
+  generateGlossary: (connectionId) => request(`/connections/${connectionId}/generate-glossary`, { method: "POST" }),
+  reviewGlossaryTerm: (id, status) => request(`/glossary/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }),
+
+  // Relationship analyzer (naming-convention join detection, admin-reviewed)
+  analyzeRelationships: (connectionId) => request(`/connections/${connectionId}/analyze-relationships`, { method: "POST" }),
+  listRelationships: (connectionId) => request(`/connections/${connectionId}/relationships`),
+  reviewRelationship: (id, status) => request(`/relationships/${id}`, { method: "PATCH", body: JSON.stringify({ status }) }),
+
+  // Semantic layer — table-level business-purpose descriptions
+  generateTableDescriptions: (connectionId) => request(`/connections/${connectionId}/generate-table-descriptions`, { method: "POST" }),
+  listTableDescriptions: (connectionId) => request(`/connections/${connectionId}/table-descriptions`),
+  reviewTableDescription: (id, status, description) =>
+    request(`/table-descriptions/${id}`, { method: "PATCH", body: JSON.stringify({ status, description }) }),
+
+  // Schema Profiler — null%, distinct values, lookup-table detection
+  profileSchema: (connectionId, includeSampleValues) =>
+    request(`/connections/${connectionId}/profile-schema`, { method: "POST", body: JSON.stringify({ include_sample_values: includeSampleValues }) }),
+  getSchemaProfile: (connectionId) => request(`/connections/${connectionId}/schema-profile`),
+};

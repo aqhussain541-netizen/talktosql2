@@ -1,0 +1,129 @@
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class Settings:
+    # "development" -> missing secrets get an auto-generated throwaway key + warning.
+    # "production"  -> missing secrets crash the app at startup. Set ENV=production
+    # in the real deployment's .env before handing this to a paying customer.
+    ENV: str = os.getenv("ENV", "development")
+
+    # App's own metadata database (stores connections, users, cache, logs)
+    APP_DB_URL: str = os.getenv("APP_DB_URL", "sqlite:///./app_data.db")
+
+    # Fernet key used to encrypt saved client-DB credentials and API keys.
+    # Generate one with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "")
+
+    # Default LLM provider key (can be overridden per-connection from the admin UI later)
+    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+    # Safety limits (also exposed/editable via the admin settings endpoint)
+    MAX_ROWS: int = int(os.getenv("MAX_ROWS", "500"))
+    # Clamped to 30s for the same reason as QUERY_HARD_TIMEOUT_SECONDS below.
+    QUERY_TIMEOUT_SECONDS: int = min(int(os.getenv("QUERY_TIMEOUT_SECONDS", "10")), 30)
+    CACHE_TTL_MINUTES: int = int(os.getenv("CACHE_TTL_MINUTES", "30"))
+
+    # Hard cap on tokens the SQL-generation call can produce. A generated SELECT
+    # (plus JSON wrapper) should never legitimately need more than this; caps
+    # runaway cost/latency on large schemas or malformed LLM output.
+    MAX_SQL_GEN_TOKENS: int = int(os.getenv("MAX_SQL_GEN_TOKENS", "600"))
+
+    # Per-user rate limits on /chat/query — protects both LLM cost and the
+    # customer's database from a single user (malicious or just a runaway script)
+    # hammering the endpoint. In-process only, see app/rate_limiter.py.
+    RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "10"))
+    RATE_LIMIT_PER_DAY: int = int(os.getenv("RATE_LIMIT_PER_DAY", "300"))
+
+    # Stricter, IP-keyed limits on /auth/login and /auth/signup — brute-force /
+    # credential-stuffing protection. Tighter than the query limits above since
+    # these are unauthenticated endpoints.
+    LOGIN_RATE_LIMIT_PER_MINUTE: int = int(os.getenv("LOGIN_RATE_LIMIT_PER_MINUTE", "5"))
+    LOGIN_RATE_LIMIT_PER_HOUR: int = int(os.getenv("LOGIN_RATE_LIMIT_PER_HOUR", "20"))
+
+    # Hard wall-clock cap on query execution regardless of DB type (see
+    # query_executor.py) — a last-resort safety net when the DB dialect doesn't
+    # support a native statement timeout. Clamped to 30s no matter what .env
+    # says: this is a hard enterprise SLA/resource-protection ceiling, not just
+    # a tunable default — a misconfigured .env should never be able to let one
+    # query hold a DB connection open indefinitely.
+    QUERY_HARD_TIMEOUT_SECONDS: int = min(int(os.getenv("QUERY_HARD_TIMEOUT_SECONDS", "15")), 30)
+
+    # Connection pool sizing for CUSTOMER database engines (see
+    # db_connector.py, which caches one pooled engine per connection instead of
+    # opening a fresh one per request).
+    DB_POOL_SIZE: int = int(os.getenv("DB_POOL_SIZE", "5"))
+    DB_MAX_OVERFLOW: int = int(os.getenv("DB_MAX_OVERFLOW", "10"))
+
+    # Metadata Store — how long a cached schema fetch is trusted before
+    # re-introspecting the customer's live DB. Admins can also force an
+    # immediate refresh (bypasses this) after altering the customer's schema.
+    METADATA_CACHE_TTL_MINUTES: int = int(os.getenv("METADATA_CACHE_TTL_MINUTES", "60"))
+
+    # Observability (both optional — app runs fine without either set)
+    LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
+    SENTRY_DSN: str = os.getenv("SENTRY_DSN", "")  # from sentry.io, if you want error alerting
+
+    # Optional — if set, rate limiting works correctly across multiple uvicorn
+    # workers/instances. If unset, falls back to the in-memory limiter (fine for
+    # a single-process deployment, see rate_limiter.py).
+    REDIS_URL: str = os.getenv("REDIS_URL", "")
+
+
+    # Frontend URL(s) allowed to call this API — comma-separated in .env, e.g.
+    # FRONTEND_URLS=https://app.yourcustomer.com,https://admin.yourcustomer.com
+    # Defaults to localhost so local dev keeps working without any .env change.
+    CORS_ORIGINS: list[str] = [
+        url.strip() for url in os.getenv("FRONTEND_URLS", "http://localhost:5173").split(",") if url.strip()
+    ]
+
+    # Auth
+    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "")
+    JWT_ALGORITHM: str = "HS256"
+    JWT_EXPIRE_MINUTES: int = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))  # 24h
+
+
+settings = Settings()
+
+_is_prod = settings.ENV.lower() == "production"
+
+if not settings.JWT_SECRET_KEY:
+    if _is_prod:
+        raise RuntimeError(
+            "JWT_SECRET_KEY is not set and ENV=production. Refusing to start with a "
+            "throwaway key — every restart would silently log out all users and, worse, "
+            "a new random key on each deploy makes session invalidation unpredictable. "
+            "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\" "
+            "and set it in .env."
+        )
+    import secrets
+    settings.JWT_SECRET_KEY = secrets.token_hex(32)
+    print("[WARN] No JWT_SECRET_KEY set in .env — using a temporary key for this run only "
+          "(ENV=development). Existing login sessions will be invalidated on every restart "
+          "until you set one. This would refuse to start under ENV=production.")
+
+if not settings.ENCRYPTION_KEY:
+    if _is_prod:
+        raise RuntimeError(
+            "ENCRYPTION_KEY is not set and ENV=production. Refusing to start with a "
+            "throwaway key — every saved client-DB connection's password is encrypted "
+            "with this key, and a new random key each deploy makes ALL saved credentials "
+            "permanently unreadable after a restart. Generate one with: "
+            "python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\" "
+            "and set it in .env before onboarding any real customer."
+        )
+    # Fail loudly at import time in real deployments; for local dev we generate
+    # a throwaway key so the app still boots (credentials won't survive a restart).
+    from cryptography.fernet import Fernet
+    settings.ENCRYPTION_KEY = Fernet.generate_key().decode()
+    print("[WARN] No ENCRYPTION_KEY set in .env — using a temporary key for this run only "
+          "(ENV=development). Set ENCRYPTION_KEY in .env before storing real connections. "
+          "This would refuse to start under ENV=production.")
+
+if _is_prod and any("localhost" in origin or "127.0.0.1" in origin for origin in settings.CORS_ORIGINS):
+    print("[WARN] ENV=production but FRONTEND_URLS still points at localhost — your real "
+          "frontend's domain will be blocked by CORS. Set FRONTEND_URLS in .env to your "
+          "actual deployed frontend URL(s).")

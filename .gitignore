@@ -1,0 +1,46 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Playwright e2e
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+backend/e2e_test.db
+
+# Backend runtime/local files
+backend/venv/
+**/__pycache__/
+*.pyc
+backend/*.db
+backend/.env
+backend/*.log
+backend/debug_log_export.txt
+
+# docker-compose secrets (copy .env.example -> .env and fill in real values)
+.env
+
+# Claude Code local settings (personal permission overrides, not shared)
+.claude/settings.local.json
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

@@ -1,0 +1,312 @@
+import datetime
+from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, Boolean
+from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from app.config import settings
+
+engine = create_engine(
+    settings.APP_DB_URL,
+    connect_args={"check_same_thread": False} if settings.APP_DB_URL.startswith("sqlite") else {},
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    email = Column(String, unique=True, nullable=False)
+    name = Column(String, nullable=False)
+    password_hash = Column(String, nullable=False)
+    group = Column(String, default="user")  # "admin" or "user" — drives access rules
+    is_active = Column(Boolean, default=True)  # False = disabled by an admin, blocked at auth time
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class Connection(Base):
+    __tablename__ = "connections"
+    id = Column(Integer, primary_key=True)
+    owner_id = Column(Integer, ForeignKey("users.id"))
+    name = Column(String, nullable=False)          # friendly name, e.g. "hr_db"
+    db_type = Column(String, nullable=False)        # postgresql | mysql | sqlite | mssql
+    host = Column(String)
+    port = Column(Integer)
+    database = Column(String)
+    username = Column(String)
+    encrypted_password = Column(String)
+    status = Column(String, default="unknown")      # connected | error | unknown
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class AccessRule(Base):
+    __tablename__ = "access_rules"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    table_name = Column(String, nullable=False)
+    column_name = Column(String, nullable=False)     # "*" = whole table
+    rule_type = Column(String, nullable=False)        # "block" | "own_row"
+    owner_column = Column(String, nullable=True)       # column that ties a row to a user, e.g. user_id
+    applies_to_group = Column(String, default="user")  # which access group this rule applies to
+
+
+class UserIdentityMap(Base):
+    __tablename__ = "user_identity_map"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    table_name = Column(String, nullable=False)      # which table this mapping applies to, e.g. "employees"
+    match_column = Column(String, nullable=False)     # e.g. "email" or "employee_code"
+    match_value = Column(String, nullable=False)      # e.g. "fatima@company.sa"
+
+
+class RoleCapability(Base):
+    __tablename__ = "role_capabilities"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    group = Column(String, nullable=False)              # role name, e.g. "hr", "insurance", "dr"
+    table_name = Column(String, nullable=False)          # capabilities apply per table, not connection-wide —
+                                                            # e.g. "insurance" can run reports on claims but not on salary
+    can_view_reports = Column(Boolean, default=True)      # aggregate/summary queries (SUM, AVG, COUNT, GROUP BY)
+    can_bulk_list = Column(Boolean, default=True)          # False = query MUST filter to a specific record (no full-table dumps)
+    can_export = Column(Boolean, default=True)            # CSV/Excel export
+    max_rows = Column(Integer, nullable=True)              # None = use the connection-wide default (settings.MAX_ROWS)
+
+
+class UserCapabilityOverride(Base):
+    __tablename__ = "user_capability_overrides"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    table_name = Column(String, nullable=False)
+    # Nullable = "inherit from the role/group capability" — only set the fields
+    # this specific user needs to override, leave the rest untouched.
+    can_view_reports = Column(Boolean, nullable=True)
+    can_bulk_list = Column(Boolean, nullable=True)
+    can_export = Column(Boolean, nullable=True)
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    title = Column(String, default="New chat")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class QueryLog(Base):
+    __tablename__ = "queries"
+    id = Column(Integer, primary_key=True)
+    session_id = Column(Integer, ForeignKey("chat_sessions.id"))
+    user_id = Column(Integer, ForeignKey("users.id"))
+    question = Column(Text, nullable=False)
+    generated_sql = Column(Text)
+    status = Column(String)          # ok | blocked | error
+    error_message = Column(Text, nullable=True)
+    row_count = Column(Integer, default=0)
+    model_used = Column(String)
+    input_tokens = Column(Integer, default=0)
+    output_tokens = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    # Feedback Loop — thumbs up/down per response, plus an optional user-supplied
+    # corrected SQL when they say the generated one was wrong. This gives future
+    # prompt/glossary/relationship improvements real signal instead of guessing
+    # at what's going wrong from audit logs alone.
+    feedback = Column(String, nullable=True)          # "up" | "down" | null (no feedback given)
+    corrected_sql = Column(Text, nullable=True)        # only present when feedback == "down" and user supplied a fix
+
+
+class AppSetting(Base):
+    """
+    Generic key-value store for admin-editable runtime settings — e.g. the
+    SQL-generation system prompt. Keeping this as key-value (rather than a
+    dedicated column per setting) means new editable settings can be added
+    later without a migration.
+    """
+    __tablename__ = "app_settings"
+    key = Column(String, primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
+class BusinessGlossaryTerm(Base):
+    """
+    Maps domain/business vocabulary (insurance terms, internal jargon, abbreviations)
+    to the real table/column it refers to — e.g. "TPA" -> connections.provider_name,
+    "claim status" -> claims.status. This is what lets the LLM correctly resolve a
+    question phrased in business language even when it doesn't literally match a
+    column name, without the LLM having to guess.
+    """
+    __tablename__ = "business_glossary_terms"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    term = Column(String, nullable=False)             # canonical term, e.g. "TPA"
+    synonyms = Column(String, nullable=True)           # comma-separated alt phrasings, e.g. "third party administrator, insurer"
+    table_name = Column(String, nullable=False)
+    column_name = Column(String, nullable=True)        # nullable = term refers to the whole table, not one column
+    description = Column(Text, nullable=True)          # short business-meaning note shown to the LLM
+    # "confirmed" (manually added via the admin UI, or reviewed) | "suggested"
+    # (auto-generated by the glossary generator, unreviewed) | "rejected".
+    # Only "confirmed" terms are ever matched against a real question — this
+    # default keeps every term added before this column existed behaving exactly
+    # as it did (manually-added = trusted = confirmed).
+    status = Column(String, default="confirmed")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class InferredRelationship(Base):
+    """
+    Table-to-table join relationships the Relationship Analyzer detected by naming
+    convention (e.g. claims.patient_id -> patients.id) that are NOT declared as an
+    actual FK constraint in the client DB. Real-world DBs (especially older
+    insurance/legacy systems) very often skip declaring FK constraints even though
+    the relationship is real — this is what lets the LLM still know the correct
+    JOIN path in those cases.
+
+    status: "suggested" (analyzer proposed it, unreviewed) | "confirmed" (admin
+    verified it's correct — safe to use in prompts) | "rejected" (admin says this
+    is a false positive, e.g. two unrelated columns that happen to share a name
+    pattern). Only "confirmed" relationships are ever sent to the LLM — an
+    unreviewed guess must never silently shape a real customer's SQL.
+    """
+    __tablename__ = "inferred_relationships"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    from_table = Column(String, nullable=False)
+    from_column = Column(String, nullable=False)
+    to_table = Column(String, nullable=False)
+    to_column = Column(String, nullable=False)
+    confidence = Column(String, default="medium")   # high | medium | low — naming-match strength
+    reason = Column(String, nullable=True)           # short human-readable "why" for the admin reviewing it
+    status = Column(String, default="suggested")     # suggested | confirmed | rejected
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class TableDescription(Base):
+    """
+    A short business-purpose description per table (e.g. "claims: one row per
+    submitted insurance claim, linked to a patient and provider"). This is the
+    Semantic Layer's core content — it's what lets the LLM understand what a
+    table is FOR, not just what columns it has. Auto-generated by the Semantic
+    Layer Generator (LLM-assisted, see app/semantic_layer.py) and admin-reviewed
+    the same way as glossary terms and relationships — nothing here reaches a
+    real query prompt until confirmed.
+    """
+    __tablename__ = "table_descriptions"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    table_name = Column(String, nullable=False)
+    description = Column(Text, nullable=False)
+    status = Column(String, default="suggested")   # suggested | confirmed | rejected
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class SchemaCache(Base):
+    """
+    Metadata Store: caches the live-fetched schema (tables/columns/PK/FK) per
+    connection so we don't hit the customer's DB's information_schema on every
+    single chat query — only when the cache is stale (see METADATA_CACHE_TTL_MINUTES
+    in config.py) or an admin explicitly refreshes it. Stored as JSON text; the
+    schema dict shape matches exactly what schema_fetcher.fetch_schema() returns.
+    """
+    __tablename__ = "schema_cache"
+    connection_id = Column(Integer, ForeignKey("connections.id"), primary_key=True)
+    schema_json = Column(Text, nullable=False)
+    row_counts_json = Column(Text, nullable=True)   # approximate row counts, see query_executor.estimate_table_row_counts
+    fetched_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class SchemaProfile(Base):
+    """
+    Cached Schema Profiler output (null%, distinct-value estimates, lookup-table
+    detection, optional redacted-of-sensitive-columns sample values). Admin-
+    triggered, not automatic — profiling reads real rows from the customer's DB
+    (a bounded sample, not a full scan, see schema_profiler.py), so it's treated
+    like the other admin actions (analyze-relationships, generate-glossary) rather
+    than something that runs silently on every query.
+    """
+    __tablename__ = "schema_profiles"
+    connection_id = Column(Integer, ForeignKey("connections.id"), primary_key=True)
+    profile_json = Column(Text, nullable=False)
+    included_sample_values = Column(Boolean, default=False)
+    profiled_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class ApiKey(Base):
+    """
+    Enterprise integration auth: a long-lived credential (alternative to a JWT,
+    which expires and is meant for an interactive browser session) that a
+    customer's own backend/integration can send as `X-API-Key` instead of
+    logging in. Only the hash is stored — the plaintext key is shown to the
+    user exactly once, at creation time, same principle as GitHub/Stripe keys.
+    """
+    __tablename__ = "api_keys"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    name = Column(String, nullable=False)
+    key_prefix = Column(String, nullable=False)   # first few chars, shown in the UI so a user can tell keys apart
+    key_hash = Column(String, nullable=False, unique=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    last_used_at = Column(DateTime, nullable=True)
+    revoked = Column(Boolean, default=False)
+
+
+class QueryCache(Base):
+    __tablename__ = "query_cache"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    question_hash = Column(String, index=True)
+    question_text = Column(Text)
+    generated_sql = Column(Text)
+    result_json = Column(Text)
+    summary_text = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+def _run_lightweight_migrations():
+    """
+    Base.metadata.create_all() only creates tables that don't exist yet — it never
+    adds a new column to a table that's already there. For a project this size,
+    pulling in full Alembic is overkill, so this does the minimal safe equivalent:
+    for each declared column, check if it's actually present in the existing table
+    and ALTER TABLE ADD COLUMN if not. Existing rows keep their data; the new
+    column gets NULL (or the Python-level default doesn't retroactively apply to
+    old rows — handle that in application logic, as done for BusinessGlossaryTerm.status).
+    """
+    from sqlalchemy import inspect
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+
+    for table in Base.metadata.sorted_tables:
+        if table.name not in existing_tables:
+            continue  # brand new table — create_all() already handles this correctly
+        existing_columns = {c["name"] for c in inspector.get_columns(table.name)}
+        for column in table.columns:
+            if column.name in existing_columns:
+                continue
+            col_type = column.type.compile(engine.dialect)
+            default_clause = ""
+            if column.default is not None and column.default.is_scalar:
+                default_val = column.default.arg
+                if isinstance(default_val, str):
+                    default_clause = f" DEFAULT '{default_val}'"
+                elif isinstance(default_val, (int, float)):
+                    default_clause = f" DEFAULT {default_val}"
+            with engine.connect() as conn:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table.name} ADD COLUMN {column.name} {col_type}{default_clause}"
+                )
+                conn.commit()
+            print(f"[MIGRATION] Added column {table.name}.{column.name}")
+
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+    _run_lightweight_migrations()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

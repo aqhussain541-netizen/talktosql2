@@ -1,0 +1,1599 @@
+import re
+import time
+import json
+import datetime
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+from sqlalchemy import text
+from pydantic import BaseModel, Field, field_validator
+
+from app.config import settings
+from app.logging_config import configure_logging, logger
+
+configure_logging(settings.LOG_LEVEL)
+
+if settings.SENTRY_DSN:
+    try:
+        import sentry_sdk
+        sentry_sdk.init(dsn=settings.SENTRY_DSN, traces_sample_rate=0.1)
+        logger.info("Sentry error tracking enabled")
+    except ImportError:
+        logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
+
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey
+from app.schema_profiler import profile_schema, lookup_table_names
+from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
+from app.relationship_analyzer import analyze_relationships
+from app.glossary_generator import generate_glossary_suggestions, GlossaryGenerationError, suggest_term_from_unresolved_question
+from app.semantic_layer import generate_table_descriptions, build_semantic_context, SemanticLayerError
+from app import metadata_store
+from app.schema_retriever import retrieve_relevant_tables
+from app.sql_repair import repair_sql, SqlRepairError
+from app.sql_cost_estimator import estimate_risk, QueryRiskError
+from app.conversation_context import build_context_block, get_recent_successful_turns
+from app.viz_planner import plan_visualization
+from app.learning_store import get_positive_examples, get_negative_examples, export_training_data, get_stats as get_learning_stats
+from app.security import encrypt, mask
+from app.auth import (
+    hash_password, verify_password, create_access_token, get_current_user, require_admin,
+    generate_api_key, hash_api_key,
+)
+from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection
+from app.schema_fetcher import fetch_schema, schema_to_prompt_string
+from app.access_rules import (
+    get_blocked_columns, get_blocked_tables, get_row_level_rules, apply_row_level_filters, MissingIdentityMappingError
+)
+from app.sql_validator import (
+    validate_select_only, enforce_row_limit, check_no_blocked_tables,
+    contains_aggregate, has_where_clause, SQLValidationError
+)
+from app.capabilities import get_capability, get_all_capabilities_for_group, get_effective_capabilities
+from app.sql_generator import generate_sql, summarize_result, LLMGenerationError, DEFAULT_SYSTEM_PROMPT
+from app.query_executor import execute_query, QueryExecutionError
+from app.cache_manager import get_cached, set_cache, clear_cache
+from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
+from app.input_sanitizer import validate_identifier, sanitize_free_text
+
+app = FastAPI(title="Text-to-SQL API")
+DELETED_CHAT_TITLE = "__deleted__"
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,  # set FRONTEND_URL(S) in .env for production domains
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+init_db()
+
+
+def _audit_identity(request: Request) -> str:
+    """
+    Best-effort caller identity for the audit log line below — decoded WITHOUT
+    hitting the DB (no signature-expiry enforcement either) so this stays cheap
+    enough to run on every single request in middleware. This is for audit
+    trail visibility only; it is NEVER used for authorization — every route
+    still enforces identity/expiry properly via get_current_user.
+    """
+    from jose import jwt as _jwt, JWTError as _JWTError
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        try:
+            payload = _jwt.decode(
+                auth[7:], settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM],
+                options={"verify_exp": False},
+            )
+            return f"user:{payload.get('sub', 'unknown')}"
+        except _JWTError:
+            return "anonymous"
+    if request.headers.get("x-api-key"):
+        return "api-key"  # resolving to a user_id needs a DB hash lookup — done at the route level, not here
+    return "anonymous"
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """Structured log line per request — method, path, status, latency, caller
+    identity, and timestamp. This is the audit trail baseline: who did what,
+    when, and how it went — the minimum needed to reconstruct an incident or
+    answer a compliance question without a customer having to tell you first."""
+    start = time.time()
+    response = await call_next(request)
+    duration_ms = round((time.time() - start) * 1000, 1)
+    logger.info(
+        f"{request.method} {request.url.path} {response.status_code}",
+        extra={
+            "method": request.method, "path": request.url.path,
+            "status": response.status_code, "duration_ms": duration_ms,
+            "user": _audit_identity(request),
+            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "client_ip": _client_ip(request),
+        },
+    )
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """
+    Global safety net: any exception a route didn't already turn into an
+    HTTPException lands here. Logs full context (path, method, caller identity,
+    exception type/message, traceback) as a structured JSON error line — the
+    exact thing you need in a log aggregator to get paged/notice a 500 spike —
+    then returns a generic message to the client (never the raw exception,
+    which could leak internals like a DB connection string or stack trace).
+    """
+    logger.error(
+        f"Unhandled exception on {request.method} {request.url.path}: {exc}",
+        exc_info=exc,
+        extra={
+            "method": request.method, "path": request.url.path,
+            "user": _audit_identity(request),
+            "client_ip": _client_ip(request),
+            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "exception_type": type(exc).__name__,
+        },
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
+    """
+    Liveness/readiness check — point your uptime monitor (UptimeRobot, a load
+    balancer health check, etc.) at this. Checks the app's own DB (SQLite) is
+    reachable; does NOT check every customer connection (that would be slow and
+    isn't what a load balancer needs — use /connections/{id}/test for that).
+    """
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception as e:
+        db_ok = False
+        logger.error(f"Health check DB failure: {e}")
+    status_code = 200 if db_ok else 503
+    body = {"status": "ok" if db_ok else "degraded", "database": "ok" if db_ok else "unreachable"}
+    return JSONResponse(content=body, status_code=status_code)
+
+
+class SignupIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    name: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=8, max_length=128)
+    group: str = "user"  # in production, only an existing admin should be able to set group="admin"
+
+    @field_validator("email")
+    @classmethod
+    def _clean_email(cls, v):
+        return sanitize_free_text(v).lower()
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v):
+        cleaned = sanitize_free_text(v)
+        if not cleaned:
+            raise ValueError("name cannot be empty or only control characters")
+        return cleaned
+
+
+class LoginIn(BaseModel):
+    email: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+def _client_ip(request: Request) -> str:
+    """
+    request.client.host only gives the real browser IP for a DIRECT connection.
+    Once this sits behind nginx/Caddy (which the deployment guide recommends),
+    request.client.host would be the proxy's own IP for every request — making
+    the login rate limiter useless (everyone looks like the same "client").
+    X-Forwarded-For (set by the reverse proxy) carries the real IP instead.
+    NOTE: only trust this header when a reverse proxy you control sets it —
+    if this API were ever exposed directly to the internet without a proxy,
+    a client could forge X-Forwarded-For to fake a different IP each request
+    and bypass this limiter entirely.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.post("/auth/signup")
+def signup(request: Request, payload: SignupIn, db: Session = Depends(get_db)):
+    try:
+        login_rate_limiter.check(_client_ip(request))
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after_seconds)})
+
+    if db.query(User).filter(User.email == payload.email).first():
+        raise HTTPException(400, "An account with this email already exists")
+
+    # SECURITY: never trust a self-signup request to grant itself the admin group.
+    # The very first account (no users exist yet) is allowed to become admin so
+    # someone can actually bootstrap the system; every signup after that is forced
+    # to "user" regardless of what the request body says. Promote further admins
+    # via promote_admin.py or an existing admin's endpoint, not signup.
+    is_first_user = db.query(User).count() == 0
+    effective_group = payload.group if (is_first_user and payload.group == "admin") else "user"
+
+    user = User(
+        email=payload.email,
+        name=payload.name,
+        password_hash=hash_password(payload.password),
+        group=effective_group,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    token = create_access_token(user.id, user.group)
+    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group}}
+
+
+@app.post("/auth/login")
+def login(request: Request, payload: LoginIn, db: Session = Depends(get_db)):
+    try:
+        login_rate_limiter.check(_client_ip(request))
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after_seconds)})
+
+    user = db.query(User).filter(User.email == payload.email).first()
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(401, "Incorrect email or password")
+
+    token = create_access_token(user.id, user.group)
+    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group}}
+
+
+@app.get("/auth/me")
+def me(current_user: User = Depends(get_current_user)):
+    return {"id": current_user.id, "name": current_user.name, "email": current_user.email, "group": current_user.group}
+
+
+@app.post("/chat/sessions")
+def create_session(connection_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    session = ChatSession(user_id=current_user.id, connection_id=connection_id, title="New chat")
+    db.add(session)
+    db.commit()
+    db.refresh(session)
+    return {"id": session.id, "title": session.title}
+
+
+@app.get("/chat/sessions")
+def list_sessions(connection_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Past conversations for the logged-in user on this connection, most recent first."""
+    sessions = db.query(ChatSession).filter(
+        ChatSession.user_id == current_user.id,
+        ChatSession.connection_id == connection_id,
+        ChatSession.title != DELETED_CHAT_TITLE,
+    ).order_by(ChatSession.created_at.desc()).all()
+    return [{"id": s.id, "title": s.title, "created_at": s.created_at.isoformat()} for s in sessions]
+
+
+@app.delete("/chat/sessions/{session_id}")
+def delete_session(session_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    session = db.query(ChatSession).filter(
+        ChatSession.id == session_id,
+        ChatSession.user_id == current_user.id,
+    ).first()
+    if not session:
+        raise HTTPException(404, "Chat session not found")
+
+    # Keep QueryLog rows for audit history; deleting a chat only hides it from
+    # the user's recent chat list.
+    session.title = DELETED_CHAT_TITLE
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Schemas (request/response bodies) ----------
+
+class ConnectionIn(BaseModel):
+    name: str
+    db_type: str  # postgresql | mysql | sqlite | mssql
+    host: str = ""
+    port: int = 0
+    database: str
+    username: str = ""
+    password: str = ""
+
+
+class ChatQueryIn(BaseModel):
+    connection_id: int
+    session_id: int
+    # Bounded well above any legitimate question, but far below a prompt-injection
+    # / cost-abuse payload — also protects the LLM call's own token budget.
+    question: str = Field(min_length=1, max_length=2000)
+    model: str | None = None
+
+    @field_validator("question")
+    @classmethod
+    def _clean_question(cls, v):
+        cleaned = sanitize_free_text(v)
+        if not cleaned:
+            raise ValueError("question cannot be empty or only control characters")
+        return cleaned
+
+
+class AccessRuleIn(BaseModel):
+    connection_id: int
+    table_name: str
+    column_name: str = "*"
+    rule_type: str  # "block" | "own_row"
+    owner_column: str | None = None
+    applies_to_group: str = "user"
+
+    @field_validator("table_name")
+    @classmethod
+    def _valid_table_name(cls, v):
+        return validate_identifier(v, "table_name")
+
+    @field_validator("column_name")
+    @classmethod
+    def _valid_column_name(cls, v):
+        if v == "*":
+            return v
+        return validate_identifier(v, "column_name")
+
+    @field_validator("owner_column")
+    @classmethod
+    def _valid_owner_column(cls, v):
+        if v is None:
+            return v
+        return validate_identifier(v, "owner_column")
+
+
+class IdentityMapIn(BaseModel):
+    user_id: int
+    connection_id: int
+    table_name: str
+    match_column: str
+    match_value: str = Field(max_length=500)
+
+    @field_validator("table_name")
+    @classmethod
+    def _valid_table_name(cls, v):
+        return validate_identifier(v, "table_name")
+
+    @field_validator("match_column")
+    @classmethod
+    def _valid_match_column(cls, v):
+        return validate_identifier(v, "match_column")
+
+
+# ---------- Connections ----------
+
+@app.post("/connections")
+def create_connection(payload: ConnectionIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    conn = Connection(
+        name=payload.name,
+        db_type=payload.db_type,
+        host=payload.host,
+        port=payload.port,
+        database=payload.database,
+        username=payload.username,
+        encrypted_password=encrypt(payload.password),
+        status="unknown",
+    )
+    db.add(conn)
+    db.commit()
+    db.refresh(conn)
+    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "status": conn.status}
+
+
+@app.get("/connections")
+def list_connections(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    conns = db.query(Connection).all()
+    return [
+        {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
+         "database": c.database, "username": c.username, "status": c.status}
+        for c in conns
+    ]
+
+
+@app.post("/connections/{connection_id}/test")
+def test_saved_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+
+    ok, message = test_connection(conn.db_type, conn.host, conn.port, conn.database,
+                                   conn.username, conn.encrypted_password)
+    conn.status = "connected" if ok else "error"
+    db.commit()
+    return {"success": ok, "message": message}
+
+
+@app.delete("/connections/{connection_id}")
+def delete_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    db.delete(conn)
+    metadata_store.invalidate(db, connection_id)
+    db.commit()
+    invalidate_cached_engine(connection_id)
+    return {"deleted": True}
+
+
+@app.post("/connections/{connection_id}/refresh-schema")
+def refresh_schema(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Forces a fresh schema fetch, bypassing the Metadata Store's cache — use
+    this after altering the customer's DB structure (new table/column added)
+    rather than waiting for METADATA_CACHE_TTL_MINUTES to expire on its own."""
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    schema = metadata_store.get_schema(db, connection_id, engine, force_refresh=True)
+    return {"refreshed": True, "table_count": len(schema)}
+
+
+class ProfileSchemaIn(BaseModel):
+    include_sample_values: bool = False
+
+
+@app.post("/connections/{connection_id}/profile-schema")
+def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = ProfileSchemaIn(),
+                             current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Runs the Schema Profiler: reads a bounded sample of rows per table (not a
+    full scan) to compute null%/distinct-value estimates and detect lookup
+    tables. include_sample_values defaults to False — an admin has to
+    explicitly opt in per run to include actual data values (sensitive-looking
+    columns are redacted from samples regardless, see schema_profiler.py).
+    """
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    schema = metadata_store.get_schema(db, connection_id, engine)
+
+    profile = profile_schema(engine, schema, include_sample_values=payload.include_sample_values)
+
+    existing = db.query(SchemaProfile).get(connection_id)
+    profile_json = json.dumps(profile)
+    if existing:
+        existing.profile_json = profile_json
+        existing.included_sample_values = payload.include_sample_values
+        existing.profiled_at = datetime.datetime.utcnow()
+    else:
+        db.add(SchemaProfile(connection_id=connection_id, profile_json=profile_json,
+                              included_sample_values=payload.include_sample_values))
+    db.commit()
+    return {"profiled": True, "table_count": len(profile), "lookup_tables": lookup_table_names(profile)}
+
+
+@app.get("/connections/{connection_id}/schema-profile")
+def get_schema_profile(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    row = db.query(SchemaProfile).get(connection_id)
+    if not row:
+        return {"profiled": False}
+    return {
+        "profiled": True,
+        "included_sample_values": row.included_sample_values,
+        "profiled_at": row.profiled_at.isoformat(),
+        "tables": json.loads(row.profile_json),
+    }
+
+
+@app.get("/connections/{connection_id}/schema")
+def get_schema(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    return fetch_schema(engine)
+
+
+# ---------- Relationship Analyzer ----------
+
+def _relationship_out(r: InferredRelationship) -> dict:
+    return {
+        "id": r.id, "connection_id": r.connection_id,
+        "from_table": r.from_table, "from_column": r.from_column,
+        "to_table": r.to_table, "to_column": r.to_column,
+        "confidence": r.confidence, "reason": r.reason, "status": r.status,
+    }
+
+
+@app.post("/connections/{connection_id}/analyze-relationships")
+def analyze_relationships_endpoint(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Runs the naming-convention relationship analyzer against the live schema and
+    upserts any newly-found suggestions as status="suggested". Existing
+    confirmed/rejected rows are left untouched — re-running this after a schema
+    change won't wipe out an admin's prior review decisions.
+    """
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    schema = fetch_schema(engine)
+    candidates = analyze_relationships(schema)
+
+    existing = db.query(InferredRelationship).filter(InferredRelationship.connection_id == connection_id).all()
+    existing_keys = {(e.from_table, e.from_column, e.to_table, e.to_column) for e in existing}
+
+    added = 0
+    for c in candidates:
+        key = (c["from_table"], c["from_column"], c["to_table"], c["to_column"])
+        if key in existing_keys:
+            continue
+        db.add(InferredRelationship(connection_id=connection_id, **c))
+        added += 1
+    db.commit()
+    return {"analyzed": True, "new_suggestions": added, "total_candidates_found": len(candidates)}
+
+
+@app.get("/connections/{connection_id}/relationships")
+def list_relationships(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    rows = db.query(InferredRelationship).filter(
+        InferredRelationship.connection_id == connection_id
+    ).order_by(InferredRelationship.status, InferredRelationship.from_table).all()
+    return [_relationship_out(r) for r in rows]
+
+
+class RelationshipReviewIn(BaseModel):
+    status: str  # "confirmed" | "rejected"
+
+
+@app.patch("/relationships/{relationship_id}")
+def review_relationship(relationship_id: int, payload: RelationshipReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if payload.status not in ("confirmed", "rejected", "suggested"):
+        raise HTTPException(400, "status must be confirmed, rejected, or suggested")
+    r = db.query(InferredRelationship).get(relationship_id)
+    if not r:
+        raise HTTPException(404, "Relationship not found")
+    r.status = payload.status
+    db.commit()
+    return _relationship_out(r)
+
+
+# ---------- Semantic Layer (table-level business-purpose descriptions) ----------
+
+def _table_description_out(td: TableDescription) -> dict:
+    return {
+        "id": td.id, "connection_id": td.connection_id,
+        "table_name": td.table_name, "description": td.description, "status": td.status,
+    }
+
+
+@app.post("/connections/{connection_id}/generate-table-descriptions")
+def generate_table_descriptions_endpoint(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Runs the LLM-assisted Semantic Layer generator: one short business-purpose
+    sentence per table. Same review discipline as the glossary/relationship
+    generators — everything lands as status="suggested" and is invisible to real
+    queries until an admin confirms it.
+    """
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    schema = fetch_schema(engine)
+
+    try:
+        candidates = generate_table_descriptions(schema)
+    except SemanticLayerError as e:
+        raise HTTPException(502, str(e))
+
+    existing = db.query(TableDescription).filter(TableDescription.connection_id == connection_id).all()
+    existing_tables = {t.table_name for t in existing}
+
+    added = 0
+    for c in candidates:
+        if c["table_name"] in existing_tables:
+            continue  # a table already has a description (suggested/confirmed/rejected) — don't duplicate
+        db.add(TableDescription(connection_id=connection_id, status="suggested", **c))
+        added += 1
+    db.commit()
+    return {"generated": True, "new_suggestions": added, "total_candidates_found": len(candidates)}
+
+
+@app.get("/connections/{connection_id}/table-descriptions")
+def list_table_descriptions(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    rows = db.query(TableDescription).filter(TableDescription.connection_id == connection_id).order_by(TableDescription.status, TableDescription.table_name).all()
+    return [_table_description_out(td) for td in rows]
+
+
+class TableDescriptionReviewIn(BaseModel):
+    status: str
+    description: str | None = None  # allow light-touch edits during review
+
+
+@app.patch("/table-descriptions/{description_id}")
+def review_table_description(description_id: int, payload: TableDescriptionReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if payload.status not in ("confirmed", "rejected", "suggested"):
+        raise HTTPException(400, "status must be confirmed, rejected, or suggested")
+    td = db.query(TableDescription).get(description_id)
+    if not td:
+        raise HTTPException(404, "Table description not found")
+    td.status = payload.status
+    if payload.description is not None and payload.description.strip():
+        td.description = payload.description.strip()
+    db.commit()
+    return _table_description_out(td)
+
+
+# ---------- Access rules ----------
+
+@app.post("/access-rules")
+def add_access_rule(payload: AccessRuleIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    rule = AccessRule(**payload.dict())
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    return {"id": rule.id}
+
+
+@app.get("/access-rules/{connection_id}")
+def list_access_rules(connection_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rules = db.query(AccessRule).filter(AccessRule.connection_id == connection_id).all()
+    return [
+        {"id": r.id, "table": r.table_name, "column": r.column_name,
+         "rule_type": r.rule_type, "owner_column": r.owner_column, "group": r.applies_to_group}
+        for r in rules
+    ]
+
+
+@app.patch("/access-rules/{rule_id}")
+def update_access_rule(rule_id: int, payload: AccessRuleIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    rule = db.query(AccessRule).get(rule_id)
+    if not rule:
+        raise HTTPException(404, "Rule not found")
+    rule.table_name = payload.table_name
+    rule.column_name = payload.column_name
+    rule.rule_type = payload.rule_type
+    rule.owner_column = payload.owner_column
+    rule.applies_to_group = payload.applies_to_group
+    db.commit()
+    return {"id": rule.id}
+
+
+@app.delete("/access-rules/{rule_id}")
+def delete_access_rule(rule_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    rule = db.query(AccessRule).get(rule_id)
+    if not rule:
+        raise HTTPException(404, "Rule not found")
+    db.delete(rule)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Users (for admin dropdowns) ----------
+
+@app.get("/users")
+def list_users(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    users = db.query(User).all()
+    return [{"id": u.id, "name": u.name, "email": u.email, "group": u.group, "is_active": u.is_active} for u in users]
+
+
+class UpdateUserGroupIn(BaseModel):
+    group: str  # any label — "admin", "user", "hr", "account", "finance", etc.
+
+
+@app.patch("/users/{user_id}/group")
+def update_user_group(user_id: int, payload: UpdateUserGroupIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    user = db.query(User).get(user_id)
+    if not user:
+        raise HTTPException(404, "User not found")
+    user.group = payload.group.strip()
+    db.commit()
+    return {"id": user.id, "name": user.name, "email": user.email, "group": user.group}
+
+
+class UpdateUserStatusIn(BaseModel):
+    is_active: bool
+
+
+@app.patch("/users/{user_id}/status")
+def update_user_status(user_id: int, payload: UpdateUserStatusIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Disable/re-enable a user account. A disabled user's existing JWTs and API
+    keys are rejected immediately at auth time (see auth.get_current_user) —
+    no need to wait for token expiry."""
+    if user_id == current_user.id and not payload.is_active:
+        raise HTTPException(400, "You cannot disable your own account")
+    user = db.query(User).get(user_id)
+    if not user:
+        raise HTTPException(404, "User not found")
+    user.is_active = payload.is_active
+    db.commit()
+    return {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "is_active": user.is_active}
+
+
+@app.get("/admin/usage-stats")
+def admin_usage_stats(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Enterprise admin dashboard data: per-user query volume/token usage plus
+    overall totals, drawn from the same QueryLog audit trail as /audit-log.
+    Not paginated/time-windowed (yet) — fine at current expected data volumes,
+    would need a date-range filter before this became the primary dashboard
+    for a high-volume deployment.
+    """
+    from sqlalchemy import func as sa_func
+
+    total_users = db.query(User).count()
+    active_users = db.query(User).filter(User.is_active == True).count()  # noqa: E712
+    total_queries = db.query(QueryLog).count()
+    status_counts = dict(
+        db.query(QueryLog.status, sa_func.count(QueryLog.id)).group_by(QueryLog.status).all()
+    )
+
+    per_user_rows = (
+        db.query(
+            QueryLog.user_id,
+            sa_func.count(QueryLog.id).label("query_count"),
+            sa_func.sum(QueryLog.input_tokens).label("input_tokens"),
+            sa_func.sum(QueryLog.output_tokens).label("output_tokens"),
+        )
+        .group_by(QueryLog.user_id)
+        .all()
+    )
+    users_by_id = {u.id: u for u in db.query(User).all()}
+    per_user = [
+        {
+            "user_id": row.user_id,
+            "email": users_by_id[row.user_id].email if row.user_id in users_by_id else None,
+            "query_count": row.query_count,
+            "input_tokens": row.input_tokens or 0,
+            "output_tokens": row.output_tokens or 0,
+        }
+        for row in per_user_rows
+    ]
+    per_user.sort(key=lambda r: r["query_count"], reverse=True)
+
+    return {
+        "total_users": total_users,
+        "active_users": active_users,
+        "disabled_users": total_users - active_users,
+        "total_queries": total_queries,
+        "queries_by_status": status_counts,
+        "per_user": per_user,
+    }
+
+
+# ---------- API keys (enterprise integration auth, alternative to JWT) ----------
+
+class ApiKeyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api-keys")
+def create_api_key(payload: ApiKeyIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    Creates a new API key for the CURRENT user (whatever auth they used to call
+    this — JWT or an existing API key both work). The plaintext key is returned
+    ONLY in this response; only its hash is ever stored, so losing this
+    response means generating a new key, same as GitHub/Stripe-style tokens.
+    """
+    raw_key = generate_api_key()
+    key = ApiKey(
+        user_id=current_user.id,
+        name=payload.name.strip(),
+        key_prefix=raw_key[:12],
+        key_hash=hash_api_key(raw_key),
+    )
+    db.add(key)
+    db.commit()
+    db.refresh(key)
+    return {"id": key.id, "name": key.name, "key": raw_key, "key_prefix": key.key_prefix}
+
+
+@app.get("/api-keys")
+def list_api_keys(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    keys = db.query(ApiKey).filter(ApiKey.user_id == current_user.id, ApiKey.revoked == False).all()  # noqa: E712
+    return [
+        {"id": k.id, "name": k.name, "key_prefix": k.key_prefix,
+         "created_at": k.created_at.isoformat(),
+         "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None}
+        for k in keys
+    ]
+
+
+@app.delete("/api-keys/{key_id}")
+def revoke_api_key(key_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    key = db.query(ApiKey).filter(ApiKey.id == key_id, ApiKey.user_id == current_user.id).first()
+    if not key:
+        raise HTTPException(404, "API key not found")
+    key.revoked = True
+    db.commit()
+    return {"revoked": True}
+
+
+class CapabilityIn(BaseModel):
+    connection_id: int
+    group: str
+    table_name: str
+    can_view_reports: bool = True
+    can_bulk_list: bool = True
+    can_export: bool = True
+    max_rows: int | None = None  # None = use the connection-wide default
+
+
+@app.post("/capabilities")
+def set_capability(payload: CapabilityIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Upsert: one capability row per (connection, group, table)."""
+    existing = db.query(RoleCapability).filter(
+        RoleCapability.connection_id == payload.connection_id,
+        RoleCapability.group == payload.group,
+        RoleCapability.table_name == payload.table_name,
+    ).first()
+    if existing:
+        existing.can_view_reports = payload.can_view_reports
+        existing.can_bulk_list = payload.can_bulk_list
+        existing.can_export = payload.can_export
+        existing.max_rows = payload.max_rows
+        db.commit()
+        return {"id": existing.id}
+    cap = RoleCapability(**payload.dict())
+    db.add(cap)
+    db.commit()
+    db.refresh(cap)
+    return {"id": cap.id}
+
+
+@app.get("/capabilities/{connection_id}")
+def list_capabilities(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    caps = db.query(RoleCapability).filter(RoleCapability.connection_id == connection_id).all()
+    return [
+        {"id": c.id, "group": c.group, "table_name": c.table_name,
+         "can_view_reports": c.can_view_reports, "can_bulk_list": c.can_bulk_list,
+         "can_export": c.can_export, "max_rows": c.max_rows}
+        for c in caps
+    ]
+
+
+@app.get("/capabilities/{connection_id}/me")
+def my_capabilities(connection_id: int, table_name: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Lets the frontend know what to show/hide for the logged-in user on a given table
+    (UI convenience — the real enforcement happens server-side in /chat/query regardless)."""
+    cap = get_capability(db, connection_id, current_user.group, table_name)
+    return {"can_view_reports": cap.can_view_reports, "can_bulk_list": cap.can_bulk_list, "can_export": cap.can_export}
+
+
+@app.delete("/capabilities/{capability_id}")
+def delete_capability(capability_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    cap = db.query(RoleCapability).get(capability_id)
+    if not cap:
+        raise HTTPException(404, "Capability rule not found")
+    db.delete(cap)
+    db.commit()
+    return {"deleted": True}
+
+
+class UserCapabilityOverrideIn(BaseModel):
+    user_id: int
+    connection_id: int
+    table_name: str
+    can_view_reports: bool | None = None  # None = inherit from role
+    can_bulk_list: bool | None = None
+    can_export: bool | None = None
+
+
+@app.post("/capability-overrides")
+def set_capability_override(payload: UserCapabilityOverrideIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Upsert: one override row per (user, connection, table)."""
+    existing = db.query(UserCapabilityOverride).filter(
+        UserCapabilityOverride.user_id == payload.user_id,
+        UserCapabilityOverride.connection_id == payload.connection_id,
+        UserCapabilityOverride.table_name == payload.table_name,
+    ).first()
+    if existing:
+        existing.can_view_reports = payload.can_view_reports
+        existing.can_bulk_list = payload.can_bulk_list
+        existing.can_export = payload.can_export
+        db.commit()
+        return {"id": existing.id}
+    override = UserCapabilityOverride(**payload.dict())
+    db.add(override)
+    db.commit()
+    db.refresh(override)
+    return {"id": override.id}
+
+
+@app.get("/capability-overrides/{connection_id}")
+def list_capability_overrides(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    overrides = db.query(UserCapabilityOverride).filter(UserCapabilityOverride.connection_id == connection_id).all()
+    result = []
+    for o in overrides:
+        user = db.query(User).get(o.user_id)
+        result.append({
+            "id": o.id, "user_id": o.user_id, "user_name": user.name if user else "?",
+            "table_name": o.table_name, "can_view_reports": o.can_view_reports,
+            "can_bulk_list": o.can_bulk_list, "can_export": o.can_export,
+        })
+    return result
+
+
+@app.delete("/capability-overrides/{override_id}")
+def delete_capability_override(override_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    override = db.query(UserCapabilityOverride).get(override_id)
+    if not override:
+        raise HTTPException(404, "Override not found")
+    db.delete(override)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Identity mapping (links an app user to a row in the client DB) ----------
+
+@app.post("/identity-map")
+def add_identity_map(payload: IdentityMapIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    mapping = UserIdentityMap(**payload.dict())
+    db.add(mapping)
+    db.commit()
+    db.refresh(mapping)
+    return {"id": mapping.id}
+
+
+@app.get("/identity-map/{connection_id}")
+def list_identity_maps(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    maps = db.query(UserIdentityMap).filter(UserIdentityMap.connection_id == connection_id).all()
+    result = []
+    for m in maps:
+        user = db.query(User).get(m.user_id)
+        result.append({
+            "id": m.id, "user_id": m.user_id, "user_name": user.name if user else "?",
+            "table_name": m.table_name, "match_column": m.match_column, "match_value": m.match_value,
+        })
+    return result
+
+
+@app.patch("/identity-map/{map_id}")
+def update_identity_map(map_id: int, payload: IdentityMapIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    mapping = db.query(UserIdentityMap).get(map_id)
+    if not mapping:
+        raise HTTPException(404, "Mapping not found")
+    mapping.user_id = payload.user_id
+    mapping.table_name = payload.table_name
+    mapping.match_column = payload.match_column
+    mapping.match_value = payload.match_value
+    db.commit()
+    return {"id": mapping.id}
+
+
+@app.delete("/identity-map/{map_id}")
+def delete_identity_map(map_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    mapping = db.query(UserIdentityMap).get(map_id)
+    if not mapping:
+        raise HTTPException(404, "Mapping not found")
+    db.delete(mapping)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Business Glossary ----------
+
+class GlossaryTermIn(BaseModel):
+    connection_id: int
+    term: str
+    synonyms: str | None = None
+    table_name: str
+    column_name: str | None = None
+    description: str | None = None
+
+
+def _glossary_out(gt: BusinessGlossaryTerm) -> dict:
+    return {
+        "id": gt.id, "connection_id": gt.connection_id, "term": gt.term,
+        "synonyms": gt.synonyms, "table_name": gt.table_name,
+        "column_name": gt.column_name, "description": gt.description,
+        "status": gt.status,
+    }
+
+
+@app.get("/glossary/{connection_id}")
+def get_glossary(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return [_glossary_out(gt) for gt in list_terms(db, connection_id)]
+
+
+@app.post("/connections/{connection_id}/generate-glossary")
+def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Runs the LLM-assisted Business Glossary Generator against the live schema.
+    Every suggestion lands as status="suggested" — nothing here is ever used in a
+    real query until an admin reviews and confirms it (same pattern as the
+    Relationship Analyzer). Re-running skips terms already present for this
+    connection so it won't duplicate or override a prior manual edit/rejection.
+    """
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    schema = fetch_schema(engine)
+
+    try:
+        candidates = generate_glossary_suggestions(schema)
+    except GlossaryGenerationError as e:
+        raise HTTPException(502, str(e))
+
+    existing = list_terms(db, connection_id)
+    existing_keys = {(t.term.lower(), t.table_name, t.column_name) for t in existing}
+
+    added = 0
+    for c in candidates:
+        key = (c["term"].lower(), c["table_name"], c["column_name"])
+        if key in existing_keys:
+            continue
+        db.add(BusinessGlossaryTerm(connection_id=connection_id, status="suggested", **c))
+        added += 1
+    db.commit()
+    return {"generated": True, "new_suggestions": added, "total_candidates_found": len(candidates)}
+
+
+@app.post("/glossary")
+def add_glossary_term(payload: GlossaryTermIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if not payload.term.strip() or not payload.table_name.strip():
+        raise HTTPException(400, "Term aur table_name dono zaroori hain.")
+    gt = BusinessGlossaryTerm(
+        connection_id=payload.connection_id, term=payload.term.strip(),
+        synonyms=payload.synonyms, table_name=payload.table_name.strip(),
+        column_name=payload.column_name, description=payload.description,
+        status="confirmed",  # manually added via the admin UI = trusted immediately
+    )
+    db.add(gt)
+    db.commit()
+    return _glossary_out(gt)
+
+
+@app.patch("/glossary/{term_id}")
+def update_glossary_term(term_id: int, payload: GlossaryTermIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    gt = db.query(BusinessGlossaryTerm).get(term_id)
+    if not gt:
+        raise HTTPException(404, "Glossary term not found")
+    gt.term = payload.term.strip()
+    gt.synonyms = payload.synonyms
+    gt.table_name = payload.table_name.strip()
+    gt.column_name = payload.column_name
+    gt.description = payload.description
+    db.commit()
+    return _glossary_out(gt)
+
+
+class GlossaryReviewIn(BaseModel):
+    status: str  # "confirmed" | "rejected" | "suggested"
+
+
+@app.patch("/glossary/{term_id}/review")
+def review_glossary_term(term_id: int, payload: GlossaryReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if payload.status not in ("confirmed", "rejected", "suggested"):
+        raise HTTPException(400, "status must be confirmed, rejected, or suggested")
+    gt = db.query(BusinessGlossaryTerm).get(term_id)
+    if not gt:
+        raise HTTPException(404, "Glossary term not found")
+    gt.status = payload.status
+    db.commit()
+    return _glossary_out(gt)
+
+
+@app.delete("/glossary/{term_id}")
+def delete_glossary_term(term_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    gt = db.query(BusinessGlossaryTerm).get(term_id)
+    if not gt:
+        raise HTTPException(404, "Glossary term not found")
+    db.delete(gt)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Chat / core text-to-SQL flow ----------
+
+PERMISSION_ERROR_PATTERNS = (
+    "permission denied", "access denied", "insufficient privilege",
+    "not authorized", "access is denied", "denied to user",
+)
+
+
+def _looks_like_permission_error(error_message: str) -> bool:
+    """
+    A genuine DB-level permission error (the read-only role isn't granted
+    access to some table/view) is NOT a "fix the SQL" situation — no amount of
+    SQL rewriting changes what the DB role is allowed to touch. Repair must
+    never retry these; retrying would just waste an LLM call and (worse) could
+    look like the system is trying to work around an access restriction.
+    """
+    lowered = error_message.lower()
+    return any(pattern in lowered for pattern in PERMISSION_ERROR_PATTERNS)
+
+
+@app.post("/chat/query")
+def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    try:
+        rate_limiter.check(current_user.id)
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after_seconds)})
+
+    conn = db.query(Connection).get(payload.connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+
+    user_group = current_user.group
+
+    session = db.query(ChatSession).filter(
+        ChatSession.id == payload.session_id,
+        ChatSession.user_id == current_user.id,
+        ChatSession.connection_id == payload.connection_id,
+        ChatSession.title != DELETED_CHAT_TITLE,
+    ).first()
+    if not session:
+        raise HTTPException(404, "Chat session not found")
+    if session and session.title == "New chat":
+        session.title = payload.question[:60]
+        db.commit()
+
+    log = QueryLog(session_id=payload.session_id, user_id=current_user.id, question=payload.question)
+
+    # 1. Cache check first — avoids an LLM call entirely on a repeat question
+    cached = get_cached(db, conn.id, current_user.id, payload.question)
+    if cached:
+        log.status = "ok"
+        log.generated_sql = cached["sql"]
+        log.row_count = len(cached["rows"])
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        response = {**cached, "from_cache": True, "query_log_id": log.id, "visualization": plan_visualization(cached["columns"], cached["rows"])}
+        if current_user.group != "admin":
+            response.pop("sql", None)
+        return response
+
+    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+
+    # 2. Schema linking — Metadata Store gives us the (possibly cached) schema,
+    # then we strip blocked tables before anything downstream ever sees them.
+    full_schema = metadata_store.get_schema(db, conn.id, engine)
+    table_row_counts = metadata_store.get_row_counts(db, conn.id, engine)
+    blocked_tables = get_blocked_tables(db, conn.id, user_group)
+    if blocked_tables:
+        full_schema = {t: meta for t, meta in full_schema.items() if t not in blocked_tables}
+    blocked_columns = get_blocked_columns(db, conn.id, user_group)
+
+    # 2a. Pull ALL confirmed glossary terms and table descriptions for this
+    # connection up front (not just ones matching this question) — the Schema
+    # Retriever below needs the full set to score EVERY table's relevance
+    # correctly, including tables the question doesn't name explicitly but whose
+    # confirmed description/glossary terms make them relevant (e.g. "revenue" ->
+    # a table described as "tracks revenue" even though the word never appears
+    # in a column name).
+    glossary_terms = [gt for gt in list_terms(db, conn.id) if gt.status == "confirmed"]
+    glossary_terms_by_table: dict[str, list[str]] = {}
+    for gt in glossary_terms:
+        entry = gt.term + (f" {gt.synonyms}" if gt.synonyms else "")
+        glossary_terms_by_table.setdefault(gt.table_name, []).append(entry)
+
+    all_confirmed_descriptions = db.query(TableDescription).filter(
+        TableDescription.connection_id == conn.id,
+        TableDescription.status == "confirmed",
+    ).all()
+    description_by_table = {d.table_name: d.description for d in all_confirmed_descriptions}
+
+    # 2b. Business glossary — resolve domain terms (e.g. "TPA", "claim status") in
+    # THIS question specifically, so the LLM gets an explicit mapping even where
+    # retrieval alone might be ambiguous.
+    matched_terms = match_glossary_terms(payload.question, glossary_terms)
+    glossary_text = glossary_to_prompt_string(matched_terms)
+    glossary_tables = [t for t in matched_table_names(matched_terms) if t in full_schema]
+
+    # 2c. Schema Retriever (RAG stage) — TF-IDF ranking over table name + columns
+    # + confirmed description + confirmed glossary terms. This is what makes the
+    # system viable on large schemas: only the top-scoring tables get sent to the
+    # LLM, not the entire schema (which stops being an option at real enterprise
+    # scale — thousands of tables just won't fit in a prompt, cost or context-wise).
+    relevant_tables = retrieve_relevant_tables(
+        payload.question, full_schema,
+        table_descriptions=description_by_table,
+        glossary_terms_by_table=glossary_terms_by_table,
+        max_tables=8,
+    )
+    for t in glossary_tables:
+        if t not in relevant_tables:
+            relevant_tables.append(t)
+
+    # 2c. Confirmed inferred relationships — joins the Relationship Analyzer found by
+    # naming convention where the client DB has no declared FK constraint, and an
+    # admin has explicitly reviewed and confirmed. Only "confirmed" rows are ever
+    # used here — "suggested"/"rejected" never reach the LLM. Pull in the joined
+    # table on the other side too, so the LLM actually sees both tables' columns.
+    confirmed_rels = db.query(InferredRelationship).filter(
+        InferredRelationship.connection_id == conn.id,
+        InferredRelationship.status == "confirmed",
+    ).all()
+    relationship_lines = []
+    for r in confirmed_rels:
+        if r.from_table not in full_schema or r.to_table not in full_schema:
+            continue  # table since blocked for this role, or renamed/dropped since analysis
+        if r.from_table in relevant_tables or r.to_table in relevant_tables:
+            relationship_lines.append(f"  RELATIONSHIP: {r.from_table}.{r.from_column} -> {r.to_table}.{r.to_column}")
+            for t in (r.from_table, r.to_table):
+                if t not in relevant_tables:
+                    relevant_tables.append(t)
+
+    schema_text = schema_to_prompt_string(full_schema, relevant_tables, blocked_columns)
+
+    # 2d. Table-level business-purpose descriptions (Semantic Layer) — reuse the
+    # full confirmed set already fetched in step 2a, filtered to just the tables
+    # actually being sent this round.
+    table_description_lines = [f"- {t}: {description_by_table[t]}" for t in relevant_tables if t in description_by_table]
+
+    # Schema Profiler hint — for tables flagged as lookup/reference tables that
+    # don't already have a confirmed business description, tell the LLM anyway;
+    # knowing "this is a small reference/lookup table" helps it reason about
+    # joins and filtering even without a human-written description yet.
+    profile_row = db.query(SchemaProfile).get(conn.id)
+    if profile_row:
+        lookup_tables = set(lookup_table_names(json.loads(profile_row.profile_json)))
+        for t in relevant_tables:
+            if t in lookup_tables and t not in description_by_table:
+                table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
+
+    semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines)
+
+    # Conversation Context — lets a follow-up like "sirf Riyadh wale" resolve
+    # against the previous question/SQL in this session. Only prior SUCCESSFUL
+    # turns are used (get_recent_successful_turns filters status="ok") — a
+    # blocked/errored prior attempt shouldn't shape how a new question is read.
+    recent_turns = get_recent_successful_turns(db, payload.session_id, limit=3)
+    context_block = build_context_block(recent_turns)
+    if context_block:
+        semantic_context = f"{context_block}\n\n{semantic_context}"
+
+    # 3. Ask the LLM for SQL (or a clarifying question)
+    active_prompt = get_active_sql_prompt(db)
+    try:
+        generation = generate_sql(payload.question, semantic_context, model=payload.model, system_prompt=active_prompt)
+    except LLMGenerationError as e:
+        log.status = "error"
+        log.error_message = str(e)
+        db.add(log)
+        db.commit()
+        raise HTTPException(502, f"AI service error: {e}")
+
+    log.model_used = generation["model"]
+    log.input_tokens = generation["input_tokens"]
+    log.output_tokens = generation["output_tokens"]
+
+    if generation["needs_clarification"]:
+        log.status = "clarification_needed"
+        db.add(log)
+        db.commit()
+
+        # Auto-draft a glossary candidate for the admin to review — closes the
+        # loop so a recurring "the LLM couldn't map this word" case doesn't
+        # require an admin to notice it happened AND hand-author the fix from
+        # scratch. Still lands as status="suggested" — never auto-confirmed,
+        # never used in a real query until reviewed, same as every other
+        # AI-assisted suggestion in this system. Best-effort: any failure here
+        # must never break the clarification response itself.
+        try:
+            candidate = suggest_term_from_unresolved_question(payload.question, full_schema)
+            if candidate:
+                already_exists = db.query(BusinessGlossaryTerm).filter(
+                    BusinessGlossaryTerm.connection_id == conn.id,
+                    BusinessGlossaryTerm.term == candidate["term"],
+                    BusinessGlossaryTerm.table_name == candidate["table_name"],
+                ).first()
+                if not already_exists:
+                    db.add(BusinessGlossaryTerm(connection_id=conn.id, status="suggested", **candidate))
+                    db.commit()
+        except Exception as e:
+            logger.warning(f"Auto glossary suggestion from clarification failed (non-fatal): {e}")
+
+        return {"needs_clarification": True, "clarification_question": generation["clarification_question"]}
+
+    # 4. Validate — SELECT-only, no chaining, no destructive keywords, no blocked tables
+    row_rules = get_row_level_rules(db, conn.id, user_group)
+    own_row_tables = {r.table_name.lower() for r in row_rules}
+
+    def _validate_and_authorize(sql_to_check: str) -> str:
+        """
+        The full safety+authorization gate — SELECT-only, no blocked tables,
+        capability/row-limit checks, LIMIT enforcement. Factored out so BOTH the
+        original LLM-generated SQL and any SQL Repair attempt go through the
+        EXACT same checks — repair never gets a shortcut around security.
+        """
+        checked_sql = validate_select_only(sql_to_check)
+        check_no_blocked_tables(checked_sql, blocked_tables)
+
+        # Capability checks are per-table AND per-user (role default + any
+        # individual override). A role can set a specific table's rule, OR a
+        # "*" wildcard that applies to every table that doesn't have its own
+        # specific rule — specific-table rules always win over the wildcard.
+        effective_caps = get_effective_capabilities(db, conn.id, current_user)
+        wildcard_cap = effective_caps.get("*")
+        effective_max_rows = settings.MAX_ROWS
+
+        for table_name in full_schema.keys():
+            if not re.search(rf"\b{re.escape(table_name)}\b", checked_sql, re.IGNORECASE):
+                continue
+            cap = effective_caps.get(table_name, wildcard_cap)
+            if not cap:
+                continue  # no rule configured at all for this table -> unrestricted
+
+            # If this table already has an "own row only" rule, row-level filtering
+            # (step 5 below) guarantees the result is scoped to just this user's own
+            # data no matter how the question was phrased — so a query with no WHERE
+            # clause (e.g. "my total salary", which the LLM correctly leaves unfiltered
+            # per instructions) isn't actually a bulk-list or cross-person aggregate risk,
+            # and shouldn't be rejected by those checks.
+            skip_query_shape_checks = table_name.lower() in own_row_tables
+
+            if not skip_query_shape_checks:
+                if not cap["can_view_reports"] and contains_aggregate(checked_sql):
+                    raise SQLValidationError(
+                        f"Report/summary-style queries (totals, averages, counts) aren't available "
+                        f"for your account on '{table_name}'. Ask about a specific record instead."
+                    )
+                if not cap["can_bulk_list"] and not has_where_clause(checked_sql):
+                    raise SQLValidationError(
+                        f"Listing all records from '{table_name}' isn't available for your account. "
+                        f"Ask about a specific person/record by name or ID instead."
+                    )
+            # Most restrictive max_rows wins if multiple tables/rules apply to one query.
+            if cap.get("max_rows") is not None:
+                effective_max_rows = min(effective_max_rows, cap["max_rows"])
+
+        return enforce_row_limit(checked_sql, effective_max_rows)
+
+    def _authorize_filter_execute(sql_text: str):
+        """
+        Full pipeline from raw SQL to executed result: safety/authorization
+        checks, row-level ownership filtering, then execution. Reused for both
+        the original LLM output and (if needed) a single SQL Repair attempt —
+        a repaired query gets no shortcuts, it goes through every gate again.
+        """
+        checked_sql = _validate_and_authorize(sql_text)
+        relevant_row_rules = [r for r in row_rules if re.search(rf"\b{re.escape(r.table_name)}\b", checked_sql, re.IGNORECASE)]
+        checked_sql = apply_row_level_filters(checked_sql, relevant_row_rules, db, current_user.id, conn.id)
+
+        # SQL Cost Estimator — checked AFTER row-level filtering, since a rule
+        # that injects an ownership WHERE clause genuinely does reduce a
+        # would-be full-table-scan to a single-row lookup; checking the
+        # pre-filter SQL would produce a false "missing WHERE" alarm in that case.
+        risk = estimate_risk(checked_sql, list(full_schema.keys()), table_row_counts)
+        if risk["risk"] == "high":
+            raise QueryRiskError("; ".join(risk["warnings"]) + " Please refine your request (add filters or a smaller date range).")
+
+        result = execute_query(engine, checked_sql)
+        return checked_sql, result
+
+    try:
+        safe_sql, result = _authorize_filter_execute(generation["sql"])
+    except SQLValidationError as e:
+        log.status = "blocked"
+        log.generated_sql = generation["sql"]
+        log.error_message = str(e)
+        db.add(log)
+        db.commit()
+        raise HTTPException(400, f"Query blocked for safety: {e}")
+    except MissingIdentityMappingError as e:
+        log.status = "blocked"
+        log.generated_sql = generation["sql"]
+        log.error_message = str(e)
+        db.add(log)
+        db.commit()
+        raise HTTPException(403, str(e))
+    except QueryRiskError as e:
+        # SQL Cost Estimator flagged this as too risky to run (missing WHERE on
+        # a huge table, cartesian join risk) — this is a pre-execution warning,
+        # NOT an execution failure, so SQL Repair never sees this at all.
+        log.status = "blocked"
+        log.generated_sql = generation["sql"]
+        log.error_message = str(e)
+        db.add(log)
+        db.commit()
+        raise HTTPException(400, str(e))
+    except QueryExecutionError as e:
+        # 6b. SQL Repair — this is a genuine execution-time mistake (e.g. a typo'd
+        # column name), NOT a security block, so ONE guided repair attempt is safe:
+        # the repaired SQL still goes through the exact same _authorize_filter_execute
+        # gate above before anything runs. If repair fails or produces SQL that
+        # itself gets blocked, we give up and surface the ORIGINAL error — a repair
+        # attempt should never mask a real problem behind a more confusing one.
+        #
+        # EXCEPTION: a genuine DB-level permission error (the read-only role itself
+        # lacks access to some table/view) must NEVER trigger repair — no SQL rewrite
+        # fixes a permissions problem, and retrying would be pointless at best and
+        # look like an access-restriction workaround attempt at worst.
+        if _looks_like_permission_error(str(e)):
+            log.status = "error"
+            log.generated_sql = generation["sql"]
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(403, f"Access denied by the database: {e}")
+
+        try:
+            repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=payload.model)
+        except SqlRepairError:
+            repair_result = {"repaired": False, "sql": ""}
+
+        if not repair_result.get("repaired") or not repair_result.get("sql"):
+            log.status = "error"
+            log.generated_sql = generation["sql"]
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(400, f"Query execution failed: {e}")
+
+        try:
+            safe_sql, result = _authorize_filter_execute(repair_result["sql"])
+            log.error_message = f"Auto-repaired: {repair_result.get('reason', '')}"
+        except (SQLValidationError, MissingIdentityMappingError, QueryExecutionError, QueryRiskError):
+            # Repair's fix didn't actually work either — surface the ORIGINAL
+            # execution error to the user, not the repair attempt's own failure,
+            # since the original error is what actually describes the real problem.
+            log.status = "error"
+            log.generated_sql = generation["sql"]
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(400, f"Query execution failed: {e}")
+
+    # 7. Summarize + cache + log
+    summary = summarize_result(payload.question, result["columns"], result["rows"], model=payload.model)
+    viz = plan_visualization(result["columns"], result["rows"])
+    set_cache(db, conn.id, current_user.id, payload.question, safe_sql, result["columns"], result["rows"], summary)
+
+    log.status = "ok"
+    log.generated_sql = safe_sql
+    log.row_count = result["row_count"]
+    db.add(log)
+    db.commit()
+    db.refresh(log)
+
+    return {
+        "needs_clarification": False,
+        "sql": safe_sql if current_user.group == "admin" else None,
+        "columns": result["columns"],
+        "rows": result["rows"],
+        "row_count": result["row_count"],
+        "summary": summary,
+        "from_cache": False,
+        "query_log_id": log.id,
+        "visualization": viz,
+    }
+
+
+class FeedbackIn(BaseModel):
+    feedback: str  # "up" | "down"
+    corrected_sql: str | None = None
+
+
+@app.post("/chat/feedback/{query_log_id}")
+def submit_feedback(query_log_id: int, payload: FeedbackIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    Feedback Loop: a user marks a response as correct/wrong, optionally supplying
+    the SQL that would have actually answered their question. This is stored
+    against the QueryLog row for later review — it's the raw material for
+    improving the system prompt, glossary, or relationship confirmations based
+    on real failures rather than guessing. Nothing here automatically changes
+    system behavior; a human still reviews and acts on this signal.
+    """
+    if payload.feedback not in ("up", "down"):
+        raise HTTPException(400, "feedback must be 'up' or 'down'")
+    log = db.query(QueryLog).get(query_log_id)
+    if not log:
+        raise HTTPException(404, "Query not found")
+    if log.user_id != current_user.id and current_user.group != "admin":
+        raise HTTPException(403, "Cannot leave feedback on another user's query")
+    log.feedback = payload.feedback
+    if payload.feedback == "down" and payload.corrected_sql:
+        log.corrected_sql = payload.corrected_sql
+    db.commit()
+    return {"saved": True}
+
+
+@app.get("/learning-store/stats")
+def learning_store_stats(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return get_learning_stats(db, connection_id)
+
+
+@app.get("/learning-store/negative")
+def learning_store_negative(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Admin worklist: everything marked 👎, corrections shown where the user provided one."""
+    return get_negative_examples(db, connection_id)
+
+
+@app.get("/learning-store/positive")
+def learning_store_positive(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return get_positive_examples(db, connection_id)
+
+
+@app.get("/learning-store/export")
+def learning_store_export(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Consolidated {question, sql, source} pairs — 👍 examples plus 👎 examples
+    that got a user-supplied correction. Ready to use as few-shot prompt
+    examples or fine-tuning data. Nothing here is applied automatically —
+    a human reviews and decides what to actually do with it.
+    """
+    return export_training_data(db, connection_id)
+
+
+@app.get("/chat/history/{session_id}")
+def chat_history(session_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    session = db.query(ChatSession).filter(
+        ChatSession.id == session_id,
+        ChatSession.user_id == current_user.id,
+        ChatSession.title != DELETED_CHAT_TITLE,
+    ).first()
+    if not session:
+        raise HTTPException(404, "Chat session not found")
+
+    logs = db.query(QueryLog).filter(QueryLog.session_id == session_id).order_by(QueryLog.created_at).all()
+    return [
+        {"question": l.question, "sql": l.generated_sql, "status": l.status,
+         "row_count": l.row_count, "created_at": l.created_at.isoformat()}
+        for l in logs
+    ]
+
+
+# ---------- Settings ----------
+
+SQL_PROMPT_SETTING_KEY = "sql_generation_system_prompt"
+
+
+def get_active_sql_prompt(db: Session) -> str:
+    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    return row.value if row else DEFAULT_SYSTEM_PROMPT
+
+
+@app.get("/settings/sql-prompt")
+def get_sql_prompt(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    return {
+        "prompt": row.value if row else DEFAULT_SYSTEM_PROMPT,
+        "is_default": row is None,
+        "default_prompt": DEFAULT_SYSTEM_PROMPT,
+        "updated_at": row.updated_at.isoformat() if row else None,
+    }
+
+
+class SqlPromptIn(BaseModel):
+    prompt: str
+
+
+@app.patch("/settings/sql-prompt")
+def update_sql_prompt(payload: SqlPromptIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if not payload.prompt.strip():
+        raise HTTPException(400, "Prompt can't be empty.")
+    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    if row:
+        row.value = payload.prompt
+    else:
+        row = AppSetting(key=SQL_PROMPT_SETTING_KEY, value=payload.prompt)
+        db.add(row)
+    db.commit()
+    return {"saved": True}
+
+
+@app.post("/settings/sql-prompt/reset")
+def reset_sql_prompt(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    if row:
+        db.delete(row)
+        db.commit()
+    return {"reset": True, "default_prompt": DEFAULT_SYSTEM_PROMPT}
+
+
+@app.post("/settings/clear-cache")
+def clear_cache_endpoint(connection_id: int | None = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    clear_cache(db, connection_id)
+    return {"cleared": True}
+
+
+@app.get("/audit-log")
+def audit_log(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    logs = db.query(QueryLog).order_by(QueryLog.created_at.desc()).limit(100).all()
+    return [
+        {"user_id": l.user_id, "question": l.question, "status": l.status,
+         "row_count": l.row_count, "created_at": l.created_at.isoformat(),
+         "sql": l.generated_sql, "model_used": l.model_used,
+         "input_tokens": l.input_tokens, "output_tokens": l.output_tokens,
+         "error_message": l.error_message}
+        for l in logs
+    ]

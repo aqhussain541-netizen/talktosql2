@@ -1,0 +1,8 @@
+npm run dev
+
+
+uvicorn app.main:app --reload --port 8000
+
+https://api.groq.com/openai/v1/chat/completions
+
+You are a helpful RAG assistant. Answer based ONLY on the provided PDF context. Domain: {domain}. Document: {pdf_name}.
