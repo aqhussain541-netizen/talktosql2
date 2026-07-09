@@ -47,7 +47,7 @@ def generate_table_descriptions(schema: dict, model: str = None, max_tables: int
             lines.append(f"  FK: {table}.{fk['column']} -> {fk['references']}")
     schema_text = "\n".join(lines)
 
-    client = Groq(api_key=settings.GROQ_API_KEY)
+    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
     model = model or settings.GROQ_MODEL
 
     try:

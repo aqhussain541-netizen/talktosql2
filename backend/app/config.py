@@ -20,6 +20,11 @@ class Settings:
     # Default LLM provider key (can be overridden per-connection from the admin UI later)
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
     GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    # Empty = the Groq SDK's own default endpoint. Set this to point at a
+    # region-specific or self-hosted/OpenAI-compatible-proxy endpoint instead —
+    # nothing in this app assumes Groq's default US endpoint is reachable or
+    # desired for every deployment/region.
+    GROQ_BASE_URL: str = os.getenv("GROQ_BASE_URL", "")
 
     # Safety limits (also exposed/editable via the admin settings endpoint)
     MAX_ROWS: int = int(os.getenv("MAX_ROWS", "500"))

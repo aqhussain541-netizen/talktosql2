@@ -47,6 +47,7 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env — see PROJECT_DOCUMENTATION.md}
       GROQ_API_KEY: ${GROQ_API_KEY:?set GROQ_API_KEY in .env}
       GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-}
       FRONTEND_URLS: ${FRONTEND_URLS:-http://localhost:5173}
       MAX_ROWS: ${MAX_ROWS:-500}
       QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-10}
@@ -57,6 +58,13 @@ services:
       LOGIN_RATE_LIMIT_PER_HOUR: ${LOGIN_RATE_LIMIT_PER_HOUR:-20}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SENTRY_DSN: ${SENTRY_DSN:-}
+      # Optional SSO (OIDC) — all four blank by default, which disables SSO
+      # entirely (email/password + API keys still work). See PROJECT_DOCUMENTATION.md §13.
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-sso}
       # Safe to raise above 1 now that REDIS_URL is set — the rate limiter's
       # Redis path is shared correctly across worker processes.
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}

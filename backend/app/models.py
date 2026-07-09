@@ -43,6 +43,15 @@ class Connection(Base):
     encrypted_password = Column(String)
     status = Column(String, default="unknown")      # connected | error | unknown
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    # Privacy control (per-tenant — a "tenant" in this app is a connection,
+    # i.e. one customer's database): when True (default), result rows are sent
+    # to the LLM provider to generate the plain-language summary. When False,
+    # summarize_result() is never called for this connection — a deterministic,
+    # non-LLM summary (row count + column names) is used instead, so actual
+    # customer data never leaves this backend for that step. Does NOT affect
+    # SQL generation itself, which only ever sends the question + schema, never
+    # row data — see PRIVACY.md.
+    send_result_rows_to_llm = Column(Boolean, default=True)
 
 
 class AccessRule(Base):

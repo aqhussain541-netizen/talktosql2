@@ -60,7 +60,7 @@ def generate_sql(question: str, semantic_context: str, model: str = None, system
             "Get a free key at https://console.groq.com/keys and add it, then restart the server."
         )
 
-    client = Groq(api_key=settings.GROQ_API_KEY)
+    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
     model = model or settings.GROQ_MODEL
     active_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
 
@@ -100,7 +100,7 @@ def generate_sql(question: str, semantic_context: str, model: str = None, system
 
 def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None) -> str:
     """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer."""
-    client = Groq(api_key=settings.GROQ_API_KEY)
+    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
     model = model or settings.GROQ_MODEL
 
     preview = rows[:15]  # keep the prompt small

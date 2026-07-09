@@ -43,7 +43,7 @@ def repair_sql(question: str, failed_sql: str, error_message: str, semantic_cont
     if not settings.GROQ_API_KEY:
         raise SqlRepairError("GROQ_API_KEY is not set — cannot attempt SQL repair.")
 
-    client = Groq(api_key=settings.GROQ_API_KEY)
+    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
     model = model or settings.GROQ_MODEL
 
     user_prompt = f"""{semantic_context}

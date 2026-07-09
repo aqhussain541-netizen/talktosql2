@@ -1,13 +1,13 @@
 # QueryFloor — Software Documentation
 
-**Text-to-SQL SaaS for insurance/healthcare enterprise clients**
+**General-purpose text-to-SQL tool** — connect any business database (not tied to any one industry) and query it in plain language.
 Last updated: July 2026 · Backend: FastAPI (Python) · Frontend: React + Vite
 
 ---
 
 ## 1. What this software does
 
-A user asks a question in plain English/Hinglish (e.g. *"TPA ka naam batao is claim ke against"*). The system:
+A user asks a question in plain English/Hinglish (e.g. *"total sales dikhao is region ke against"*). The system:
 
 1. Looks up the connected database's schema
 2. Resolves business terms and finds relevant tables/relationships
@@ -16,7 +16,9 @@ A user asks a question in plain English/Hinglish (e.g. *"TPA ka naam batao is cl
 5. Executes it against the customer's database (via a role-restricted connection)
 6. Returns results + a plain-language summary
 
-Multi-tenant: each customer connects their own database (`connections` table), and access is controlled per-user-group via row/column-level rules.
+This works against any relational schema — retail, finance, logistics, SaaS metrics, or anything else — there's nothing industry-specific baked into the pipeline; the Business Glossary/Semantic Layer features (§2) are what let an admin teach it a particular business's own vocabulary, whatever that business is.
+
+Multi-tenant: each customer connects their own database (`connections` table), and access is controlled per-user-group via row/column-level rules. See `PRIVACY.md` for exactly what data is sent to the LLM provider and what controls exist over that.
 
 ---
 
@@ -45,6 +47,8 @@ Result + Summary
 ```
 
 **Key design principle**: every LLM-assisted step (Relationship Analyzer, Business Glossary Generator, Semantic Layer) produces *suggestions only*. Nothing reaches a real query until an admin reviews and confirms it in the UI. This prevents an LLM hallucination from silently corrupting how the system understands the customer's data.
+
+**Privacy note**: the question text and result rows sent to the LLM travel to a third-party API — see `PRIVACY.md` for exactly what's sent at each step and the per-connection `send_result_rows_to_llm` control.
 
 ---
 
@@ -94,9 +98,9 @@ This is **not** the customer's data — it's QueryFloor's own operational databa
 
 | Table | Purpose |
 |---|---|
-| `users` | Login accounts, group (role) membership, `is_active` (admin-disable flag — checked on every request, not just at login) |
+| `users` | Login accounts, group (role) membership, `is_active` (admin-disable flag — checked on every request, not just at login), `sso_subject`/`sso_provider` (set when provisioned/linked via SSO — see §13) |
 | `api_keys` | Long-lived enterprise-integration credentials (`X-API-Key` header, alternative to a JWT). Only a SHA-256 hash is stored; the plaintext key is shown exactly once, at creation |
-| `connections` | Saved customer DB connections (password stored encrypted) |
+| `connections` | Saved customer DB connections (password stored encrypted); `send_result_rows_to_llm` (default `true`) — see §14 and `PRIVACY.md` |
 | `access_rules` | Row/column visibility rules per group per connection |
 | `role_capabilities` / `user_capability_overrides` | Feature-level permission gating |
 | `user_identity_map` | Maps a QueryFloor user to their identity in the customer's own data (for "my own records" style rules) |
@@ -144,6 +148,7 @@ JWT_SECRET_KEY=<generate: python -c "import secrets; print(secrets.token_hex(32)
 ENCRYPTION_KEY=<generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())">
 GROQ_API_KEY=<from console.groq.com/keys>
 GROQ_MODEL=llama-3.1-8b-instant
+GROQ_BASE_URL=                      # optional — empty = the Groq SDK's own default endpoint. Set to point at a region-specific or self-hosted/OpenAI-compatible-proxy endpoint instead.
 ENV=production                     # "production" hard-fails on missing secrets above
 
 # Frontend/CORS
@@ -215,7 +220,7 @@ VITE_API_URL=https://your-backend-domain.com
 
 ## 9. Testing
 
-### Backend — pytest (`backend/tests/`), **138 tests, all passing**
+### Backend — pytest (`backend/tests/`), **144 tests, all passing**
 
 | File | Covers |
 |---|---|
@@ -230,6 +235,7 @@ VITE_API_URL=https://your-backend-domain.com
 | `test_admin_panel.py` | User list includes `is_active`; disable/re-enable immediately affects an already-issued token; self-disable blocked; usage-stats shape |
 | `test_input_sanitization.py` | SQL-injection-shaped table/column/owner-column names rejected (422); oversized/empty chat questions rejected; short passwords rejected |
 | `test_sso.py` | SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
+| `test_privacy_settings.py` | `send_result_rows_to_llm` defaults to `true`; settable at creation and via `PATCH /connections/{id}/privacy-settings` (admin-only); a real `/chat/query` call (LLM calls mocked) proves `summarize_result` is skipped entirely when the flag is off and still called when it's on |
 | *(all other existing test files)* | Schema profiling, embeddings, conversation context, learning store, metadata store, permission-error detection, schema retriever, SQL cost estimator, SQL repair, viz planner |
 
 Run with:
@@ -260,7 +266,7 @@ This spins up a real backend (isolated `backend/e2e_test.db`, deleted and recrea
 - **Query timeout** has real server-side cancellation for Postgres/MySQL only; other dialects (MSSQL, SQLite) rely on a wall-clock cutoff (hard-capped at 30s) that protects the API from hanging but can't guarantee the DB-side query stops running.
 - **SSO is OIDC-only** (no SAML) — covers Okta/Azure AD/Google Workspace/any standard OIDC provider, but a customer whose IdP *only* speaks SAML (some older on-prem ADFS setups) isn't covered yet.
 - **SSO has not been tested against a live IdP** — the OIDC flow (`app/sso.py`) is implemented and unit-tested with the identity-provider calls mocked (no real Okta/Azure/Google tenant was available in this environment), but has not been verified end-to-end against a real provider. Do that before relying on it for a real customer.
-- **No BAA-covered LLM path yet** — see `HIPAA_ALIGNMENT.md` §1. Query text and result rows are sent to Groq's API; this needs resolving (BAA-eligible LLM tier, or PHI-free-only databases) before handling real PHI.
+- **LLM data flow needs a deliberate decision for sensitive data** — see `PRIVACY.md`. Question text always goes to the LLM (needed to generate SQL); result rows go too unless a connection sets `send_result_rows_to_llm: false`. For any customer whose data is regulated (health, financial, or otherwise), check the LLM provider's own data-handling terms and use the per-connection flag as needed — this is a data-handling decision each deployment has to make, not something the code can decide for you.
 - **Primary-key detection** in the Relationship Analyzer assumes a column literally named `id` — tables using a different convention won't get relationship suggestions (safe under-suggestion, not a wrong guess).
 - **CSV export** is client-side from the already-fetched result set (bounded by `MAX_ROWS`/capability `max_rows` like every other query result) — there's no separate "export more than what's on screen" path, by design.
 - **Usage-stats admin endpoint** (`GET /admin/usage-stats`) isn't paginated or date-range-filterable yet — fine at current expected data volumes, would need one before becoming a high-volume deployment's primary dashboard.
@@ -309,6 +315,24 @@ A disabled user (`is_active=False`) is rejected at the callback step, same as ev
 
 ---
 
-## 14. Current status
+## 14. Privacy control: per-connection LLM data flow
 
-Solid, tested (138 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC), CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `HIPAA_ALIGNMENT.md` before selling into any customer that will put real PHI behind this tool — there's a specific, unresolved gap around third-party LLM calls.
+See `PRIVACY.md` for the full picture of what data goes where. The one
+control surface worth knowing about here: every connection has a
+`send_result_rows_to_llm` setting (default `true`).
+
+- **`true`**: query results are sent to the LLM to generate the plain-language summary (`summarize_result`, `app/sql_generator.py`).
+- **`false`**: that call is skipped entirely — the summary is computed client-side instead, purely from data already in the browser (`summarizeResultClientSide` in `src/App.jsx`).
+
+This never affects SQL generation itself, which only ever sends the question
+and schema — never row data — regardless of this setting.
+
+Toggle it in the admin Connections list ("Rows → LLM: on/off"), set it at
+creation time (`POST /connections` with `send_result_rows_to_llm: false`), or
+via `PATCH /connections/{id}/privacy-settings`.
+
+---
+
+## 15. Current status
+
+Solid, tested (144 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.

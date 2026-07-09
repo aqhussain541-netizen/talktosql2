@@ -26,7 +26,7 @@ def _install_fake_groq(monkeypatch, response_json: dict):
         return _FakeResponse(json.dumps(response_json))
 
     class FakeClient:
-        def __init__(self, api_key):
+        def __init__(self, api_key, base_url=None):
             self.chat = type("C", (), {"completions": type("Comp", (), {"create": staticmethod(fake_create)})()})()
 
     monkeypatch.setattr(sql_repair_module, "Groq", FakeClient)

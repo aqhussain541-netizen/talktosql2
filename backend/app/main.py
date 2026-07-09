@@ -392,6 +392,8 @@ class ConnectionIn(BaseModel):
     database: str
     username: str = ""
     password: str = ""
+    # Privacy control — see models.py:Connection.send_result_rows_to_llm.
+    send_result_rows_to_llm: bool = True
 
 
 class ChatQueryIn(BaseModel):
@@ -470,11 +472,13 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
         username=payload.username,
         encrypted_password=encrypt(payload.password),
         status="unknown",
+        send_result_rows_to_llm=payload.send_result_rows_to_llm,
     )
     db.add(conn)
     db.commit()
     db.refresh(conn)
-    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "status": conn.status}
+    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "status": conn.status,
+             "send_result_rows_to_llm": conn.send_result_rows_to_llm}
 
 
 @app.get("/connections")
@@ -482,9 +486,28 @@ def list_connections(current_user: User = Depends(get_current_user), db: Session
     conns = db.query(Connection).all()
     return [
         {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
-         "database": c.database, "username": c.username, "status": c.status}
+         "database": c.database, "username": c.username, "status": c.status,
+         "send_result_rows_to_llm": c.send_result_rows_to_llm}
         for c in conns
     ]
+
+
+class ConnectionPrivacySettingsIn(BaseModel):
+    send_result_rows_to_llm: bool
+
+
+@app.patch("/connections/{connection_id}/privacy-settings")
+def update_connection_privacy_settings(connection_id: int, payload: ConnectionPrivacySettingsIn,
+                                        current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Toggles whether /chat/query sends this connection's result rows to the
+    LLM provider for summarization (see models.py:Connection.send_result_rows_to_llm
+    and PRIVACY.md). Does not affect SQL generation, which never sends row data."""
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    conn.send_result_rows_to_llm = payload.send_result_rows_to_llm
+    db.commit()
+    return {"id": conn.id, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
 
 
 @app.post("/connections/{connection_id}/test")
@@ -1527,7 +1550,16 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
             raise HTTPException(400, f"Query execution failed: {e}")
 
     # 7. Summarize + cache + log
-    summary = summarize_result(payload.question, result["columns"], result["rows"], model=payload.model)
+    if conn.send_result_rows_to_llm:
+        summary = summarize_result(payload.question, result["columns"], result["rows"], model=payload.model)
+    else:
+        # Privacy control (models.py:Connection.send_result_rows_to_llm, see
+        # PRIVACY.md) — this connection has opted out of sending result rows to
+        # the LLM provider. summarize_result() is skipped entirely (it's the
+        # only thing that would transmit them), and `summary` is left None —
+        # the frontend computes a summary client-side from the already-returned
+        # columns/rows instead (see src/App.jsx's `send()`).
+        summary = None
     viz = plan_visualization(result["columns"], result["rows"])
     set_cache(db, conn.id, current_user.id, payload.question, safe_sql, result["columns"], result["rows"], summary)
 

@@ -23,6 +23,17 @@ const models = [
   { id: "claude-sonnet", name: "Claude Sonnet", provider: "Anthropic (soon)", cost: "$$" },
 ];
 
+// Used whenever the backend doesn't return an LLM-generated `summary` — either
+// this connection has send_result_rows_to_llm turned off (see PRIVACY.md: the
+// backend deliberately never sends result rows to the LLM in that case, so it
+// can't ask it for a summary either), or a real summarization failure. Either
+// way, this is computed entirely from data already in the browser — nothing
+// about the result set is sent anywhere for this.
+function summarizeResultClientSide(columns, rows) {
+  if (!columns || columns.length === 0) return `${rows?.length ?? 0} row(s) returned.`;
+  return `${rows.length} row(s) returned across ${columns.length} column(s): ${columns.join(", ")}.`;
+}
+
 function csvEscape(value) {
   const s = value === null || value === undefined ? "" : String(value);
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -487,7 +498,7 @@ function TextInput({ value, onChange, placeholder, testId }) {
 }
 
 function AddConnectionForm({ onSaved, onCancel }) {
-  const [form, setForm] = useState({ name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "" });
+  const [form, setForm] = useState({ name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -524,6 +535,15 @@ function AddConnectionForm({ onSaved, onCancel }) {
         )}
         <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
       </div>
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: palette.textSecondary, marginBottom: 8, cursor: "pointer" }}>
+        <input
+          data-testid="conn-send-rows-checkbox"
+          type="checkbox"
+          checked={form.send_result_rows_to_llm}
+          onChange={(e) => setForm({ ...form, send_result_rows_to_llm: e.target.checked })}
+        />
+        Send result rows to the LLM for plain-language summaries (see PRIVACY.md — off = summary is computed locally instead)
+      </label>
       {error && <div data-testid="conn-form-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
         <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : "Save connection"}</span></PillButton>
@@ -1722,6 +1742,11 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     refreshConnections();
   };
 
+  const togglePrivacy = async (c) => {
+    await api.updateConnectionPrivacySettings(c.id, !c.send_result_rows_to_llm);
+    refreshConnections();
+  };
+
   return (
     <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 860, margin: "0 auto" }}>
@@ -1737,10 +1762,16 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                 <Circle size={7} fill={c.status === "connected" ? palette.teal : palette.danger} color={c.status === "connected" ? palette.teal : palette.danger} />
                 <div>
                   <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{c.name}</div>
-                  <div style={{ fontSize: 10.5, color: palette.textSecondary }}>{c.db_type} {testResults[c.id] && `· ${testResults[c.id].message}`}</div>
+                  <div style={{ fontSize: 10.5, color: palette.textSecondary }}>
+                    {c.db_type} {testResults[c.id] && `· ${testResults[c.id].message}`}
+                    {!c.send_result_rows_to_llm && <span style={{ color: palette.amber }}> · result rows NOT sent to LLM</span>}
+                  </div>
                 </div>
               </div>
               <div style={{ display: "flex", gap: 6 }}>
+                <PillButton onClick={() => togglePrivacy(c)} tone={c.send_result_rows_to_llm ? "default" : "amber"}>
+                  {c.send_result_rows_to_llm ? "Rows -> LLM: on" : "Rows -> LLM: off"}
+                </PillButton>
                 <PillButton onClick={() => testConn(c.id)}>Test</PillButton>
                 <PillButton tone="danger" onClick={async () => { await api.deleteConnection(c.id); refreshConnections(); }}><Trash2 size={11} /></PillButton>
               </div>
@@ -2008,7 +2039,7 @@ export default function App() {
       } else {
         setMessages((m) => [...m, {
           role: "assistant",
-          text: res.summary || `${res.row_count} row(s) returned.`,
+          text: res.summary || summarizeResultClientSide(res.columns, res.rows),
           sql: res.sql,
           columns: res.columns,
           rows: res.rows,
