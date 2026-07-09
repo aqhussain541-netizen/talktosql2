@@ -69,7 +69,8 @@ Result + Summary
 | `config.py` | All environment-driven settings, with production safety checks and hard-clamped query-timeout ceiling |
 | `auth.py` | Password hashing, JWT creation/validation, API key hashing/lookup — `get_current_user` accepts EITHER a JWT bearer token OR an `X-API-Key` header |
 | `sso.py` | Generic OIDC client — discovery/JWKS fetching+caching, authorize-URL building, code-for-token exchange, ID token verification, signed CSRF `state` (see §13) |
-| `sso_code_store.py` | One-time login code hand-off between the SSO callback redirect and the frontend's token exchange (Redis-or-memory, same pattern as `rate_limiter.py`) |
+| `saml.py` | SAML 2.0 SP client (SP-initiated only) — thin adapter over `python3-saml`: AuthnRequest building, Response/Assertion signature verification, NameID/attribute extraction. Reuses `sso.py`'s CSRF `state` as RelayState rather than duplicating it (see §13) |
+| `sso_code_store.py` | One-time login code hand-off between the SSO callback redirect and the frontend's token exchange (Redis-or-memory, same pattern as `rate_limiter.py`) — shared by both OIDC and SAML |
 | `input_sanitizer.py` | Identifier validation (table/column names that get concatenated into raw SQL) + free-text control-character stripping (chat questions, names) |
 | `security.py` | Encrypts/decrypts customer DB passwords (Fernet) |
 | `db_connector.py` | Builds SQLAlchemy engines for customer DBs (Postgres/MySQL/MSSQL/SQLite); caches one pooled engine per connection_id (`get_cached_engine`) instead of opening a fresh pool every request |
@@ -130,7 +131,7 @@ This is **not** the customer's data — it's QueryFloor's own operational databa
 | Password hashing | bcrypt |
 | Customer DB passwords | Encrypted at rest (Fernet), decrypted only in-memory when connecting |
 | JWT session tokens | Signed with `JWT_SECRET_KEY` |
-| SSO (OIDC) | Optional, off by default — enable by setting `OIDC_ISSUER_URL`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET`/`OIDC_REDIRECT_URI` (works with Okta, Azure AD/Entra, Google Workspace, or any standard OIDC provider). See §13 |
+| SSO (OIDC & SAML) | Two independent, optional, off-by-default SSO mechanisms. OIDC: enable by setting `OIDC_ISSUER_URL`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET`/`OIDC_REDIRECT_URI` (works with Okta, Azure AD/Entra, Google Workspace, or any standard OIDC provider). SAML (SP-initiated only): enable by setting the five `SAML_*` vars. See §13 |
 | API key auth | `X-API-Key` header, alternative to a JWT for enterprise server-to-server integrations. `get_current_user` accepts either. Only a SHA-256 hash is stored (`app/auth.py`); revoking sets a flag, doesn't delete the row (audit trail preserved) |
 | Account disable | Admins can set `is_active=False` on a user (`PATCH /users/{id}/status`) — checked on **every** authenticated request (both JWT and API key paths), not just at login, so a disabled account's existing token stops working immediately |
 | Production key enforcement | App **refuses to start** under `ENV=production` if `JWT_SECRET_KEY`/`ENCRYPTION_KEY` are missing — no silent insecure fallback |
@@ -195,6 +196,24 @@ OIDC_CLIENT_ID=
 OIDC_CLIENT_SECRET=
 OIDC_REDIRECT_URI=                  # this backend's own /auth/sso/callback, e.g. https://api.yourdomain.com/auth/sso/callback
 OIDC_PROVIDER_NAME=sso              # cosmetic label only, shown in the admin Users list
+
+# Optional — SSO via SAML 2.0 (SP-initiated only). A second, independent SSO
+# mechanism alongside OIDC above, for IdPs that only speak SAML. Unset any of
+# the first five and SAML stays disabled. See §13.
+# SAML_IDP_X509_CERT/SAML_SP_PRIVATE_KEY/SAML_SP_CERT are PEM values — quote
+# them in .env if they contain literal newlines (python-dotenv supports
+# quoted multiline values).
+SAML_IDP_ENTITY_ID=
+SAML_IDP_SSO_URL=
+SAML_IDP_X509_CERT=                 # the IdP's signing certificate (PEM body)
+SAML_SP_ENTITY_ID=                  # e.g. https://api.yourdomain.com/auth/saml/metadata
+SAML_SP_ACS_URL=                    # this backend's own /auth/saml/acs, e.g. https://api.yourdomain.com/auth/saml/acs
+SAML_PROVIDER_NAME=saml             # cosmetic label only, shown in the admin Users list
+SAML_EMAIL_ATTRIBUTE=email          # SAML attribute name varies by IdP — override per deployment
+SAML_NAME_ATTRIBUTE=name
+SAML_SP_SIGN_REQUESTS=false         # optional, most IdPs don't require SP-signed AuthnRequests
+SAML_SP_PRIVATE_KEY=                # only used if SAML_SP_SIGN_REQUESTS=true
+SAML_SP_CERT=
 ```
 
 Frontend `.env`:
@@ -208,7 +227,7 @@ VITE_API_URL=https://your-backend-domain.com
 
 ### Docker (recommended for a fresh deployment)
 
-- **`backend/Dockerfile`** — non-root user, `HEALTHCHECK` against `/health`, `--workers` controlled by `WEB_CONCURRENCY` (default 1)
+- **`backend/Dockerfile`** — non-root user, `HEALTHCHECK` against `/health`, `--workers` controlled by `WEB_CONCURRENCY` (default 1). Installs `libxmlsec1`/`libxml2` runtime libs (plus `-dev`/`pkg-config`/`build-essential` as a source-build fallback) for `python3-saml`'s SAML support — most other dependencies ship plain manylinux wheels and need no compiler.
 - **`docker-compose.yml`** (project root) — backend + Redis + MySQL, wired together (`APP_DB_URL` points at the `mysql` service, `REDIS_URL` at the `redis` service). MySQL and Redis both gate the backend's startup via `depends_on: condition: service_healthy`.
 - **`.env.example`** (project root) — copy to `.env`, fill in `JWT_SECRET_KEY`/`ENCRYPTION_KEY`/`GROQ_API_KEY` (compose refuses to start without them — see the `${VAR:?...}` entries in `docker-compose.yml`), then:
   ```bash
@@ -228,7 +247,7 @@ VITE_API_URL=https://your-backend-domain.com
 
 ## 9. Testing
 
-### Backend — pytest (`backend/tests/`), **148 tests, all passing**
+### Backend — pytest (`backend/tests/`), **159 tests, all passing**
 
 | File | Covers |
 |---|---|
@@ -242,7 +261,8 @@ VITE_API_URL=https://your-backend-domain.com
 | `test_api_keys.py` | API key create/use/revoke, scoping to the owning user, rejection of invalid/revoked keys |
 | `test_admin_panel.py` | User list includes `is_active`; disable/re-enable immediately affects an already-issued token; self-disable blocked; usage-stats shape, pagination, date-range filtering, and invalid-input rejection |
 | `test_input_sanitization.py` | SQL-injection-shaped table/column/owner-column names rejected (422); oversized/empty chat questions rejected; short passwords rejected |
-| `test_sso.py` | SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
+| `test_sso.py` | OIDC SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
+| `test_saml.py` | SAML SSO disabled by default; full ACS flow with `saml.process_response` mocked — new-user provisioning, link-by-email, disabled-account rejection, missing/invalid RelayState; PLUS two tests with nothing mocked — real signature verification against a self-signed test IdP cert, and an XML Signature Wrapping regression-pin test (a two-Assertion Response is rejected outright) |
 | `test_privacy_settings.py` | `send_result_rows_to_llm` defaults to `true`; settable at creation and via `PATCH /connections/{id}/privacy-settings` (admin-only); a real `/chat/query` call (LLM calls mocked) proves `summarize_result` is skipped entirely when the flag is off and still called when it's on |
 | *(all other existing test files)* | Schema profiling, embeddings, conversation context, learning store, metadata store, permission-error detection, schema retriever, SQL cost estimator, SQL repair, viz planner |
 
@@ -272,8 +292,8 @@ This spins up a real backend (isolated `backend/e2e_test.db`, deleted and recrea
 
 - **Schema-linking** (`find_relevant_tables`) is naive keyword matching, not embeddings — may miss relevant tables on very large/differently-worded schemas.
 - **Query timeout** has real server-side cancellation for Postgres/MySQL only; other dialects (MSSQL, SQLite) rely on a wall-clock cutoff (hard-capped at 30s) that protects the API from hanging but can't guarantee the DB-side query stops running.
-- **SSO is OIDC-only** (no SAML) — covers Okta/Azure AD/Google Workspace/any standard OIDC provider, but a customer whose IdP *only* speaks SAML (some older on-prem ADFS setups) isn't covered yet.
-- **SSO has not been tested against a live IdP** — the OIDC flow (`app/sso.py`) is implemented and unit-tested with the identity-provider calls mocked (no real Okta/Azure/Google tenant was available in this environment), but has not been verified end-to-end against a real provider. Do that before relying on it for a real customer.
+- **SAML SSO is SP-initiated only** — IdP-initiated login (starting from the IdP's own app dashboard rather than QueryFloor's login page) is not supported. A deliberate v1 scope decision, not a limitation of the underlying library.
+- **SSO has not been tested against a live IdP** — both the OIDC flow (`app/sso.py`) and the SAML flow (`app/saml.py`) are implemented and unit-tested with the identity-provider calls/signatures mocked or self-signed-test-cert-verified (no real Okta/Azure/Google/ADFS tenant was available in this environment), but neither has been verified end-to-end against a real provider. Do that before relying on either for a real customer — see `LIVE_IDP_TEST_GUIDE.md` for the OIDC verification process (a SAML counterpart hasn't been written yet).
 - **LLM data flow needs a deliberate decision for sensitive data** — see `PRIVACY.md`. Question text always goes to the LLM (needed to generate SQL); result rows go too unless a connection sets `send_result_rows_to_llm: false`. For any customer whose data is regulated (health, financial, or otherwise), check the LLM provider's own data-handling terms and use the per-connection flag as needed — this is a data-handling decision each deployment has to make, not something the code can decide for you.
 - **Primary-key detection** in the Relationship Analyzer assumes a column literally named `id` — tables using a different convention won't get relationship suggestions (safe under-suggestion, not a wrong guess).
 - **CSV export** is client-side from the already-fetched result set (bounded by `MAX_ROWS`/capability `max_rows` like every other query result) — there's no separate "export more than what's on screen" path, by design.
@@ -304,21 +324,60 @@ Send the key as `X-API-Key: sk_live_...` instead of an `Authorization: Bearer` h
 
 ---
 
-## 13. SSO (OIDC)
+## 13. SSO (OIDC & SAML)
 
-Optional, off by default — set the four `OIDC_*` env vars (§7) to enable. Works
-with any provider that publishes a standard `/.well-known/openid-configuration`
-discovery document (Okta, Azure AD/Entra, Google Workspace, etc.).
+Two independent SSO mechanisms, each optional and off by default — a
+deployment can enable either, both, or neither. Both share the same signed,
+short-lived CSRF token (`sso.create_sso_state()`/`verify_sso_state()`, reuses
+`JWT_SECRET_KEY` — no server-side session/cookie needed) and the same
+one-time login-code hand-off to the frontend (`app/sso_code_store.py`,
+`POST /auth/sso/exchange`) — a browser lands back at the frontend with
+`?sso_code=...` regardless of which protocol it came through, and the
+frontend's exchange step is identical either way. User provisioning/linking
+(find-by-subject → link-by-email → auto-provision, first-ever user still
+becomes admin per the usual bootstrap rule, disabled accounts rejected) is
+also shared, via `main.py`'s `_complete_sso_login` helper — the two flows
+only differ in how they extract a verified subject/email/name from their
+respective protocol.
 
-**Flow** (`app/sso.py`, `app/sso_code_store.py`):
-1. `GET /auth/sso/login` — redirects the browser to the IdP's authorize endpoint, carrying a signed, short-lived `state` (reuses `JWT_SECRET_KEY` — no server-side session/cookie needed, consistent with the rest of this API being stateless).
-2. The IdP redirects back to `GET /auth/sso/callback?code&state` — `state` is verified, `code` is exchanged for tokens, the ID token is verified against the IdP's JWKS (signature, issuer, audience) via `python-jose` (no new OAuth library needed). The local user is found-by-`sso_subject`, linked-by-email (if an account with that email already exists), or auto-provisioned (first-ever user still becomes admin per the usual bootstrap rule; every other case is `"user"`).
-3. The callback redirects the **browser** onward to the frontend with a one-time code (`?sso_code=...`) — **never the real session JWT** in a URL. `POST /auth/sso/exchange` trades that code for the actual token, same response shape as `/auth/login`.
+### OIDC
+
+Set the four `OIDC_*` env vars (§7) to enable. Works with any provider that
+publishes a standard `/.well-known/openid-configuration` discovery document
+(Okta, Azure AD/Entra, Google Workspace, etc.).
+
+**Flow** (`app/sso.py`):
+1. `GET /auth/sso/login` — redirects the browser to the IdP's authorize endpoint, carrying the signed `state` CSRF token.
+2. The IdP redirects back to `GET /auth/sso/callback?code&state` — `state` is verified, `code` is exchanged for tokens, the ID token is verified against the IdP's JWKS (signature, issuer, audience) via `python-jose` (no new OAuth library needed).
+3. The callback redirects the **browser** onward to the frontend with a one-time code (`?sso_code=...`) — **never the real session JWT** in a URL.
 4. Frontend: `LoginScreen` calls `GET /auth/config` to decide whether to show "Continue with SSO" at all; `App()` watches for `?sso_code=` on mount, exchanges it, and strips it from the URL.
 
-A disabled user (`is_active=False`) is rejected at the callback step, same as every other auth path.
+### SAML (SP-initiated only)
 
-**Not yet done**: end-to-end verification against a real IdP (no Okta/Azure/Google tenant was available in this environment — see §10), and SAML support for IdPs that don't speak OIDC.
+Set the five required `SAML_*` env vars (§7) to enable — `SAML_IDP_ENTITY_ID`,
+`SAML_IDP_SSO_URL`, `SAML_IDP_X509_CERT`, `SAML_SP_ENTITY_ID`,
+`SAML_SP_ACS_URL`. Uses `python3-saml` (OneLogin's toolkit, wraps `xmlsec1`)
+rather than hand-rolled XML signature verification — see `app/saml.py`'s
+docstring for why (XML Signature Wrapping, SAML's classic vulnerability
+class, needs signature verification tied to the exact signed subtree, which
+`python3-saml`/`xmlsec1` handle correctly by construction — confirmed by a
+regression test in `tests/test_saml.py` that a Response with two Assertions
+is rejected outright rather than risking the wrong one being read).
+
+**IdP-initiated SSO is not supported** — login must start from QueryFloor's
+own "Continue with SAML SSO" button, not from a link/tile in the IdP's own
+app dashboard. A deliberate v1 scope decision (smaller attack surface, fewer
+moving parts), not a limitation of the library.
+
+**Flow** (`app/saml.py`):
+1. `GET /auth/saml/login` — redirects the browser to the IdP's SSO endpoint with a SAML AuthnRequest, RelayState carrying the same `state` CSRF token OIDC uses.
+2. The IdP **POSTs** back to `POST /auth/saml/acs` with `SAMLResponse`/`RelayState` (SAML uses HTTP-POST binding — a form POST, not a query string like OIDC's callback). RelayState is verified, the signed Response/Assertion is verified via `python3-saml` (signature, conditions, audience, destination — all library-checked), and NameID/attributes are extracted (attribute names are IdP-specific — configurable via `SAML_EMAIL_ATTRIBUTE`/`SAML_NAME_ATTRIBUTE`, since e.g. Azure AD/ADFS and Okta use different defaults).
+3. Same one-time-code redirect to the frontend as OIDC.
+4. `GET /auth/saml/metadata` publishes this SP's metadata XML (entityId, ACS URL, and SP cert if `SAML_SP_SIGN_REQUESTS` is on) — the standard artifact an IdP admin uploads/references when configuring their side of the integration. Not secret; unauthenticated.
+
+A disabled user (`is_active=False`) is rejected at the callback/ACS step for both protocols, same as every other auth path.
+
+**Not yet done** (both protocols): end-to-end verification against a real IdP tenant (see §10). SAML additionally doesn't support IdP-initiated login or SP-signed AuthnRequests by default (`SAML_SP_SIGN_REQUESTS` is available but opt-in — see §7).
 
 ---
 
@@ -342,4 +401,4 @@ via `PATCH /connections/{id}/privacy-settings`.
 
 ## 15. Current status
 
-Solid, tested (148 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.
+Solid, tested (159 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC & SAML), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.

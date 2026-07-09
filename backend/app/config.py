@@ -107,6 +107,44 @@ class Settings:
 
     SSO_ENABLED: bool = bool(OIDC_ISSUER_URL and OIDC_CLIENT_ID and OIDC_CLIENT_SECRET and OIDC_REDIRECT_URI)
 
+    # SSO (SAML 2.0, SP-initiated only) — a second, independent SSO mechanism
+    # alongside OIDC above, for IdPs that only speak SAML (some older on-prem
+    # ADFS setups). Entirely optional: unset any of the five required values
+    # below and SAML stays disabled (see SAML_ENABLED). See app/saml.py.
+    SAML_IDP_ENTITY_ID: str = os.getenv("SAML_IDP_ENTITY_ID", "")
+    SAML_IDP_SSO_URL: str = os.getenv("SAML_IDP_SSO_URL", "")
+    # The IdP's signing certificate (PEM body, BEGIN/END lines optional) — used
+    # to verify the signature on every SAML Response this app receives.
+    SAML_IDP_X509_CERT: str = os.getenv("SAML_IDP_X509_CERT", "")
+    # This backend's own identifier as registered with the IdP, e.g.
+    # https://api.yourdomain.com/auth/saml/metadata
+    SAML_SP_ENTITY_ID: str = os.getenv("SAML_SP_ENTITY_ID", "")
+    # This backend's own public /auth/saml/acs URL, registered with the IdP as
+    # the Assertion Consumer Service — e.g. https://api.yourdomain.com/auth/saml/acs
+    SAML_SP_ACS_URL: str = os.getenv("SAML_SP_ACS_URL", "")
+    # Cosmetic label only (shown in the admin Users list), same role as
+    # OIDC_PROVIDER_NAME.
+    SAML_PROVIDER_NAME: str = os.getenv("SAML_PROVIDER_NAME", "saml")
+    # SAML attribute names vary by IdP (e.g. Azure AD/ADFS use a long
+    # schemas.xmlsoap.org URI for email, Okta's default is just "email") —
+    # overridable per deployment instead of hardcoded.
+    SAML_EMAIL_ATTRIBUTE: str = os.getenv("SAML_EMAIL_ATTRIBUTE", "email")
+    SAML_NAME_ATTRIBUTE: str = os.getenv("SAML_NAME_ATTRIBUTE", "name")
+
+    # Optional, off by default — SP-signed AuthnRequests. Most IdPs (Okta,
+    # Azure AD) don't require this for a standard SP integration; the
+    # security-critical direction is the IdP signing the *response*, which
+    # SAML_IDP_X509_CERT above already covers. Opt in only if a specific IdP
+    # mandates it.
+    SAML_SP_SIGN_REQUESTS: bool = os.getenv("SAML_SP_SIGN_REQUESTS", "false").lower() == "true"
+    SAML_SP_PRIVATE_KEY: str = os.getenv("SAML_SP_PRIVATE_KEY", "")
+    SAML_SP_CERT: str = os.getenv("SAML_SP_CERT", "")
+
+    SAML_ENABLED: bool = bool(
+        SAML_IDP_ENTITY_ID and SAML_IDP_SSO_URL and SAML_IDP_X509_CERT
+        and SAML_SP_ENTITY_ID and SAML_SP_ACS_URL
+    )
+
 
 settings = Settings()
 
@@ -144,6 +182,15 @@ if not settings.ENCRYPTION_KEY:
     print("[WARN] No ENCRYPTION_KEY set in .env — using a temporary key for this run only "
           "(ENV=development). Set ENCRYPTION_KEY in .env before storing real connections. "
           "This would refuse to start under ENV=production.")
+
+if settings.SAML_SP_SIGN_REQUESTS and not (settings.SAML_SP_PRIVATE_KEY and settings.SAML_SP_CERT):
+    if _is_prod:
+        raise RuntimeError(
+            "SAML_SP_SIGN_REQUESTS=true but SAML_SP_PRIVATE_KEY/SAML_SP_CERT are not both "
+            "set. Refusing to start with request signing half-configured in production."
+        )
+    print("[WARN] SAML_SP_SIGN_REQUESTS=true but SAML_SP_PRIVATE_KEY/SAML_SP_CERT are "
+          "missing — SP-signed AuthnRequests will be disabled for this run (ENV=development).")
 
 if _is_prod and any("localhost" in origin or "127.0.0.1" in origin for origin in settings.CORS_ORIGINS):
     print("[WARN] ENV=production but FRONTEND_URLS still points at localhost — your real "

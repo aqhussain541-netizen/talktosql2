@@ -65,6 +65,20 @@ services:
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
       OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-sso}
+      # Optional SSO (SAML 2.0, SP-initiated) — a second, independent SSO
+      # mechanism alongside OIDC above, for IdPs that only speak SAML. All
+      # five required vars blank by default, which disables it entirely.
+      SAML_IDP_ENTITY_ID: ${SAML_IDP_ENTITY_ID:-}
+      SAML_IDP_SSO_URL: ${SAML_IDP_SSO_URL:-}
+      SAML_IDP_X509_CERT: ${SAML_IDP_X509_CERT:-}
+      SAML_SP_ENTITY_ID: ${SAML_SP_ENTITY_ID:-}
+      SAML_SP_ACS_URL: ${SAML_SP_ACS_URL:-}
+      SAML_PROVIDER_NAME: ${SAML_PROVIDER_NAME:-saml}
+      SAML_EMAIL_ATTRIBUTE: ${SAML_EMAIL_ATTRIBUTE:-email}
+      SAML_NAME_ATTRIBUTE: ${SAML_NAME_ATTRIBUTE:-name}
+      SAML_SP_SIGN_REQUESTS: ${SAML_SP_SIGN_REQUESTS:-false}
+      SAML_SP_PRIVATE_KEY: ${SAML_SP_PRIVATE_KEY:-}
+      SAML_SP_CERT: ${SAML_SP_CERT:-}
       # Safe to raise above 1 now that REDIS_URL is set — the rate limiter's
       # Redis path is shared correctly across worker processes.
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}

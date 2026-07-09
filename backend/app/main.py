@@ -4,7 +4,7 @@ import json
 import secrets
 import datetime
 from typing import Optional
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request, Form, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -59,6 +59,21 @@ from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
 from app.input_sanitizer import validate_identifier, sanitize_free_text
 from app import sso
 from app.sso_code_store import sso_code_store
+
+try:
+    # python3-saml (and its native xmlsec dependency) is only needed for SAML
+    # SSO specifically — guard the import so a deployment/dev environment
+    # that never sets any SAML_* env var (the default) doesn't need it
+    # installed at all for the rest of the app to boot and run normally.
+    from app import saml
+    _SAML_LIBRARY_AVAILABLE = True
+except ImportError:
+    saml = None
+    _SAML_LIBRARY_AVAILABLE = False
+    logger.warning(
+        "python3-saml is not installed — SAML SSO routes will return 404 even if "
+        "SAML_* env vars are set. Run: pip install python3-saml"
+    )
 
 app = FastAPI(title="Text-to-SQL API")
 DELETED_CHAT_TITLE = "__deleted__"
@@ -260,8 +275,57 @@ def me(current_user: User = Depends(get_current_user)):
 @app.get("/auth/config")
 def auth_config():
     """Unauthenticated — the frontend calls this before rendering the login
-    screen, purely to decide whether to show a "Continue with SSO" button."""
-    return {"sso_enabled": settings.SSO_ENABLED}
+    screen, to decide whether to show a "Continue with SSO" and/or "Continue
+    with SAML SSO" button. sso_enabled means OIDC specifically (unchanged
+    meaning — existing public API surface); saml_enabled is a separate,
+    independently-configurable flag."""
+    return {"sso_enabled": settings.SSO_ENABLED, "saml_enabled": settings.SAML_ENABLED and _SAML_LIBRARY_AVAILABLE}
+
+
+def _complete_sso_login(db: Session, *, subject: str, email: Optional[str], name: Optional[str], provider_name: str) -> RedirectResponse:
+    """
+    Shared by both the OIDC callback and the SAML ACS route: given a verified
+    (subject, email, name) from whichever protocol, finds-or-links-or-
+    provisions the local user and hands the browser off to the frontend with
+    a one-time login code. This is deliberately protocol-agnostic — claims
+    *extraction* differs (JWT decode vs XML signature verification) but what
+    the app does with a validated identity does not, and duplicating this
+    logic risks the two paths silently drifting apart over time.
+    """
+    if not email:
+        raise HTTPException(400, "Identity provider did not return an email claim.")
+
+    user = db.query(User).filter(User.sso_subject == subject).first()
+    if not user:
+        # Not seen this IdP subject before — link to an existing account with
+        # the same email (e.g. an admin pre-created the user), or provision a
+        # brand-new one. Either way password login stays impossible for this
+        # account (see models.py:User.sso_subject for why password_hash is
+        # still set, just to an unusable random value).
+        user = db.query(User).filter(User.email == email).first()
+        if user:
+            user.sso_subject = subject
+            user.sso_provider = provider_name
+        else:
+            is_first_user = db.query(User).count() == 0
+            user = User(
+                email=email,
+                name=name or email,
+                password_hash=hash_password(secrets.token_hex(32)),
+                group="admin" if is_first_user else "user",
+                sso_subject=subject,
+                sso_provider=provider_name,
+            )
+            db.add(user)
+        db.commit()
+        db.refresh(user)
+
+    if not user.is_active:
+        raise HTTPException(403, "This account has been disabled.")
+
+    login_code = sso_code_store.create(user.id)
+    frontend_url = settings.CORS_ORIGINS[0] if settings.CORS_ORIGINS else "http://localhost:5173"
+    return RedirectResponse(f"{frontend_url}?sso_code={login_code}")
 
 
 @app.get("/auth/sso/login")
@@ -290,42 +354,58 @@ def sso_callback(code: str, state: str, db: Session = Depends(get_db)):
     except sso.SsoError as e:
         raise HTTPException(400, str(e))
 
-    subject = claims["sub"]
-    email = claims.get("email")
-    if not email:
-        raise HTTPException(400, "Identity provider did not return an email claim.")
+    return _complete_sso_login(
+        db, subject=claims["sub"], email=claims.get("email"), name=claims.get("name"),
+        provider_name=settings.OIDC_PROVIDER_NAME,
+    )
 
-    user = db.query(User).filter(User.sso_subject == subject).first()
-    if not user:
-        # Not seen this IdP subject before — link to an existing account with
-        # the same email (e.g. an admin pre-created the user), or provision a
-        # brand-new one. Either way password login stays impossible for this
-        # account (see models.py:User.sso_subject for why password_hash is
-        # still set, just to an unusable random value).
-        user = db.query(User).filter(User.email == email).first()
-        if user:
-            user.sso_subject = subject
-            user.sso_provider = settings.OIDC_PROVIDER_NAME
-        else:
-            is_first_user = db.query(User).count() == 0
-            user = User(
-                email=email,
-                name=claims.get("name") or email,
-                password_hash=hash_password(secrets.token_hex(32)),
-                group="admin" if is_first_user else "user",
-                sso_subject=subject,
-                sso_provider=settings.OIDC_PROVIDER_NAME,
-            )
-            db.add(user)
-        db.commit()
-        db.refresh(user)
 
-    if not user.is_active:
-        raise HTTPException(403, "This account has been disabled.")
+@app.get("/auth/saml/login")
+def saml_login():
+    if not settings.SAML_ENABLED or not _SAML_LIBRARY_AVAILABLE:
+        raise HTTPException(404, "SAML SSO is not configured on this deployment.")
+    state = sso.create_sso_state()
+    return RedirectResponse(saml.build_authn_request(state))
 
-    login_code = sso_code_store.create(user.id)
-    frontend_url = settings.CORS_ORIGINS[0] if settings.CORS_ORIGINS else "http://localhost:5173"
-    return RedirectResponse(f"{frontend_url}?sso_code={login_code}")
+
+@app.post("/auth/saml/acs")
+def saml_acs(SAMLResponse: str = Form(...), RelayState: Optional[str] = Form(None), db: Session = Depends(get_db)):
+    """
+    Assertion Consumer Service — the IdP POSTs here (SAML uses HTTP-POST
+    binding, unlike OIDC's GET-with-query-string callback). RelayState
+    carries the same signed CSRF token OIDC's `state` param does (reused
+    verbatim from app.sso, see app/saml.py's docstring) — SP-initiated-only
+    means an absent/invalid RelayState is treated as suspicious, not
+    tolerated.
+    """
+    if not settings.SAML_ENABLED or not _SAML_LIBRARY_AVAILABLE:
+        raise HTTPException(404, "SAML SSO is not configured on this deployment.")
+    if not RelayState:
+        raise HTTPException(400, "Missing SAML RelayState.")
+    sso.verify_sso_state(RelayState)
+
+    try:
+        claims = saml.process_response(SAMLResponse)
+    except saml.SamlError as e:
+        raise HTTPException(400, str(e))
+
+    return _complete_sso_login(
+        db, subject=claims["sub"], email=claims.get("email"), name=claims.get("name"),
+        provider_name=settings.SAML_PROVIDER_NAME,
+    )
+
+
+@app.get("/auth/saml/metadata")
+def saml_metadata():
+    """SP metadata XML for the customer's IdP admin to upload/reference —
+    the standard onboarding path for Okta/Azure AD/OneLogin. Not secret;
+    unauthenticated (no user context available at this point anyway)."""
+    if not settings.SAML_ENABLED or not _SAML_LIBRARY_AVAILABLE:
+        raise HTTPException(404, "SAML SSO is not configured on this deployment.")
+    try:
+        return Response(saml.sp_metadata_xml(), media_type="application/xml")
+    except saml.SamlError as e:
+        raise HTTPException(400, str(e))
 
 
 class SsoExchangeIn(BaseModel):

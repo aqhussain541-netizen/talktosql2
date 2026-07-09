@@ -735,9 +735,10 @@ function LoginScreen({ onAuthed, notice }) {
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [ssoEnabled, setSsoEnabled] = useState(false);
+  const [samlEnabled, setSamlEnabled] = useState(false);
 
   useEffect(() => {
-    api.getAuthConfig().then((c) => setSsoEnabled(c.sso_enabled)).catch(() => {});
+    api.getAuthConfig().then((c) => { setSsoEnabled(c.sso_enabled); setSamlEnabled(c.saml_enabled); }).catch(() => {});
   }, []);
 
   const submit = async (e) => {
@@ -808,21 +809,33 @@ function LoginScreen({ onAuthed, notice }) {
           {loading ? "..." : mode === "login" ? "Log in" : "Sign up"}
         </button>
 
-        {ssoEnabled && (
+        {(ssoEnabled || samlEnabled) && (
           <>
             <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "4px 0 10px", fontSize: 10.5, color: palette.textSecondary }}>
               <div style={{ flex: 1, height: 1, background: palette.border }} />
               OR
               <div style={{ flex: 1, height: 1, background: palette.border }} />
             </div>
-            <button
-              type="button"
-              data-testid="sso-login-button"
-              onClick={() => { window.location.href = `${API_BASE}/auth/sso/login`; }}
-              style={{ width: "100%", background: palette.surfaceAlt, color: palette.textPrimary, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer", marginBottom: 10 }}
-            >
-              Continue with SSO
-            </button>
+            {ssoEnabled && (
+              <button
+                type="button"
+                data-testid="sso-login-button"
+                onClick={() => { window.location.href = `${API_BASE}/auth/sso/login`; }}
+                style={{ width: "100%", background: palette.surfaceAlt, color: palette.textPrimary, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer", marginBottom: 10 }}
+              >
+                Continue with SSO
+              </button>
+            )}
+            {samlEnabled && (
+              <button
+                type="button"
+                data-testid="saml-login-button"
+                onClick={() => { window.location.href = `${API_BASE}/auth/saml/login`; }}
+                style={{ width: "100%", background: palette.surfaceAlt, color: palette.textPrimary, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer", marginBottom: 10 }}
+              >
+                Continue with SAML SSO
+              </button>
+            )}
           </>
         )}
 

@@ -1,9 +1,23 @@
 FROM python:3.11-slim
 
-# psycopg2-binary/cryptography need libpq/OpenSSL runtime libs at minimum; the
-# rest of requirements.txt ships manylinux wheels so no compiler is needed.
+# psycopg2-binary/cryptography need libpq/OpenSSL runtime libs; python3-saml's
+# xmlsec dependency dynamically links the system libxmlsec1/libxml2 shared
+# libraries even when installed from a wheel (they're deliberately not
+# vendored into the wheel — bundling OpenSSL statically would mean losing
+# the OS's own security patches for it), so those runtime libs are required
+# regardless. The -dev headers/pkg-config/build-essential are a fallback in
+# case pip has to build xmlsec from source for this exact glibc/Python
+# combination instead of finding a matching wheel — most of the rest of
+# requirements.txt ships plain manylinux wheels and needs no compiler at all.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libpq5 \
+        libxml2 \
+        libxmlsec1 \
+        libxmlsec1-openssl \
+        libxml2-dev \
+        libxmlsec1-dev \
+        pkg-config \
+        build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
