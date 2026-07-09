@@ -1,4 +1,4 @@
-you are restricted to D:\sql-chat-app folder only. 
+you are restricted to E:\talktosql folder only. 
 never go outside this directory. 
 never delete any files without asking me first.
 
