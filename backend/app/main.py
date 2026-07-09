@@ -3,6 +3,7 @@ import time
 import json
 import secrets
 import datetime
+from typing import Optional
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -822,25 +823,53 @@ def update_user_status(user_id: int, payload: UpdateUserStatusIn, current_user: 
 
 
 @app.get("/admin/usage-stats")
-def admin_usage_stats(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+def admin_usage_stats(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 50,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     """
     Enterprise admin dashboard data: per-user query volume/token usage plus
     overall totals, drawn from the same QueryLog audit trail as /audit-log.
-    Not paginated/time-windowed (yet) — fine at current expected data volumes,
-    would need a date-range filter before this became the primary dashboard
-    for a high-volume deployment.
+
+    `start_date`/`end_date` (ISO date or datetime strings, inclusive) scope
+    every query-derived figure (total_queries, queries_by_status, per_user) to
+    that window — user counts (total/active/disabled) are always account-wide,
+    since they describe users, not query activity. `page`/`page_size` paginate
+    the per_user list, which otherwise grows unbounded with the user base.
     """
     from sqlalchemy import func as sa_func
 
+    if page < 1:
+        raise HTTPException(422, "page must be >= 1")
+    if page_size < 1 or page_size > 500:
+        raise HTTPException(422, "page_size must be between 1 and 500")
+
+    def _parse_date(value: str, field_name: str) -> datetime.datetime:
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except ValueError:
+            raise HTTPException(422, f"Invalid {field_name}: expected ISO date/datetime string")
+
     total_users = db.query(User).count()
     active_users = db.query(User).filter(User.is_active == True).count()  # noqa: E712
-    total_queries = db.query(QueryLog).count()
+
+    query_filter = db.query(QueryLog)
+    if start_date:
+        query_filter = query_filter.filter(QueryLog.created_at >= _parse_date(start_date, "start_date"))
+    if end_date:
+        query_filter = query_filter.filter(QueryLog.created_at <= _parse_date(end_date, "end_date"))
+
+    total_queries = query_filter.count()
     status_counts = dict(
-        db.query(QueryLog.status, sa_func.count(QueryLog.id)).group_by(QueryLog.status).all()
+        query_filter.with_entities(QueryLog.status, sa_func.count(QueryLog.id)).group_by(QueryLog.status).all()
     )
 
     per_user_rows = (
-        db.query(
+        query_filter.with_entities(
             QueryLog.user_id,
             sa_func.count(QueryLog.id).label("query_count"),
             sa_func.sum(QueryLog.input_tokens).label("input_tokens"),
@@ -862,13 +891,23 @@ def admin_usage_stats(current_user: User = Depends(require_admin), db: Session =
     ]
     per_user.sort(key=lambda r: r["query_count"], reverse=True)
 
+    per_user_total = len(per_user)
+    start_idx = (page - 1) * page_size
+    per_user_page = per_user[start_idx: start_idx + page_size]
+
     return {
         "total_users": total_users,
         "active_users": active_users,
         "disabled_users": total_users - active_users,
         "total_queries": total_queries,
         "queries_by_status": status_counts,
-        "per_user": per_user,
+        "per_user": per_user_page,
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total_items": per_user_total,
+            "total_pages": (per_user_total + page_size - 1) // page_size if per_user_total else 0,
+        },
     }
 
 

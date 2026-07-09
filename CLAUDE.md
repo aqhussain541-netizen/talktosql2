@@ -228,7 +228,7 @@ VITE_API_URL=https://your-backend-domain.com
 
 ## 9. Testing
 
-### Backend — pytest (`backend/tests/`), **144 tests, all passing**
+### Backend — pytest (`backend/tests/`), **148 tests, all passing**
 
 | File | Covers |
 |---|---|
@@ -240,7 +240,7 @@ VITE_API_URL=https://your-backend-domain.com
 | `test_auth_security.py` | Signup privilege-escalation fix, login brute-force protection, auth flows (end-to-end via real FastAPI TestClient) |
 | `test_idor.py` | Cross-user chat session/history access is rejected (404, not leaked data); non-admins blocked from admin-only endpoints |
 | `test_api_keys.py` | API key create/use/revoke, scoping to the owning user, rejection of invalid/revoked keys |
-| `test_admin_panel.py` | User list includes `is_active`; disable/re-enable immediately affects an already-issued token; self-disable blocked; usage-stats shape |
+| `test_admin_panel.py` | User list includes `is_active`; disable/re-enable immediately affects an already-issued token; self-disable blocked; usage-stats shape, pagination, date-range filtering, and invalid-input rejection |
 | `test_input_sanitization.py` | SQL-injection-shaped table/column/owner-column names rejected (422); oversized/empty chat questions rejected; short passwords rejected |
 | `test_sso.py` | SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
 | `test_privacy_settings.py` | `send_result_rows_to_llm` defaults to `true`; settable at creation and via `PATCH /connections/{id}/privacy-settings` (admin-only); a real `/chat/query` call (LLM calls mocked) proves `summarize_result` is skipped entirely when the flag is off and still called when it's on |
@@ -277,7 +277,6 @@ This spins up a real backend (isolated `backend/e2e_test.db`, deleted and recrea
 - **LLM data flow needs a deliberate decision for sensitive data** — see `PRIVACY.md`. Question text always goes to the LLM (needed to generate SQL); result rows go too unless a connection sets `send_result_rows_to_llm: false`. For any customer whose data is regulated (health, financial, or otherwise), check the LLM provider's own data-handling terms and use the per-connection flag as needed — this is a data-handling decision each deployment has to make, not something the code can decide for you.
 - **Primary-key detection** in the Relationship Analyzer assumes a column literally named `id` — tables using a different convention won't get relationship suggestions (safe under-suggestion, not a wrong guess).
 - **CSV export** is client-side from the already-fetched result set (bounded by `MAX_ROWS`/capability `max_rows` like every other query result) — there's no separate "export more than what's on screen" path, by design.
-- **Usage-stats admin endpoint** (`GET /admin/usage-stats`) isn't paginated or date-range-filterable yet — fine at current expected data volumes, would need one before becoming a high-volume deployment's primary dashboard.
 
 ---
 
@@ -289,7 +288,7 @@ All under `require_admin`:
 |---|---|
 | `GET /users` | List all users, including `is_active` |
 | `PATCH /users/{id}/status` | Disable/re-enable a user (`{"is_active": false}`) — takes effect immediately, can't be used on your own account |
-| `GET /admin/usage-stats` | Total/active/disabled user counts, total queries, queries by status, per-user query count + token usage |
+| `GET /admin/usage-stats` | Total/active/disabled user counts, total queries, queries by status, per-user query count + token usage. Supports `start_date`/`end_date` (ISO date/datetime, inclusive) to scope query-derived figures to a window, and `page`/`page_size` to paginate the per-user list (default 50/page, max 500) |
 
 ## 12. API key authentication (enterprise integration)
 
@@ -343,4 +342,4 @@ via `PATCH /connections/{id}/privacy-settings`.
 
 ## 15. Current status
 
-Solid, tested (144 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.
+Solid, tested (148 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.
