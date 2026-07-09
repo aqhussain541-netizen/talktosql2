@@ -20,6 +20,14 @@ class User(Base):
     group = Column(String, default="user")  # "admin" or "user" — drives access rules
     is_active = Column(Boolean, default=True)  # False = disabled by an admin, blocked at auth time
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    # SSO-provisioned accounts (see app/sso.py). password_hash is still always
+    # set (to an unusable random value) for these — deliberately NOT made
+    # nullable, since the self-migrating init_db() only ever ADDS columns and
+    # can't retrofit a loosened NOT NULL constraint onto an existing DB; storing
+    # an unguessable hash accomplishes the same thing ("password login can
+    # never succeed for this account") without touching that constraint.
+    sso_subject = Column(String, nullable=True, unique=True)  # IdP's stable "sub" claim
+    sso_provider = Column(String, nullable=True)  # cosmetic label, e.g. "okta"/"azure"/"google"
 
 
 class Connection(Base):

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown } from "lucide-react";
-import { api, getToken, setToken, getStoredUser, setStoredUser } from "./api";
+import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
   bg: "#0F1419",
@@ -714,6 +714,11 @@ function LoginScreen({ onAuthed, notice }) {
   const [form, setForm] = useState({ name: "", email: "", password: "" });
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [ssoEnabled, setSsoEnabled] = useState(false);
+
+  useEffect(() => {
+    api.getAuthConfig().then((c) => setSsoEnabled(c.sso_enabled)).catch(() => {});
+  }, []);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -782,6 +787,24 @@ function LoginScreen({ onAuthed, notice }) {
         >
           {loading ? "..." : mode === "login" ? "Log in" : "Sign up"}
         </button>
+
+        {ssoEnabled && (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "4px 0 10px", fontSize: 10.5, color: palette.textSecondary }}>
+              <div style={{ flex: 1, height: 1, background: palette.border }} />
+              OR
+              <div style={{ flex: 1, height: 1, background: palette.border }} />
+            </div>
+            <button
+              type="button"
+              data-testid="sso-login-button"
+              onClick={() => { window.location.href = `${API_BASE}/auth/sso/login`; }}
+              style={{ width: "100%", background: palette.surfaceAlt, color: palette.textPrimary, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer", marginBottom: 10 }}
+            >
+              Continue with SSO
+            </button>
+          </>
+        )}
 
         <div style={{ fontSize: 11.5, color: palette.textSecondary, textAlign: "center" }}>
           {mode === "login" ? (
@@ -1943,6 +1966,26 @@ export default function App() {
     const onExpired = () => logout("Your session expired — please log in again.");
     window.addEventListener("auth:expired", onExpired);
     return () => window.removeEventListener("auth:expired", onExpired);
+  }, []);
+
+  // The IdP -> /auth/sso/callback -> here round trip lands the browser back
+  // with ?sso_code=... in the URL (see backend/app/sso_code_store.py for why
+  // it's a one-time code, never the real JWT, in that URL). Exchange it for
+  // an actual session immediately, then strip it from the URL so a refresh
+  // or a copy-pasted link doesn't try to reuse an already-consumed code.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("sso_code");
+    if (!code) return;
+    window.history.replaceState({}, "", window.location.pathname);
+    api.exchangeSsoCode(code)
+      .then((res) => {
+        setToken(res.token);
+        setStoredUser(res.user);
+        setSessionNotice(null);
+        setUser(res.user);
+      })
+      .catch((e) => setSessionNotice(e.message || "SSO login failed — please try again."));
   }, []);
 
   const send = async () => {

@@ -56,6 +56,8 @@ Result + Summary
 | `models.py` | SQLAlchemy ORM models (see §5) + self-migrating `init_db()` |
 | `config.py` | All environment-driven settings, with production safety checks |
 | `auth.py` | Password hashing, JWT creation/validation, API key hashing/lookup — `get_current_user` accepts EITHER a JWT bearer token OR an `X-API-Key` header |
+| `sso.py` | Generic OIDC client — discovery/JWKS fetching+caching, authorize-URL building, code-for-token exchange, ID token verification, signed CSRF `state` (see §13) |
+| `sso_code_store.py` | One-time login code hand-off between the SSO callback redirect and the frontend's token exchange (Redis-or-memory, same pattern as `rate_limiter.py`) |
 | `security.py` | Encrypts/decrypts customer DB passwords (Fernet) |
 | `db_connector.py` | Builds SQLAlchemy engines for customer DBs (Postgres/MySQL/MSSQL/SQLite); caches one pooled engine per connection_id (`get_cached_engine`) instead of opening a fresh pool every request |
 | `input_sanitizer.py` | Identifier validation (table/column names that get concatenated into raw SQL) + free-text control-character stripping (chat questions, names) |
@@ -116,6 +118,7 @@ This is **not** the customer's data — it's QueryFloor's own operational databa
 | Password hashing | bcrypt |
 | Customer DB passwords | Encrypted at rest (Fernet), decrypted only in-memory when connecting |
 | JWT session tokens | Signed with `JWT_SECRET_KEY` |
+| SSO (OIDC) | Optional, off by default — enable by setting `OIDC_ISSUER_URL`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET`/`OIDC_REDIRECT_URI` (works with Okta, Azure AD/Entra, Google Workspace, or any standard OIDC provider). See §13 |
 | API key auth | `X-API-Key` header, alternative to a JWT for enterprise server-to-server integrations. `get_current_user` accepts either. Only a SHA-256 hash is stored (`app/auth.py`); revoking sets a flag, doesn't delete the row (audit trail preserved) |
 | Account disable | Admins can set `is_active=False` on a user (`PATCH /users/{id}/status`) — checked on **every** authenticated request (both JWT and API key paths), not just at login, so a disabled account's existing token stops working immediately |
 | Production key enforcement | App **refuses to start** under `ENV=production` if `JWT_SECRET_KEY`/`ENCRYPTION_KEY` are missing — no silent insecure fallback |
@@ -171,6 +174,14 @@ SENTRY_DSN=
 # customer connections, which have no real pool concept)
 DB_POOL_SIZE=5
 DB_MAX_OVERFLOW=10
+
+# Optional — SSO via generic OIDC. Unset any one of these and SSO is disabled
+# (email/password + API keys still work exactly as before). See §13.
+OIDC_ISSUER_URL=                    # e.g. https://your-org.okta.com
+OIDC_CLIENT_ID=
+OIDC_CLIENT_SECRET=
+OIDC_REDIRECT_URI=                  # this backend's own /auth/sso/callback, e.g. https://api.yourdomain.com/auth/sso/callback
+OIDC_PROVIDER_NAME=sso              # cosmetic label only, shown in the admin Users list
 ```
 
 Frontend `.env`:
@@ -204,7 +215,7 @@ VITE_API_URL=https://your-backend-domain.com
 
 ## 9. Testing
 
-### Backend — pytest (`backend/tests/`), **124 tests, all passing**
+### Backend — pytest (`backend/tests/`), **138 tests, all passing**
 
 | File | Covers |
 |---|---|
@@ -218,6 +229,7 @@ VITE_API_URL=https://your-backend-domain.com
 | `test_api_keys.py` | API key create/use/revoke, scoping to the owning user, rejection of invalid/revoked keys |
 | `test_admin_panel.py` | User list includes `is_active`; disable/re-enable immediately affects an already-issued token; self-disable blocked; usage-stats shape |
 | `test_input_sanitization.py` | SQL-injection-shaped table/column/owner-column names rejected (422); oversized/empty chat questions rejected; short passwords rejected |
+| `test_sso.py` | SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
 | *(all other existing test files)* | Schema profiling, embeddings, conversation context, learning store, metadata store, permission-error detection, schema retriever, SQL cost estimator, SQL repair, viz planner |
 
 Run with:
@@ -246,7 +258,9 @@ This spins up a real backend (isolated `backend/e2e_test.db`, deleted and recrea
 
 - **Schema-linking** (`find_relevant_tables`) is naive keyword matching, not embeddings — may miss relevant tables on very large/differently-worded schemas.
 - **Query timeout** has real server-side cancellation for Postgres/MySQL only; other dialects (MSSQL, SQLite) rely on a wall-clock cutoff (hard-capped at 30s) that protects the API from hanging but can't guarantee the DB-side query stops running.
-- **No SSO** (SAML/OAuth) — only email/password + API keys. Would need to be built against a specific customer's identity provider when required.
+- **SSO is OIDC-only** (no SAML) — covers Okta/Azure AD/Google Workspace/any standard OIDC provider, but a customer whose IdP *only* speaks SAML (some older on-prem ADFS setups) isn't covered yet.
+- **SSO has not been tested against a live IdP** — the OIDC flow (`app/sso.py`) is implemented and unit-tested with the identity-provider calls mocked (no real Okta/Azure/Google tenant was available in this environment), but has not been verified end-to-end against a real provider. Do that before relying on it for a real customer.
+- **No BAA-covered LLM path yet** — see `HIPAA_ALIGNMENT.md` §1. Query text and result rows are sent to Groq's API; this needs resolving (BAA-eligible LLM tier, or PHI-free-only databases) before handling real PHI.
 - **Primary-key detection** in the Relationship Analyzer assumes a column literally named `id` — tables using a different convention won't get relationship suggestions (safe under-suggestion, not a wrong guess).
 - **CSV export** is client-side from the already-fetched result set (bounded by `MAX_ROWS`/capability `max_rows` like every other query result) — there's no separate "export more than what's on screen" path, by design.
 - **Usage-stats admin endpoint** (`GET /admin/usage-stats`) isn't paginated or date-range-filterable yet — fine at current expected data volumes, would need one before becoming a high-volume deployment's primary dashboard.
@@ -277,6 +291,24 @@ Send the key as `X-API-Key: sk_live_...` instead of an `Authorization: Bearer` h
 
 ---
 
-## 13. Current status
+## 13. SSO (OIDC)
 
-Solid, tested (124 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. SSO/SAML and per-organization data partitioning).
+Optional, off by default — set the four `OIDC_*` env vars (§7) to enable. Works
+with any provider that publishes a standard `/.well-known/openid-configuration`
+discovery document (Okta, Azure AD/Entra, Google Workspace, etc.).
+
+**Flow** (`app/sso.py`, `app/sso_code_store.py`):
+1. `GET /auth/sso/login` — redirects the browser to the IdP's authorize endpoint, carrying a signed, short-lived `state` (reuses `JWT_SECRET_KEY` — no server-side session/cookie needed, consistent with the rest of this API being stateless).
+2. The IdP redirects back to `GET /auth/sso/callback?code&state` — `state` is verified, `code` is exchanged for tokens, the ID token is verified against the IdP's JWKS (signature, issuer, audience) via `python-jose` (no new OAuth library needed). The local user is found-by-`sso_subject`, linked-by-email (if an account with that email already exists), or auto-provisioned (first-ever user still becomes admin per the usual bootstrap rule; every other case is `"user"`).
+3. The callback redirects the **browser** onward to the frontend with a one-time code (`?sso_code=...`) — **never the real session JWT** in a URL. `POST /auth/sso/exchange` trades that code for the actual token, same response shape as `/auth/login`.
+4. Frontend: `LoginScreen` calls `GET /auth/config` to decide whether to show "Continue with SSO" at all; `App()` watches for `?sso_code=` on mount, exchanges it, and strips it from the URL.
+
+A disabled user (`is_active=False`) is rejected at the callback step, same as every other auth path.
+
+**Not yet done**: end-to-end verification against a real IdP (no Okta/Azure/Google tenant was available in this environment — see §10), and SAML support for IdPs that don't speak OIDC.
+
+---
+
+## 14. Current status
+
+Solid, tested (138 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC), CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `HIPAA_ALIGNMENT.md` before selling into any customer that will put real PHI behind this tool — there's a specific, unresolved gap around third-party LLM calls.

@@ -1,7 +1,7 @@
 // In dev, Vite falls back to localhost:8000 automatically. In production, set
 // VITE_API_URL in the frontend's .env (or build-time env) to the real deployed
 // backend URL — e.g. VITE_API_URL=https://api.yourproduct.com
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+export const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 export function getToken() {
   return localStorage.getItem("token");
@@ -51,6 +51,8 @@ export const api = {
   signup: (data) => request("/auth/signup", { method: "POST", body: JSON.stringify(data) }),
   login: (data) => request("/auth/login", { method: "POST", body: JSON.stringify(data) }),
   me: () => request("/auth/me"),
+  getAuthConfig: () => request("/auth/config"),
+  exchangeSsoCode: (code) => request("/auth/sso/exchange", { method: "POST", body: JSON.stringify({ code }) }),
 
   // Connections
   listConnections: () => request("/connections"),

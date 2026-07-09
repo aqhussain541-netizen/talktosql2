@@ -4,6 +4,10 @@ import { uniqueEmail, signupViaUi, loginViaUi } from "./helpers.js";
 test.describe("authentication", () => {
   test("signup, logout, and login again with the same credentials", async ({ page }) => {
     await page.goto("/");
+    // SSO is unconfigured in this e2e run (no OIDC_* env set) — the button
+    // must not render at all in that case, not just be disabled.
+    await expect(page.getByTestId("sso-login-button")).toHaveCount(0);
+
     const email = uniqueEmail("auth");
     const password = "userpass123";
 

@@ -85,6 +85,23 @@ class Settings:
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))  # 24h
 
+    # SSO (generic OIDC — works with Okta, Azure AD/Entra, Google Workspace, or
+    # any provider that publishes a standard /.well-known/openid-configuration
+    # discovery document). Entirely optional: unset any of these three and SSO
+    # is simply disabled (see SSO_ENABLED below) — the app works exactly as
+    # before with email/password + API keys. See app/sso.py.
+    OIDC_ISSUER_URL: str = os.getenv("OIDC_ISSUER_URL", "").rstrip("/")
+    OIDC_CLIENT_ID: str = os.getenv("OIDC_CLIENT_ID", "")
+    OIDC_CLIENT_SECRET: str = os.getenv("OIDC_CLIENT_SECRET", "")
+    # Must be this backend's own public /auth/sso/callback URL, registered with
+    # the IdP as an allowed redirect URI — e.g. https://api.yourdomain.com/auth/sso/callback
+    OIDC_REDIRECT_URI: str = os.getenv("OIDC_REDIRECT_URI", "")
+    # Cosmetic label only (shown in the admin Users list to indicate how an
+    # account was provisioned) — doesn't affect the OIDC flow itself.
+    OIDC_PROVIDER_NAME: str = os.getenv("OIDC_PROVIDER_NAME", "sso")
+
+    SSO_ENABLED: bool = bool(OIDC_ISSUER_URL and OIDC_CLIENT_ID and OIDC_CLIENT_SECRET and OIDC_REDIRECT_URI)
+
 
 settings = Settings()
 

@@ -1,9 +1,10 @@
 import re
 import time
 import json
+import secrets
 import datetime
 from fastapi import FastAPI, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -55,6 +56,8 @@ from app.query_executor import execute_query, QueryExecutionError
 from app.cache_manager import get_cached, set_cache, clear_cache
 from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
 from app.input_sanitizer import validate_identifier, sanitize_free_text
+from app import sso
+from app.sso_code_store import sso_code_store
 
 app = FastAPI(title="Text-to-SQL API")
 DELETED_CHAT_TITLE = "__deleted__"
@@ -251,6 +254,96 @@ def login(request: Request, payload: LoginIn, db: Session = Depends(get_db)):
 @app.get("/auth/me")
 def me(current_user: User = Depends(get_current_user)):
     return {"id": current_user.id, "name": current_user.name, "email": current_user.email, "group": current_user.group}
+
+
+@app.get("/auth/config")
+def auth_config():
+    """Unauthenticated — the frontend calls this before rendering the login
+    screen, purely to decide whether to show a "Continue with SSO" button."""
+    return {"sso_enabled": settings.SSO_ENABLED}
+
+
+@app.get("/auth/sso/login")
+def sso_login():
+    if not settings.SSO_ENABLED:
+        raise HTTPException(404, "SSO is not configured on this deployment.")
+    state = sso.create_sso_state()
+    return RedirectResponse(sso.build_authorize_url(state))
+
+
+@app.get("/auth/sso/callback")
+def sso_callback(code: str, state: str, db: Session = Depends(get_db)):
+    """
+    The IdP redirects the browser here after the user authenticates. Verifies
+    the round-trip, provisions/links the local user, and redirects the browser
+    onward to the frontend with a one-time code — never the real session JWT
+    (see app/sso_code_store.py for why).
+    """
+    if not settings.SSO_ENABLED:
+        raise HTTPException(404, "SSO is not configured on this deployment.")
+    sso.verify_sso_state(state)
+
+    try:
+        tokens = sso.exchange_code_for_tokens(code)
+        claims = sso.verify_id_token(tokens["id_token"])
+    except sso.SsoError as e:
+        raise HTTPException(400, str(e))
+
+    subject = claims["sub"]
+    email = claims.get("email")
+    if not email:
+        raise HTTPException(400, "Identity provider did not return an email claim.")
+
+    user = db.query(User).filter(User.sso_subject == subject).first()
+    if not user:
+        # Not seen this IdP subject before — link to an existing account with
+        # the same email (e.g. an admin pre-created the user), or provision a
+        # brand-new one. Either way password login stays impossible for this
+        # account (see models.py:User.sso_subject for why password_hash is
+        # still set, just to an unusable random value).
+        user = db.query(User).filter(User.email == email).first()
+        if user:
+            user.sso_subject = subject
+            user.sso_provider = settings.OIDC_PROVIDER_NAME
+        else:
+            is_first_user = db.query(User).count() == 0
+            user = User(
+                email=email,
+                name=claims.get("name") or email,
+                password_hash=hash_password(secrets.token_hex(32)),
+                group="admin" if is_first_user else "user",
+                sso_subject=subject,
+                sso_provider=settings.OIDC_PROVIDER_NAME,
+            )
+            db.add(user)
+        db.commit()
+        db.refresh(user)
+
+    if not user.is_active:
+        raise HTTPException(403, "This account has been disabled.")
+
+    login_code = sso_code_store.create(user.id)
+    frontend_url = settings.CORS_ORIGINS[0] if settings.CORS_ORIGINS else "http://localhost:5173"
+    return RedirectResponse(f"{frontend_url}?sso_code={login_code}")
+
+
+class SsoExchangeIn(BaseModel):
+    code: str
+
+
+@app.post("/auth/sso/exchange")
+def sso_exchange(payload: SsoExchangeIn, db: Session = Depends(get_db)):
+    """The frontend calls this immediately after being redirected back with
+    ?sso_code=... — trades that one-time code for a real session token, same
+    response shape as /auth/login and /auth/signup."""
+    user_id = sso_code_store.consume(payload.code)
+    if not user_id:
+        raise HTTPException(400, "Invalid or expired SSO login code — please try logging in again.")
+    user = db.query(User).get(user_id)
+    if not user or not user.is_active:
+        raise HTTPException(403, "This account is not available.")
+    token = create_access_token(user.id, user.group)
+    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group}}
 
 
 @app.post("/chat/sessions")
