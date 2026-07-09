@@ -2033,7 +2033,7 @@ export default function App() {
   }, []);
 
   const send = async () => {
-    if (!input.trim() || !activeConnectionId || sending) return;
+    if (!input.trim() || !activeConnectionId || !sessionId || sending) return;
     const question = input.trim();
     setMessages((m) => [...m, { role: "user", text: question }]);
     setInput("");
@@ -2113,7 +2113,7 @@ export default function App() {
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && send()}
                   placeholder="apna database se ek sawal pucho..."
-                  disabled={!activeConnectionId}
+                  disabled={!activeConnectionId || !sessionId}
                   style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: "12px 44px 12px 14px", color: palette.textPrimary, fontSize: 13.5, outline: "none", boxSizing: "border-box" }}
                 />
                 <Send data-testid="send-button" size={16} color={palette.amber} style={{ position: "absolute", right: 14, top: 12, cursor: "pointer" }} onClick={send} />

@@ -41,7 +41,12 @@ async function request(path, options = {}) {
       // instead of the user only noticing on their next click.
       window.dispatchEvent(new CustomEvent("auth:expired"));
     }
-    throw new Error(body.detail || `Request failed: ${res.status}`);
+    const detail = typeof body.detail === "string"
+      ? body.detail
+      : Array.isArray(body.detail)
+        ? body.detail.map((e) => e.msg || JSON.stringify(e)).join("; ")
+        : null;
+    throw new Error(detail || `Request failed: ${res.status}`);
   }
   return res.json();
 }
