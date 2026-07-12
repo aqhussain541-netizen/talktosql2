@@ -41,4 +41,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # --workers 1 by default: the in-memory rate limiter isn't safe across
 # multiple processes (see app/rate_limiter.py). Set REDIS_URL (docker-compose.yml
 # does this) before raising WEB_CONCURRENCY beyond 1.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-1}"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-1}"]
