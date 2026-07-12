@@ -1,0 +1,104 @@
+# Render Blueprint for QueryFloor / talktosql
+# ------------------------------------------------------------------
+# Deploys the whole stack on Render in one shot:
+#   * talktosql-backend  — FastAPI API (built from backend/Dockerfile)
+#   * talktosql-frontend — React + Vite static site
+#   * talktosql-db       — managed Postgres (the app's own metadata DB)
+#   * talktosql-redis    — Key Value (Redis) for shared rate limiting
+#
+# HOW TO DEPLOY
+#   1. Push this file to your repo (already on your branch).
+#   2. In Render: New + -> Blueprint -> pick this repo.
+#   3. Render will ask for the env vars marked `sync: false` below
+#      (secrets it can't invent for you). See RENDER_DEPLOY.md for the
+#      exact values and the two cross-referencing URLs.
+# ------------------------------------------------------------------
+
+databases:
+  - name: talktosql-db
+    plan: free
+    databaseName: queryfloor
+    user: queryfloor
+
+services:
+  # -------------------------------------------------------------- Redis
+  - type: keyvalue
+    name: talktosql-redis
+    plan: free
+    ipAllowList: []          # only reachable from other Render services
+    maxmemoryPolicy: noeviction
+
+  # ------------------------------------------------------------- Backend
+  - type: web
+    name: talktosql-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ENV
+        value: production
+
+      # App's own metadata DB (users, connections, chat history, audit log).
+      # Render's Postgres connection string is postgresql://... which
+      # SQLAlchemy + psycopg2 accept as-is.
+      - key: APP_DB_URL
+        fromDatabase:
+          name: talktosql-db
+          property: connectionString
+
+      # Shared rate-limiter store — lets us safely run more than one worker.
+      - key: REDIS_URL
+        fromService:
+          name: talktosql-redis
+          type: keyvalue
+          property: connectionString
+
+      # Auto-generated once, then kept stable across deploys by Render.
+      - key: JWT_SECRET_KEY
+        generateValue: true
+
+      # Fernet key — must be a real Fernet key, so Render can't generate it.
+      # Generate with:
+      #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+      - key: ENCRYPTION_KEY
+        sync: false
+
+      # From https://console.groq.com/keys
+      - key: GROQ_API_KEY
+        sync: false
+
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+
+      # CORS: must be the frontend's real https origin (no trailing slash),
+      # e.g. https://talktosql-frontend.onrender.com
+      - key: FRONTEND_URLS
+        sync: false
+
+      # REDIS_URL is set, so >1 worker is safe (see app/rate_limiter.py).
+      - key: WEB_CONCURRENCY
+        value: "2"
+
+      - key: LOG_LEVEL
+        value: INFO
+
+  # ------------------------------------------------------------ Frontend
+  - type: web
+    name: talktosql-frontend
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    pullRequestPreviewsEnabled: false
+    envVars:
+      # The backend's public URL, e.g. https://talktosql-backend.onrender.com
+      # Baked into the bundle at build time (Vite reads VITE_* at build).
+      - key: VITE_API_URL
+        sync: false
+    routes:
+      # SPA fallback so client-side routes resolve to index.html.
+      - type: rewrite
+        source: /*
+        destination: /index.html
