@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "start": "serve -s dist -l ${PORT:-3000}",
     "lint": "oxlint",
     "preview": "vite preview",
     "test:e2e": "node -e \"require('fs').rmSync('backend/e2e_test.db',{force:true})\" && playwright test"
@@ -13,7 +14,8 @@
   "dependencies": {
     "lucide-react": "^1.23.0",
     "react": "^19.2.7",
-    "react-dom": "^19.2.7"
+    "react-dom": "^19.2.7",
+    "serve": "^14.2.4"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",
