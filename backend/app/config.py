@@ -4,14 +4,29 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def _normalize_db_url(url: str) -> str:
+    """SQLAlchemy 2.x rejects the legacy ``postgres://`` scheme; some managed
+    platforms (Railway, Heroku) still hand it out. Rewrite it to the
+    ``postgresql://`` form SQLAlchemy expects, leaving every other URL as-is."""
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
 class Settings:
     # "development" -> missing secrets get an auto-generated throwaway key + warning.
     # "production"  -> missing secrets crash the app at startup. Set ENV=production
     # in the real deployment's .env before handing this to a paying customer.
     ENV: str = os.getenv("ENV", "development")
 
-    # App's own metadata database (stores connections, users, cache, logs)
-    APP_DB_URL: str = os.getenv("APP_DB_URL", "sqlite:///./app_data.db")
+    # App's own metadata database (stores connections, users, cache, logs).
+    # Falls back to DATABASE_URL — the standard var Railway/Heroku-style
+    # platforms inject when you attach a managed Postgres — so no manual
+    # wiring is needed there. `postgres://` (old scheme some platforms still
+    # emit) is normalised to `postgresql://`, which SQLAlchemy requires.
+    APP_DB_URL: str = _normalize_db_url(
+        os.getenv("APP_DB_URL") or os.getenv("DATABASE_URL") or "sqlite:///./app_data.db"
+    )
 
     # Fernet key used to encrypt saved client-DB credentials and API keys.
     # Generate one with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
