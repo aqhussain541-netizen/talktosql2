@@ -64,6 +64,8 @@ export const api = {
   createConnection: (data) =>
     request("/connections", { method: "POST", body: JSON.stringify(data) }),
   testConnection: (id) => request(`/connections/${id}/test`, { method: "POST" }),
+  updateConnection: (id, data) =>
+    request(`/connections/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
   deleteConnection: (id) => request(`/connections/${id}`, { method: "DELETE" }),
   updateConnectionPrivacySettings: (id, sendResultRowsToLlm) =>
     request(`/connections/${id}/privacy-settings`, { method: "PATCH", body: JSON.stringify({ send_result_rows_to_llm: sendResultRowsToLlm }) }),

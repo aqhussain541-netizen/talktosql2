@@ -497,8 +497,22 @@ function TextInput({ value, onChange, placeholder, testId }) {
   );
 }
 
-function AddConnectionForm({ onSaved, onCancel }) {
-  const [form, setForm] = useState({ name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true });
+function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
+  const isEdit = !!editingConnection;
+  const [form, setForm] = useState(
+    isEdit
+      ? {
+          name: editingConnection.name || "",
+          db_type: editingConnection.db_type || "postgresql",
+          host: editingConnection.host || "",
+          port: editingConnection.port || 5432,
+          database: editingConnection.database || "",
+          username: editingConnection.username || "",
+          password: "",  // never prefilled — blank means "keep current password"
+          send_result_rows_to_llm: editingConnection.send_result_rows_to_llm,
+        }
+      : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true }
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -506,7 +520,15 @@ function AddConnectionForm({ onSaved, onCancel }) {
     setSaving(true);
     setError(null);
     try {
-      await api.createConnection({ ...form, port: Number(form.port) });
+      if (isEdit) {
+        // Only send the password if the admin typed a new one; blank leaves it unchanged.
+        const { password, ...rest } = form;
+        const payload = { ...rest, port: Number(form.port) };
+        if (password) payload.password = password;
+        await api.updateConnection(editingConnection.id, payload);
+      } else {
+        await api.createConnection({ ...form, port: Number(form.port) });
+      }
       onSaved();
     } catch (e) {
       setError(e.message);
@@ -530,7 +552,7 @@ function AddConnectionForm({ onSaved, onCancel }) {
             <TextInput value={form.host} onChange={(v) => setForm({ ...form, host: v })} placeholder="Host" />
             <TextInput value={form.port} onChange={(v) => setForm({ ...form, port: v })} placeholder="Port" />
             <TextInput value={form.username} onChange={(v) => setForm({ ...form, username: v })} placeholder="Username (read-only role)" />
-            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder="Password" />
+            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder={isEdit ? "Password (leave blank to keep current)" : "Password"} />
           </>
         )}
         <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
@@ -546,7 +568,7 @@ function AddConnectionForm({ onSaved, onCancel }) {
       </label>
       {error && <div data-testid="conn-form-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
-        <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : "Save connection"}</span></PillButton>
+        <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : isEdit ? "Save changes" : "Save connection"}</span></PillButton>
         <PillButton onClick={onCancel}>Cancel</PillButton>
       </div>
     </div>
@@ -1721,6 +1743,7 @@ function LearningStoreCard({ activeConnectionId }) {
 
 function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema }) {
   const [showAddConn, setShowAddConn] = useState(false);
+  const [editingConnId, setEditingConnId] = useState(null);
   const [showAddRule, setShowAddRule] = useState(false);
   const [editingRule, setEditingRule] = useState(null);
   const [showAddMap, setShowAddMap] = useState(false);
@@ -1770,6 +1793,14 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
           {showAddConn && <AddConnectionForm onSaved={() => { setShowAddConn(false); refreshConnections(); }} onCancel={() => setShowAddConn(false)} />}
           {connections.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No connections yet — add one above.</div>}
           {connections.map((c) => (
+            editingConnId === c.id ? (
+              <AddConnectionForm
+                key={c.id}
+                editingConnection={c}
+                onSaved={() => { setEditingConnId(null); refreshConnections(); }}
+                onCancel={() => setEditingConnId(null)}
+              />
+            ) : (
             <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <Circle size={7} fill={c.status === "connected" ? palette.teal : palette.danger} color={c.status === "connected" ? palette.teal : palette.danger} />
@@ -1786,9 +1817,11 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                   {c.send_result_rows_to_llm ? "Rows -> LLM: on" : "Rows -> LLM: off"}
                 </PillButton>
                 <PillButton onClick={() => testConn(c.id)}>Test</PillButton>
+                <PillButton onClick={() => { setShowAddConn(false); setEditingConnId(c.id); }}><Pencil size={11} /></PillButton>
                 <PillButton tone="danger" onClick={async () => { await api.deleteConnection(c.id); refreshConnections(); }}><Trash2 size={11} /></PillButton>
               </div>
             </div>
+            )
           ))}
         </SectionCard>
 

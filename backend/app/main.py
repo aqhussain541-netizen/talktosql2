@@ -477,6 +477,21 @@ class ConnectionIn(BaseModel):
     send_result_rows_to_llm: bool = True
 
 
+class ConnectionUpdateIn(BaseModel):
+    """Every field optional — only the ones supplied are changed (PATCH
+    semantics). `password` is special: omitted or blank means keep the current
+    encrypted password (an admin editing host/port shouldn't have to re-enter
+    credentials, and we never send the plaintext back to prefill the form)."""
+    name: str | None = None
+    db_type: str | None = None
+    host: str | None = None
+    port: int | None = None
+    database: str | None = None
+    username: str | None = None
+    password: str | None = None
+    send_result_rows_to_llm: bool | None = None
+
+
 class ChatQueryIn(BaseModel):
     connection_id: int
     session_id: int
@@ -589,6 +604,53 @@ def update_connection_privacy_settings(connection_id: int, payload: ConnectionPr
     conn.send_result_rows_to_llm = payload.send_result_rows_to_llm
     db.commit()
     return {"id": conn.id, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
+
+
+@app.patch("/connections/{connection_id}")
+def update_connection(connection_id: int, payload: ConnectionUpdateIn,
+                      current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Edit a saved connection in place — preserves everything tied to it
+    (glossary, relationships, access rules, chat history) instead of forcing a
+    delete + recreate. Only supplied fields change; a blank/omitted password
+    keeps the existing one."""
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+
+    if payload.name is not None:
+        conn.name = payload.name
+    if payload.db_type is not None:
+        conn.db_type = payload.db_type
+    if payload.host is not None:
+        conn.host = payload.host
+    if payload.port is not None:
+        conn.port = payload.port
+    if payload.database is not None:
+        conn.database = payload.database
+    if payload.username is not None:
+        conn.username = payload.username
+    if payload.password:  # blank/omitted = keep the current encrypted password
+        conn.encrypted_password = encrypt(payload.password)
+    if payload.send_result_rows_to_llm is not None:
+        conn.send_result_rows_to_llm = payload.send_result_rows_to_llm
+
+    # If anything about WHERE/HOW we connect changed, the pooled engine and the
+    # cached schema now point at stale params — drop both and force a re-test.
+    params_changed = (
+        any(v is not None for v in (payload.db_type, payload.host, payload.port,
+                                    payload.database, payload.username))
+        or bool(payload.password)
+    )
+    if params_changed:
+        conn.status = "unknown"
+        metadata_store.invalidate(db, connection_id)  # commits the SchemaCache delete
+    db.commit()
+    if params_changed:
+        invalidate_cached_engine(connection_id)
+    db.refresh(conn)
+    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "host": conn.host,
+            "port": conn.port, "database": conn.database, "username": conn.username,
+            "status": conn.status, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
 
 
 @app.post("/connections/{connection_id}/test")
