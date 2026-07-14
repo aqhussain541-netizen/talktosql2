@@ -48,7 +48,7 @@ def set_cache(db: Session, connection_id: int, user_id: int, question: str, sql:
         question_hash=q_hash,
         question_text=question,
         generated_sql=sql,
-        result_json=json.dumps({"columns": columns, "rows": rows}),
+        result_json=json.dumps({"columns": columns, "rows": rows}, default=str),
         summary_text=summary,
     )
     db.add(entry)
