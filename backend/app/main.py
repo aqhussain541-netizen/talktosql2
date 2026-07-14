@@ -24,7 +24,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -429,6 +429,8 @@ def sso_exchange(payload: SsoExchangeIn, db: Session = Depends(get_db)):
 
 @app.post("/chat/sessions")
 def create_session(connection_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not user_can_access_connection(db, connection_id, current_user):
+        raise HTTPException(403, "You don't have access to this connection")
     session = ChatSession(user_id=current_user.id, connection_id=connection_id, title="New chat")
     db.add(session)
     db.commit()
@@ -557,6 +559,25 @@ class IdentityMapIn(BaseModel):
 
 # ---------- Connections ----------
 
+def _restricted_connection_groups(db: Session) -> dict[int, set[str]]:
+    """connection_id -> {groups allowed}, for every connection that has at least
+    one ConnectionAccess row. A connection absent from this map is unrestricted
+    (visible to everyone) — see models.ConnectionAccess."""
+    out: dict[int, set[str]] = {}
+    for row in db.query(ConnectionAccess).all():
+        out.setdefault(row.connection_id, set()).add(row.group)
+    return out
+
+
+def user_can_access_connection(db: Session, connection_id: int, user: User) -> bool:
+    """Admins see everything. Otherwise a connection is allowed if it has no
+    access rows (unrestricted) or one matching the user's group."""
+    if user.group == "admin":
+        return True
+    grants = [r.group for r in db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).all()]
+    return (not grants) or (user.group in grants)
+
+
 @app.post("/connections")
 def create_connection(payload: ConnectionIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     conn = Connection(
@@ -580,12 +601,21 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
 @app.get("/connections")
 def list_connections(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     conns = db.query(Connection).all()
-    return [
-        {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
-         "database": c.database, "username": c.username, "status": c.status,
-         "send_result_rows_to_llm": c.send_result_rows_to_llm}
-        for c in conns
-    ]
+    is_admin = current_user.group == "admin"
+    restricted = _restricted_connection_groups(db)
+    out = []
+    for c in conns:
+        # Non-admins only see unrestricted connections or ones granted to their group.
+        if not is_admin and c.id in restricted and current_user.group not in restricted[c.id]:
+            continue
+        item = {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
+                "database": c.database, "username": c.username, "status": c.status,
+                "send_result_rows_to_llm": c.send_result_rows_to_llm}
+        # Admins also get the allowed-group list so the UI can show/edit it.
+        if is_admin:
+            item["access_groups"] = sorted(restricted.get(c.id, set()))
+        out.append(item)
+    return out
 
 
 class ConnectionPrivacySettingsIn(BaseModel):
@@ -653,6 +683,37 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
             "status": conn.status, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
 
 
+class ConnectionAccessGroupsIn(BaseModel):
+    groups: list[str]  # empty list = unrestricted (visible to every user)
+
+
+@app.get("/connections/{connection_id}/access-groups")
+def get_connection_access_groups(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    groups = [r.group for r in db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).all()]
+    return {"connection_id": connection_id, "groups": sorted(set(groups))}
+
+
+@app.put("/connections/{connection_id}/access-groups")
+def set_connection_access_groups(connection_id: int, payload: ConnectionAccessGroupsIn,
+                                 current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Replace the set of groups allowed to see/use this connection. An empty
+    list clears every restriction, making the connection visible to all users
+    again (see models.ConnectionAccess)."""
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        raise HTTPException(404, "Connection not found")
+    # De-dupe + drop blanks, "admin" is implicit (admins always see everything).
+    wanted = sorted({g.strip() for g in payload.groups if g.strip() and g.strip() != "admin"})
+    db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).delete(synchronize_session=False)
+    for g in wanted:
+        db.add(ConnectionAccess(connection_id=connection_id, group=g))
+    db.commit()
+    return {"connection_id": connection_id, "groups": wanted}
+
+
 @app.post("/connections/{connection_id}/test")
 def test_saved_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     conn = db.query(Connection).get(connection_id)
@@ -694,6 +755,7 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
     db.query(TableDescription).filter(TableDescription.connection_id == connection_id).delete(synchronize_session=False)
     db.query(SchemaProfile).filter(SchemaProfile.connection_id == connection_id).delete(synchronize_session=False)
     db.query(QueryCache).filter(QueryCache.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).delete(synchronize_session=False)
 
     metadata_store.invalidate(db, connection_id)   # clears the SchemaCache row (also FK-bound)
     db.delete(conn)
@@ -1431,6 +1493,8 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
     conn = db.query(Connection).get(payload.connection_id)
     if not conn:
         raise HTTPException(404, "Connection not found")
+    if not user_can_access_connection(db, payload.connection_id, current_user):
+        raise HTTPException(403, "You don't have access to this connection")
 
     user_group = current_user.group
 

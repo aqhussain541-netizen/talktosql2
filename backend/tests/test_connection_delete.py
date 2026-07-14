@@ -22,7 +22,7 @@ def test_delete_connection_removes_all_dependent_rows(client, admin_token, db_se
         Connection, AccessRule, UserIdentityMap, RoleCapability,
         UserCapabilityOverride, ChatSession, QueryLog, BusinessGlossaryTerm,
         InferredRelationship, TableDescription, SchemaProfile, SchemaCache,
-        QueryCache,
+        QueryCache, ConnectionAccess,
     )
 
     create = client.post(
@@ -49,6 +49,7 @@ def test_delete_connection_removes_all_dependent_rows(client, admin_token, db_se
         SchemaProfile(connection_id=cid, profile_json="{}"),
         SchemaCache(connection_id=cid, schema_json="{}"),
         QueryCache(connection_id=cid, question_hash="h"),
+        ConnectionAccess(connection_id=cid, group="hr"),
         QueryLog(session_id=sess.id, user_id=1, question="q"),
     ])
     db_session.commit()
@@ -67,7 +68,7 @@ def test_delete_connection_removes_all_dependent_rows(client, admin_token, db_se
     assert db_session.query(Connection).filter_by(id=cid).count() == 0
     for model in (AccessRule, UserIdentityMap, RoleCapability, UserCapabilityOverride,
                   ChatSession, BusinessGlossaryTerm, InferredRelationship,
-                  TableDescription, SchemaProfile, SchemaCache, QueryCache):
+                  TableDescription, SchemaProfile, SchemaCache, QueryCache, ConnectionAccess):
         assert db_session.query(model).filter_by(connection_id=cid).count() == 0, model.__name__
     assert db_session.query(QueryLog).filter_by(session_id=session_id).count() == 0
 

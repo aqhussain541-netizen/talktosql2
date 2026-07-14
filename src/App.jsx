@@ -513,6 +513,8 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
         }
       : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true }
   );
+  // Comma-separated groups allowed to see/use this connection (blank = everyone).
+  const [accessGroups, setAccessGroups] = useState(isEdit ? (editingConnection.access_groups || []).join(", ") : "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -526,6 +528,8 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
         const payload = { ...rest, port: Number(form.port) };
         if (password) payload.password = password;
         await api.updateConnection(editingConnection.id, payload);
+        const groups = accessGroups.split(",").map((g) => g.trim()).filter(Boolean);
+        await api.setConnectionAccessGroups(editingConnection.id, groups);
       } else {
         await api.createConnection({ ...form, port: Number(form.port) });
       }
@@ -557,6 +561,14 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
         )}
         <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
       </div>
+      {isEdit && (
+        <div style={{ marginBottom: 8 }}>
+          <TextInput testId="conn-access-groups-input" value={accessGroups} onChange={setAccessGroups} placeholder="Allowed groups, comma-separated (e.g. hr, finance) — blank = every user" />
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 3 }}>
+            Sirf ye roles is connection ko dekh/query kar payenge. Khali chhoda to sabko dikhega. Admin ko hamesha dikhta hai.
+          </div>
+        </div>
+      )}
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: palette.textSecondary, marginBottom: 8, cursor: "pointer" }}>
         <input
           data-testid="conn-send-rows-checkbox"
@@ -1808,6 +1820,9 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                   <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{c.name}</div>
                   <div style={{ fontSize: 10.5, color: palette.textSecondary }}>
                     {c.db_type} {testResults[c.id] && `· ${testResults[c.id].message}`}
+                    {c.access_groups && c.access_groups.length > 0
+                      ? <span style={{ color: palette.teal }}> · only: {c.access_groups.join(", ")}</span>
+                      : <span> · all users</span>}
                     {!c.send_result_rows_to_llm && <span style={{ color: palette.amber }}> · result rows NOT sent to LLM</span>}
                   </div>
                 </div>
