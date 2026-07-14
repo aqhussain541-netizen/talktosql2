@@ -24,7 +24,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -609,8 +609,32 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
     conn = db.query(Connection).get(connection_id)
     if not conn:
         raise HTTPException(404, "Connection not found")
+
+    # Every row that references this connection must go first. Databases that
+    # actually enforce foreign keys (Postgres/MySQL — i.e. a real deployment)
+    # reject deleting the connection while dependents still point at it, which
+    # is why the row appeared to "come back": the DELETE raised an IntegrityError
+    # and rolled back. SQLite doesn't enforce FKs by default, so this stayed
+    # invisible during local development.
+    #
+    # queries -> chat_sessions -> connection, so the queries of this connection's
+    # sessions have to be cleared before the sessions themselves.
+    session_ids = [row.id for row in db.query(ChatSession.id).filter(ChatSession.connection_id == connection_id).all()]
+    if session_ids:
+        db.query(QueryLog).filter(QueryLog.session_id.in_(session_ids)).delete(synchronize_session=False)
+    db.query(ChatSession).filter(ChatSession.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(AccessRule).filter(AccessRule.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(UserIdentityMap).filter(UserIdentityMap.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(RoleCapability).filter(RoleCapability.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(UserCapabilityOverride).filter(UserCapabilityOverride.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(BusinessGlossaryTerm).filter(BusinessGlossaryTerm.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(InferredRelationship).filter(InferredRelationship.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(TableDescription).filter(TableDescription.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(SchemaProfile).filter(SchemaProfile.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(QueryCache).filter(QueryCache.connection_id == connection_id).delete(synchronize_session=False)
+
+    metadata_store.invalidate(db, connection_id)   # clears the SchemaCache row (also FK-bound)
     db.delete(conn)
-    metadata_store.invalidate(db, connection_id)
     db.commit()
     invalidate_cached_engine(connection_id)
     return {"deleted": True}
