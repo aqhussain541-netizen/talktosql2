@@ -57,6 +57,7 @@ export const api = {
   login: (data) => request("/auth/login", { method: "POST", body: JSON.stringify(data) }),
   me: () => request("/auth/me"),
   getAuthConfig: () => request("/auth/config"),
+  updateVoiceSetting: (enabled) => request("/settings/voice", { method: "PATCH", body: JSON.stringify({ enabled }) }),
   exchangeSsoCode: (code) => request("/auth/sso/exchange", { method: "POST", body: JSON.stringify({ code }) }),
 
   // Connections

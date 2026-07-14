@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -50,6 +50,52 @@ const models = [
 // can't ask it for a summary either), or a real summarization failure. Either
 // way, this is computed entirely from data already in the browser — nothing
 // about the result set is sent anywhere for this.
+// Speech-to-text via the browser's built-in Web Speech API — no backend, no
+// external service, nothing about the audio leaves the device to us. Returns
+// null (renders nothing) when the browser doesn't support it, so it degrades
+// cleanly on browsers that lack it (e.g. Firefox today).
+function VoiceButton({ onTranscript, disabled }) {
+  const [listening, setListening] = useState(false);
+  const recognitionRef = React.useRef(null);
+  const SpeechRecognition = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition);
+
+  useEffect(() => () => { try { recognitionRef.current?.stop(); } catch {} }, []);
+
+  if (!SpeechRecognition) return null;
+
+  const toggle = () => {
+    if (disabled) return;
+    if (listening) {
+      try { recognitionRef.current?.stop(); } catch {}
+      return;
+    }
+    const rec = new SpeechRecognition();
+    rec.lang = "en-IN";          // handles English + Hinglish reasonably well
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (e) => {
+      const text = Array.from(e.results).map((r) => r[0].transcript).join(" ").trim();
+      if (text) onTranscript(text);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    try { rec.start(); } catch { setListening(false); }
+  };
+
+  return (
+    <Mic
+      data-testid="voice-button"
+      size={16}
+      color={listening ? palette.danger : palette.textSecondary}
+      title={listening ? "Sun raha hoon... (band karne ke liye tap karo)" : "Bol kar sawal pucho"}
+      onClick={toggle}
+      style={{ position: "absolute", right: 40, top: 12, cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.4 : 1 }}
+    />
+  );
+}
+
 function summarizeResultClientSide(columns, rows) {
   if (!columns || columns.length === 0) return `${rows?.length ?? 0} row(s) returned.`;
   return `${rows.length} row(s) returned across ${columns.length} column(s): ${columns.join(", ")}.`;
@@ -1798,7 +1844,7 @@ function LearningStoreCard({ activeConnectionId }) {
   );
 }
 
-function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema }) {
+function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema, voiceEnabled, setVoiceEnabled }) {
   const [showAddConn, setShowAddConn] = useState(false);
   const [editingConnId, setEditingConnId] = useState(null);
   const [showAddRule, setShowAddRule] = useState(false);
@@ -1845,6 +1891,25 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
       <div style={{ maxWidth: 860, margin: "0 auto" }}>
         <div style={{ fontSize: 18, fontWeight: 600, color: palette.textPrimary, marginBottom: 2, fontFamily: "'JetBrains Mono', monospace" }}>Admin</div>
         <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users aur rules — sab yahin se, live backend ke saath.</div>
+
+        <SectionCard title="Features" icon={<Mic size={14} color={palette.amber} />}>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
+            <input
+              data-testid="voice-toggle"
+              type="checkbox"
+              checked={voiceEnabled}
+              onChange={async (e) => {
+                const next = e.target.checked;
+                setVoiceEnabled(next);
+                try { await api.updateVoiceSetting(next); } catch { setVoiceEnabled(!next); }
+              }}
+            />
+            Voice input (mic) — chat mein bol kar sawal puchne ka option sab users ko dikhe
+          </label>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 4 }}>
+            Off karo to mic button chhup jaata hai. (Browser ka apna speech-to-text use hota hai — audio hamare server pe nahi jaata.)
+          </div>
+        </SectionCard>
 
         <SectionCard title="Connections" icon={<Database size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddConn(!showAddConn)}><span data-testid="toggle-add-connection"><Plus size={12} /> Add connection</span></PillButton>}>
           {showAddConn && <AddConnectionForm onSaved={() => { setShowAddConn(false); refreshConnections(); }} onCancel={() => setShowAddConn(false)} />}
@@ -2016,6 +2081,12 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [loadError, setLoadError] = useState(null);
   const [sessionNotice, setSessionNotice] = useState(null);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
+
+  // Admin-controlled global toggle for the mic / speech-to-text button.
+  useEffect(() => {
+    api.getAuthConfig().then((c) => setVoiceEnabled(!!c.voice_input_enabled)).catch(() => {});
+  }, [user]);
 
   const refreshConnections = async () => {
     try {
@@ -2224,8 +2295,14 @@ export default function App() {
                   onKeyDown={(e) => e.key === "Enter" && send()}
                   placeholder="apna database se ek sawal pucho..."
                   disabled={!activeConnectionId || !sessionId}
-                  style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: "12px 44px 12px 14px", color: palette.textPrimary, fontSize: 13.5, outline: "none", boxSizing: "border-box" }}
+                  style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: voiceEnabled ? "12px 68px 12px 14px" : "12px 44px 12px 14px", color: palette.textPrimary, fontSize: 13.5, outline: "none", boxSizing: "border-box" }}
                 />
+                {voiceEnabled && (
+                  <VoiceButton
+                    disabled={!activeConnectionId || !sessionId}
+                    onTranscript={(text) => setInput((prev) => (prev ? prev.trim() + " " : "") + text)}
+                  />
+                )}
                 <Send data-testid="send-button" size={16} color={palette.amber} style={{ position: "absolute", right: 14, top: 12, cursor: "pointer" }} onClick={send} />
               </div>
               <div style={{ maxWidth: 720, margin: "6px auto 0", fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
@@ -2234,7 +2311,7 @@ export default function App() {
             </div>
           </>
         ) : user.group === "admin" ? (
-          <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} />
+          <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} />
         ) : (
           <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>Ye section aapke account ke liye available nahi hai.</div>
         )}
