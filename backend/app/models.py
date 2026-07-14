@@ -279,6 +279,24 @@ class QueryCache(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class ConnectionAccess(Base):
+    """
+    Which user groups may see/use a connection. This is coarse, connection-level
+    gating that decides whether a connection appears in a user's picker and can
+    be queried at all — distinct from AccessRule/RoleCapability, which restrict
+    what's visible WITHIN a connection a user already has.
+
+    Semantics (deliberately backward-compatible): a connection with NO rows here
+    is unrestricted — visible to every user, exactly as before this table
+    existed. Add one or more rows and it becomes visible only to those groups
+    (admins always see everything regardless).
+    """
+    __tablename__ = "connection_access"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    group = Column(String, nullable=False)   # role label, e.g. "hr", "finance"
+
+
 def _run_lightweight_migrations():
     """
     Base.metadata.create_all() only creates tables that don't exist yet — it never

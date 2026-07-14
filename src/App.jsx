@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -13,6 +13,27 @@ const palette = {
   teal: "#4FB286",
   danger: "#D96C6C",
 };
+
+// Tracks whether the viewport is phone-sized. Everything here is inline-styled
+// (no CSS media queries), so components branch on this to switch to a
+// mobile-friendly layout — collapsing the fixed side panels, single-column
+// forms, tighter padding, etc.
+function useIsMobile(breakpoint = 768) {
+  const query = `(max-width: ${breakpoint}px)`;
+  const [isMobile, setIsMobile] = useState(
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia(query).matches
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia(query);
+    const handler = (e) => setIsMobile(e.matches);
+    mq.addEventListener ? mq.addEventListener("change", handler) : mq.addListener(handler);
+    return () => (mq.removeEventListener ? mq.removeEventListener("change", handler) : mq.removeListener(handler));
+  }, [query]);
+  return isMobile;
+}
 
 // The picker still lists these; only "Groq" models are actually callable by the
 // backend today (GROQ_MODEL in .env). Others are shown so the roadmap stays
@@ -285,12 +306,23 @@ function ChatMessage({ msg, showSql }) {
   );
 }
 
-function Sidebar({ schema, connectionName, sessions, activeSessionId, onSelectSession, onNewChat, onDeleteSession, isAdmin }) {
+function Sidebar({ schema, connectionName, sessions, activeSessionId, onSelectSession, onNewChat, onDeleteSession, isAdmin, isMobile, onClose }) {
   const [open, setOpen] = useState(true);
   const tables = schema ? Object.entries(schema) : [];
 
+  // On phones this renders as a slide-over drawer above the content (positioned
+  // just right of the 56px nav rail) instead of a permanent flex column.
+  const rootStyle = isMobile
+    ? { position: "fixed", top: 0, left: 56, bottom: 0, width: "min(280px, calc(100vw - 56px))", zIndex: 40, background: palette.surface, borderRight: `1px solid ${palette.border}`, display: "flex", flexDirection: "column", boxShadow: "0 0 30px rgba(0,0,0,0.5)" }
+    : { width: 240, background: palette.surface, borderRight: `1px solid ${palette.border}`, display: "flex", flexDirection: "column", flexShrink: 0 };
+
   return (
-    <div style={{ width: 240, background: palette.surface, borderRight: `1px solid ${palette.border}`, display: "flex", flexDirection: "column", flexShrink: 0 }}>
+    <div style={rootStyle}>
+      {isMobile && (
+        <div onClick={onClose} style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", padding: "8px 10px", color: palette.textSecondary, cursor: "pointer" }}>
+          <X size={18} />
+        </div>
+      )}
       <div style={{ padding: "16px 16px 12px", borderBottom: `1px solid ${palette.border}` }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontFamily: "'JetBrains Mono', monospace", fontSize: 15, color: palette.textPrimary, fontWeight: 600 }}>
           <Database size={16} color={palette.amber} />
@@ -368,21 +400,27 @@ function Sidebar({ schema, connectionName, sessions, activeSessionId, onSelectSe
   );
 }
 
-function TopBar({ model, setModel, connections, activeConnectionId, setActiveConnectionId, user, onLogout }) {
+function TopBar({ model, setModel, connections, activeConnectionId, setActiveConnectionId, user, onLogout, showMenuButton, onMenuClick, isMobile }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [connMenuOpen, setConnMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const active = connections.find((c) => c.id === activeConnectionId);
 
   return (
-    <div style={{ height: 52, borderBottom: `1px solid ${palette.border}`, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 16px", flexShrink: 0, background: palette.bg }}>
-      <div style={{ position: "relative" }}>
-        <div onClick={() => setConnMenuOpen(!connMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-          <Circle size={8} fill={active?.status === "connected" ? palette.teal : palette.danger} color={active?.status === "connected" ? palette.teal : palette.danger} />
-          <span style={{ fontSize: 12.5, color: palette.textSecondary }}>
-            {active ? `${active.name} (${active.db_type})` : connections.length ? "select a connection" : "no connections — add one in Admin"}
+    <div style={{ height: 52, borderBottom: `1px solid ${palette.border}`, display: "flex", alignItems: "center", justifyContent: "space-between", padding: isMobile ? "0 10px" : "0 16px", flexShrink: 0, background: palette.bg, gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, position: "relative", minWidth: 0, flex: 1 }}>
+        {showMenuButton && (
+          <div data-testid="sidebar-toggle" onClick={onMenuClick} style={{ display: "flex", alignItems: "center", cursor: "pointer", color: palette.textSecondary, flexShrink: 0 }}>
+            <Menu size={18} />
+          </div>
+        )}
+        <div style={{ position: "relative", minWidth: 0 }}>
+        <div onClick={() => setConnMenuOpen(!connMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", minWidth: 0 }}>
+          <Circle size={8} fill={active?.status === "connected" ? palette.teal : palette.danger} color={active?.status === "connected" ? palette.teal : palette.danger} style={{ flexShrink: 0 }} />
+          <span style={{ fontSize: 12.5, color: palette.textSecondary, maxWidth: isMobile ? "42vw" : 320, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {active ? `${active.name}${isMobile ? "" : ` (${active.db_type})`}` : connections.length ? "select a connection" : isMobile ? "no connection" : "no connections — add one in Admin"}
           </span>
-          <ChevronDown size={12} color={palette.textSecondary} />
+          <ChevronDown size={12} color={palette.textSecondary} style={{ flexShrink: 0 }} />
         </div>
         {connMenuOpen && (
           <div style={{ position: "absolute", top: 30, left: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, minWidth: 200, zIndex: 10 }}>
@@ -394,11 +432,12 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
             {connections.length === 0 && <div style={{ padding: "8px 12px", fontSize: 11.5, color: palette.textSecondary }}>Add a connection in the Admin tab first.</div>}
           </div>
         )}
+        </div>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 10, position: "relative" }}>
-        <div onClick={() => setMenuOpen(!menuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, background: palette.surface, border: `1px solid ${palette.border}`, padding: "6px 10px", borderRadius: 6, cursor: "pointer" }}>
-          {model.name}
+      <div style={{ display: "flex", alignItems: "center", gap: isMobile ? 4 : 10, position: "relative", flexShrink: 0 }}>
+        <div onClick={() => setMenuOpen(!menuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, background: palette.surface, border: `1px solid ${palette.border}`, padding: isMobile ? "6px 8px" : "6px 10px", borderRadius: 6, cursor: "pointer" }}>
+          {isMobile ? <Cpu size={14} color={palette.textSecondary} /> : model.name}
           <span style={{ color: palette.amber, fontSize: 10 }}>{model.cost}</span>
           <ChevronDown size={12} />
         </div>
@@ -424,9 +463,15 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
         )}
       </div>
 
-      <div style={{ position: "relative" }}>
-        <div data-testid="user-menu-trigger" onClick={() => setUserMenuOpen(!userMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: palette.textSecondary, cursor: "pointer", padding: "6px 10px" }}>
-          {user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "admin" ? palette.amber : palette.textSecondary }}>{user?.group}</span>
+      <div style={{ position: "relative", flexShrink: 0 }}>
+        <div data-testid="user-menu-trigger" onClick={() => setUserMenuOpen(!userMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: palette.textSecondary, cursor: "pointer", padding: isMobile ? "6px 4px" : "6px 10px" }}>
+          {isMobile ? (
+            <span data-testid="user-group-badge" style={{ width: 26, height: 26, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 600, background: user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "admin" ? palette.amber : palette.textSecondary }}>
+              {(user?.name || "?").trim().charAt(0).toUpperCase()}
+            </span>
+          ) : (
+            <>{user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "admin" ? palette.amber : palette.textSecondary }}>{user?.group}</span></>
+          )}
           <ChevronDown size={11} />
         </div>
         {userMenuOpen && (
@@ -497,8 +542,24 @@ function TextInput({ value, onChange, placeholder, testId }) {
   );
 }
 
-function AddConnectionForm({ onSaved, onCancel }) {
-  const [form, setForm] = useState({ name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true });
+function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
+  const isEdit = !!editingConnection;
+  const [form, setForm] = useState(
+    isEdit
+      ? {
+          name: editingConnection.name || "",
+          db_type: editingConnection.db_type || "postgresql",
+          host: editingConnection.host || "",
+          port: editingConnection.port || 5432,
+          database: editingConnection.database || "",
+          username: editingConnection.username || "",
+          password: "",  // never prefilled — blank means "keep current password"
+          send_result_rows_to_llm: editingConnection.send_result_rows_to_llm,
+        }
+      : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true }
+  );
+  // Comma-separated groups allowed to see/use this connection (blank = everyone).
+  const [accessGroups, setAccessGroups] = useState(isEdit ? (editingConnection.access_groups || []).join(", ") : "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -506,7 +567,17 @@ function AddConnectionForm({ onSaved, onCancel }) {
     setSaving(true);
     setError(null);
     try {
-      await api.createConnection({ ...form, port: Number(form.port) });
+      if (isEdit) {
+        // Only send the password if the admin typed a new one; blank leaves it unchanged.
+        const { password, ...rest } = form;
+        const payload = { ...rest, port: Number(form.port) };
+        if (password) payload.password = password;
+        await api.updateConnection(editingConnection.id, payload);
+        const groups = accessGroups.split(",").map((g) => g.trim()).filter(Boolean);
+        await api.setConnectionAccessGroups(editingConnection.id, groups);
+      } else {
+        await api.createConnection({ ...form, port: Number(form.port) });
+      }
       onSaved();
     } catch (e) {
       setError(e.message);
@@ -517,7 +588,7 @@ function AddConnectionForm({ onSaved, onCancel }) {
 
   return (
     <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+      <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
         <TextInput testId="conn-name-input" value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="Connection name (e.g. hr_db)" />
         <select data-testid="conn-db-type-select" value={form.db_type} onChange={(e) => setForm({ ...form, db_type: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
           <option value="postgresql">PostgreSQL</option>
@@ -530,11 +601,19 @@ function AddConnectionForm({ onSaved, onCancel }) {
             <TextInput value={form.host} onChange={(v) => setForm({ ...form, host: v })} placeholder="Host" />
             <TextInput value={form.port} onChange={(v) => setForm({ ...form, port: v })} placeholder="Port" />
             <TextInput value={form.username} onChange={(v) => setForm({ ...form, username: v })} placeholder="Username (read-only role)" />
-            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder="Password" />
+            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder={isEdit ? "Password (leave blank to keep current)" : "Password"} />
           </>
         )}
         <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
       </div>
+      {isEdit && (
+        <div style={{ marginBottom: 8 }}>
+          <TextInput testId="conn-access-groups-input" value={accessGroups} onChange={setAccessGroups} placeholder="Allowed groups, comma-separated (e.g. hr, finance) — blank = every user" />
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 3 }}>
+            Sirf ye roles is connection ko dekh/query kar payenge. Khali chhoda to sabko dikhega. Admin ko hamesha dikhta hai.
+          </div>
+        </div>
+      )}
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: palette.textSecondary, marginBottom: 8, cursor: "pointer" }}>
         <input
           data-testid="conn-send-rows-checkbox"
@@ -546,7 +625,7 @@ function AddConnectionForm({ onSaved, onCancel }) {
       </label>
       {error && <div data-testid="conn-form-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
-        <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : "Save connection"}</span></PillButton>
+        <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : isEdit ? "Save changes" : "Save connection"}</span></PillButton>
         <PillButton onClick={onCancel}>Cancel</PillButton>
       </div>
     </div>
@@ -605,7 +684,7 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
 
   return (
     <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+      <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
         <select value={form.table_name} onChange={(e) => setForm({ ...form, table_name: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
           {tableNames.length === 0 && <option value="">No schema loaded</option>}
           {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
@@ -643,7 +722,7 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+      <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
         <div>
           <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4 }}>Role (naam nahi — jaise "Accountant", "hr")</div>
           <input
@@ -706,7 +785,7 @@ function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, 
 
   return (
     <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+      <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
         <select value={form.user_id} onChange={(e) => setForm({ ...form, user_id: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
           {users.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.email})</option>)}
         </select>
@@ -952,7 +1031,7 @@ function RoleCapabilitiesCard({ activeConnectionId, knownGroups, schema }) {
 
       {activeConnectionId && (
         <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
             <div>
               <select
                 value={knownGroups.includes(selectedGroup) ? selectedGroup : "__new__"}
@@ -1100,7 +1179,7 @@ function UserOverridesCard({ activeConnectionId, users, schema }) {
 
       {activeConnectionId && (
         <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
             <select value={selectedUser} onChange={(e) => setSelectedUser(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
               {users.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.group})</option>)}
             </select>
@@ -1317,7 +1396,7 @@ function BusinessGlossaryCard({ activeConnectionId, schema }) {
 
       {activeConnectionId && (
         <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
             <input
               value={term}
               onChange={(e) => setTerm(e.target.value)}
@@ -1721,6 +1800,7 @@ function LearningStoreCard({ activeConnectionId }) {
 
 function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema }) {
   const [showAddConn, setShowAddConn] = useState(false);
+  const [editingConnId, setEditingConnId] = useState(null);
   const [showAddRule, setShowAddRule] = useState(false);
   const [editingRule, setEditingRule] = useState(null);
   const [showAddMap, setShowAddMap] = useState(false);
@@ -1761,7 +1841,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
   };
 
   return (
-    <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
+    <div className="qf-admin-pad" style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 860, margin: "0 auto" }}>
         <div style={{ fontSize: 18, fontWeight: 600, color: palette.textPrimary, marginBottom: 2, fontFamily: "'JetBrains Mono', monospace" }}>Admin</div>
         <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users aur rules — sab yahin se, live backend ke saath.</div>
@@ -1770,6 +1850,14 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
           {showAddConn && <AddConnectionForm onSaved={() => { setShowAddConn(false); refreshConnections(); }} onCancel={() => setShowAddConn(false)} />}
           {connections.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No connections yet — add one above.</div>}
           {connections.map((c) => (
+            editingConnId === c.id ? (
+              <AddConnectionForm
+                key={c.id}
+                editingConnection={c}
+                onSaved={() => { setEditingConnId(null); refreshConnections(); }}
+                onCancel={() => setEditingConnId(null)}
+              />
+            ) : (
             <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <Circle size={7} fill={c.status === "connected" ? palette.teal : palette.danger} color={c.status === "connected" ? palette.teal : palette.danger} />
@@ -1777,6 +1865,9 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                   <div style={{ fontSize: 12.5, color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{c.name}</div>
                   <div style={{ fontSize: 10.5, color: palette.textSecondary }}>
                     {c.db_type} {testResults[c.id] && `· ${testResults[c.id].message}`}
+                    {c.access_groups && c.access_groups.length > 0
+                      ? <span style={{ color: palette.teal }}> · only: {c.access_groups.join(", ")}</span>
+                      : <span> · all users</span>}
                     {!c.send_result_rows_to_llm && <span style={{ color: palette.amber }}> · result rows NOT sent to LLM</span>}
                   </div>
                 </div>
@@ -1786,9 +1877,11 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                   {c.send_result_rows_to_llm ? "Rows -> LLM: on" : "Rows -> LLM: off"}
                 </PillButton>
                 <PillButton onClick={() => testConn(c.id)}>Test</PillButton>
+                <PillButton onClick={() => { setShowAddConn(false); setEditingConnId(c.id); }}><Pencil size={11} /></PillButton>
                 <PillButton tone="danger" onClick={async () => { await api.deleteConnection(c.id); refreshConnections(); }}><Trash2 size={11} /></PillButton>
               </div>
             </div>
+            )
           ))}
         </SectionCard>
 
@@ -2069,17 +2162,34 @@ export default function App() {
     }
   };
 
+  const isMobile = useIsMobile();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  // Auto-close the mobile drawer when leaving the chat view, switching chats, or
+  // growing back to a desktop viewport.
+  useEffect(() => { setDrawerOpen(false); }, [view, sessionId, isMobile]);
+
   if (!user) {
     return <LoginScreen onAuthed={(u) => { setSessionNotice(null); setUser(u); }} notice={sessionNotice} />;
   }
 
+  const showSidebar = view === "chat" && (!isMobile || drawerOpen);
+
   return (
-    <div style={{ display: "flex", height: "100vh", background: palette.bg, fontFamily: "Inter, system-ui, sans-serif" }}>
+    <div style={{ display: "flex", height: "100dvh", background: palette.bg, fontFamily: "Inter, system-ui, sans-serif" }}>
       <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+      <style>{`
+        @media (max-width: 768px) {
+          .qf-form-grid { grid-template-columns: 1fr !important; }
+          .qf-admin-pad { padding: 16px 14px !important; }
+        }
+      `}</style>
       <NavRail view={view} setView={setView} isAdmin={user.group === "admin"} />
-      {view === "chat" && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={user.group === "admin"} />}
+      {isMobile && drawerOpen && view === "chat" && (
+        <div onClick={() => setDrawerOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 39 }} />
+      )}
+      {showSidebar && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={user.group === "admin"} isMobile={isMobile} onClose={() => setDrawerOpen(false)} />}
       <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-        <TopBar model={model} setModel={setModel} connections={connections} activeConnectionId={activeConnectionId} setActiveConnectionId={setActiveConnectionId} user={user} onLogout={logout} />
+        <TopBar model={model} setModel={setModel} connections={connections} activeConnectionId={activeConnectionId} setActiveConnectionId={setActiveConnectionId} user={user} onLogout={logout} showMenuButton={isMobile && view === "chat"} onMenuClick={() => setDrawerOpen(true)} isMobile={isMobile} />
 
         {loadError && (
           <div style={{ margin: 16, padding: 12, border: `1px solid ${palette.danger}66`, background: "#D96C6C14", color: palette.danger, borderRadius: 8, fontSize: 12.5 }}>
@@ -2089,7 +2199,7 @@ export default function App() {
 
         {view === "chat" ? (
           <>
-            <div data-testid="messages-container" style={{ flex: 1, overflowY: "auto", padding: "20px 24px" }}>
+            <div data-testid="messages-container" style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px 14px" : "20px 24px" }}>
               <div style={{ maxWidth: 720, margin: "0 auto" }}>
                 {messages.length === 0 && !loadError && (
                   <div style={{ color: palette.textSecondary, fontSize: 13, textAlign: "center", marginTop: 60 }}>
@@ -2105,7 +2215,7 @@ export default function App() {
               </div>
             </div>
 
-            <div style={{ padding: "14px 24px 20px", borderTop: `1px solid ${palette.border}` }}>
+            <div style={{ padding: isMobile ? "12px 14px 16px" : "14px 24px 20px", borderTop: `1px solid ${palette.border}` }}>
               <div style={{ maxWidth: 720, margin: "0 auto", position: "relative" }}>
                 <input
                   data-testid="chat-input"
