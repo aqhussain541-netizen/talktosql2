@@ -3,6 +3,68 @@ from groq import Groq
 from app.config import settings
 from app.prompt_builder import build_messages
 
+
+def _detect_language(question: str) -> str:
+    lowered = question.lower()
+    roman_hinglish_markers = [
+        "dikhao", "batao", "kya", "hai", "ka", "ki", "se", "mein", "wala", "waly",
+        "yeh", "ye", "kaise", "kya", "kyun", "hoga", "ho", "ga", "gaya", "gai",
+        "sab", "apna", "ap", "ham", "hum", "mujhe", "tum", "aap", "main", "aur",
+        "dekh", "chahte", "chahiye", "kar", "karna", "karoge", "karo", "lat", "laga"
+    ]
+    if any(marker in lowered for marker in roman_hinglish_markers):
+        return "hinglish"
+    if any(char in lowered for char in ["ا", "ب", "ت", "ث", "ج", "ح", "خ", "د", "ذ", "ر", "ز", "س", "ش", "ص", "ض", "ط", "ظ", "ع", "غ", "ف", "ق", "ك", "ل", "م", "ن", "ه", "و", "ي"]):
+        return "urdu"
+    if any(char in lowered for char in ["ا", "ب", "ت", "ث", "ج", "ح", "خ", "د", "ذ", "ر", "ز", "س", "ش", "ص", "ض", "ط", "ظ", "ع", "غ", "ف", "ق", "ك", "ل", "م", "ن", "ه", "و", "ي"]):
+        return "arabic"
+    return "english"
+
+
+def _format_intro(question: str, row_count: int) -> str:
+    language = _detect_language(question)
+    if language == "hinglish":
+        return f"Yeh raha result ({row_count} entry):"
+    if language == "urdu":
+        return f"یہ نتیجہ ہے ({row_count} اندراج):"
+    if language == "arabic":
+        return f"إليك النتيجة ({row_count} إدخال):"
+    return f"Here is the result ({row_count} entry):"
+
+
+def format_result_for_chat(question: str, columns: list[str], rows: list[list]) -> str:
+    """Return a concrete, row-based answer for small result sets.
+
+    This is used by the chat/WhatsApp bridge for questions like "show salary
+    details" where the user wants the actual values, not a generic summary.
+    If the result is tiny and the row values are simple, we return a compact
+    row-based answer directly from the fetched rows, using the same language
+    family as the user's question when possible.
+    """
+    if not rows:
+        if _detect_language(question) == "hinglish":
+            return "Koi result nahi mila."
+        if _detect_language(question) == "urdu":
+            return "کوئی نتیجہ نہیں ملا۔"
+        if _detect_language(question) == "arabic":
+            return "لا توجد نتائج."
+        return "No rows found."
+
+    if len(rows) > 8:
+        return f"{len(rows)} row(s) returned."
+
+    intro = _format_intro(question, len(rows))
+    headers = [col.replace("_", " ").strip() for col in columns]
+    lines = [intro]
+    for row in rows:
+        entry = []
+        for idx, value in enumerate(row):
+            label = headers[idx] if idx < len(headers) else f"column{idx + 1}"
+            entry.append(f"{label}: {value}")
+        lines.append(" | ".join(entry))
+
+    return "\n".join(lines)
+
 DEFAULT_SYSTEM_PROMPT = """You are a careful SQL generator. You convert natural-language questions into a SINGLE
 read-only SELECT statement for the given database schema.
 
@@ -100,6 +162,9 @@ def generate_sql(question: str, semantic_context: str, model: str = None, system
 
 def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None) -> str:
     """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer."""
+    if rows and len(rows) <= 8 and len(columns) <= 4:
+        return format_result_for_chat(question, columns, rows)
+
     client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
     model = model or settings.GROQ_MODEL
 

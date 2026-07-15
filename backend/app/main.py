@@ -235,9 +235,9 @@ def signup(request: Request, payload: SignupIn, db: Session = Depends(get_db)):
     # The very first account (no users exist yet) is allowed to become admin so
     # someone can actually bootstrap the system; every signup after that is forced
     # to "user" regardless of what the request body says. Promote further admins
-    # via promote_admin.py or an existing admin's endpoint, not signup.
+    # via an existing admin/superadmin action, not signup.
     is_first_user = db.query(User).count() == 0
-    effective_group = payload.group if (is_first_user and payload.group == "admin") else "user"
+    effective_group = payload.group if (is_first_user and payload.group in {"admin", "superadmin"}) else "user"
 
     user = User(
         email=payload.email,
@@ -319,7 +319,7 @@ def _complete_sso_login(db: Session, *, subject: str, email: Optional[str], name
                 email=email,
                 name=name or email,
                 password_hash=hash_password(secrets.token_hex(32)),
-                group="admin" if is_first_user else "user",
+                group="superadmin" if is_first_user else "user",
                 sso_subject=subject,
                 sso_provider=provider_name,
             )
@@ -518,6 +518,40 @@ class ChatQueryIn(BaseModel):
         return cleaned
 
 
+def _transcribe_whatsapp_audio(media_url: str) -> str:
+    """Best-effort transcription for WhatsApp audio messages.
+
+    Twilio sends media URLs for voice notes. If the app has Groq credentials and
+    the media is reachable, we transcribe it; otherwise we fall back to an
+    empty string and let the caller return a helpful message.
+    """
+    if not media_url:
+        return ""
+    if not settings.GROQ_API_KEY:
+        return ""
+
+    try:
+        import httpx
+        from groq import Groq
+
+        response = httpx.get(media_url, timeout=10)
+        response.raise_for_status()
+        client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
+        audio_file = ("voice.ogg", response.content, {"Content-Type": "audio/ogg"})
+        transcription = client.audio.transcriptions.create(
+            file=audio_file,
+            model="whisper-large-v3",
+            response_format="text",
+        )
+        return str(transcription).strip()
+    except Exception as exc:
+        logger.warning(
+            "WhatsApp audio transcription failed",
+            extra={"event": "whatsapp_audio_transcription_failed", "media_url": media_url, "error": str(exc)},
+        )
+        return ""
+
+
 @app.post("/whatsapp")
 async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     """Bridge endpoint for Twilio WhatsApp messages — forwards the incoming
@@ -528,6 +562,16 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     message_body = (form.get("Body") or form.get("body") or "").strip()
     sender = (form.get("From") or form.get("from") or "unknown").strip()
     connection_id_raw = form.get("connection_id") or request.query_params.get("connection_id")
+
+    media_url = ""
+    for key in ["MediaUrl0", "mediaUrl0", "MediaUrl", "mediaUrl"]:
+        value = form.get(key)
+        if value:
+            media_url = str(value).strip()
+            break
+
+    if not message_body and media_url:
+        message_body = _transcribe_whatsapp_audio(media_url)
 
     if not message_body:
         reply_text = "Sorry, I didn’t receive a message to process."
@@ -742,9 +786,9 @@ def _restricted_connection_groups(db: Session) -> dict[int, set[str]]:
 
 
 def user_can_access_connection(db: Session, connection_id: int, user: User) -> bool:
-    """Admins see everything. Otherwise a connection is allowed if it has no
+    """Admins and superadmins see everything. Otherwise a connection is allowed if it has no
     access rows (unrestricted) or one matching the user's group."""
-    if user.group == "admin":
+    if user.group in {"admin", "superadmin"}:
         return True
     grants = [r.group for r in db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).all()]
     return (not grants) or (user.group in grants)
@@ -773,7 +817,7 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
 @app.get("/connections")
 def list_connections(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     conns = db.query(Connection).all()
-    is_admin = current_user.group == "admin"
+    is_admin = current_user.group in {"admin", "superadmin"}
     restricted = _restricted_connection_groups(db)
     out = []
     for c in conns:
@@ -1694,7 +1738,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         db.commit()
         db.refresh(log)
         response = {**cached, "from_cache": True, "query_log_id": log.id, "visualization": plan_visualization(cached["columns"], cached["rows"])}
-        if current_user.group != "admin":
+        if current_user.group not in {"admin", "superadmin"}:
             response.pop("sql", None)
         return response
 
@@ -2013,7 +2057,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
     return {
         "needs_clarification": False,
-        "sql": safe_sql if current_user.group == "admin" else None,
+        "sql": safe_sql if current_user.group in {"admin", "superadmin"} else None,
         "columns": result["columns"],
         "rows": result["rows"],
         "row_count": result["row_count"],
@@ -2085,7 +2129,7 @@ def submit_feedback(query_log_id: int, payload: FeedbackIn, current_user: User =
     log = db.query(QueryLog).get(query_log_id)
     if not log:
         raise HTTPException(404, "Query not found")
-    if log.user_id != current_user.id and current_user.group != "admin":
+    if log.user_id != current_user.id and current_user.group not in {"admin", "superadmin"}:
         raise HTTPException(403, "Cannot leave feedback on another user's query")
     log.feedback = payload.feedback
     if payload.feedback == "down" and payload.corrected_sql:

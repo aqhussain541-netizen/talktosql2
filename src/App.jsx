@@ -70,7 +70,17 @@ function VoiceButton({ onTranscript, disabled }) {
       return;
     }
     const rec = new SpeechRecognition();
-    rec.lang = "en-IN";          // handles English + Hinglish reasonably well
+    const preferredLang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-IN";
+    const speechLang = preferredLang.startsWith("hi")
+      ? "hi-IN"
+      : preferredLang.startsWith("ur")
+        ? "ur-PK"
+        : preferredLang.startsWith("ar")
+          ? "ar-SA"
+          : preferredLang.startsWith("en")
+            ? "en-IN"
+            : preferredLang;
+    rec.lang = speechLang;
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     rec.onresult = (e) => {
@@ -512,11 +522,11 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
       <div style={{ position: "relative", flexShrink: 0 }}>
         <div data-testid="user-menu-trigger" onClick={() => setUserMenuOpen(!userMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: palette.textSecondary, cursor: "pointer", padding: isMobile ? "6px 4px" : "6px 10px" }}>
           {isMobile ? (
-            <span data-testid="user-group-badge" style={{ width: 26, height: 26, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 600, background: user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "admin" ? palette.amber : palette.textSecondary }}>
+            <span data-testid="user-group-badge" style={{ width: 26, height: 26, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 600, background: user?.group === "superadmin" || user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "superadmin" || user?.group === "admin" ? palette.amber : palette.textSecondary }}>
               {(user?.name || "?").trim().charAt(0).toUpperCase()}
             </span>
           ) : (
-            <>{user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "admin" ? palette.amber : palette.textSecondary }}>{user?.group}</span></>
+            <>{user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: user?.group === "superadmin" || user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "superadmin" || user?.group === "admin" ? palette.amber : palette.textSecondary }}>{user?.group}</span></>
           )}
           <ChevronDown size={11} />
         </div>
@@ -1010,7 +1020,7 @@ function UserRoleRow({ user, onUpdated }) {
         </div>
       ) : (
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ fontSize: 10.5, padding: "3px 8px", borderRadius: 5, background: user.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user.group === "admin" ? palette.amber : palette.textSecondary }}>
+          <span style={{ fontSize: 10.5, padding: "3px 8px", borderRadius: 5, background: user.group === "superadmin" || user.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user.group === "superadmin" || user.group === "admin" ? palette.amber : palette.textSecondary }}>
             {user.group}
           </span>
           <PillButton onClick={() => setEditing(true)}><Pencil size={11} /></PillButton>
@@ -2253,7 +2263,7 @@ export default function App() {
 
   useEffect(() => {
     if (!activeConnectionId) return;
-    if (user.group === "admin") {
+    if (user.group === "superadmin" || user.group === "admin") {
       api.getSchema(activeConnectionId).then(setSchema).catch(() => setSchema(null));
     }
     loadSessions(activeConnectionId).then((list) => {
@@ -2361,11 +2371,11 @@ export default function App() {
           .qf-admin-pad { padding: 16px 14px !important; }
         }
       `}</style>
-      <NavRail view={view} setView={setView} isAdmin={user.group === "admin"} />
+      <NavRail view={view} setView={setView} isAdmin={user.group === "superadmin" || user.group === "admin"} />
       {isMobile && drawerOpen && view === "chat" && (
         <div onClick={() => setDrawerOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 39 }} />
       )}
-      {showSidebar && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={user.group === "admin"} isMobile={isMobile} onClose={() => setDrawerOpen(false)} />}
+      {showSidebar && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={user.group === "superadmin" || user.group === "admin"} isMobile={isMobile} onClose={() => setDrawerOpen(false)} />}
       <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
         <TopBar model={model} setModel={setModel} connections={connections} activeConnectionId={activeConnectionId} setActiveConnectionId={setActiveConnectionId} user={user} onLogout={logout} showMenuButton={isMobile && view === "chat"} onMenuClick={() => setDrawerOpen(true)} isMobile={isMobile} />
 
@@ -2381,10 +2391,10 @@ export default function App() {
               <div style={{ maxWidth: 720, margin: "0 auto" }}>
                 {messages.length === 0 && !loadError && (
                   <div style={{ color: palette.textSecondary, fontSize: 13, textAlign: "center", marginTop: 60 }}>
-                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : user.group === "admin" ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
+                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : user.group === "superadmin" || user.group === "admin" ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
                   </div>
                 )}
-                {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={user.group === "admin"} />)}
+                {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={user.group === "superadmin" || user.group === "admin"} />)}
                 {sending && (
                   <div data-testid="sending-indicator" style={{ display: "flex", alignItems: "center", gap: 8, color: palette.textSecondary, fontSize: 12.5 }}>
                     <Loader2 size={13} /> generating SQL...
@@ -2417,7 +2427,7 @@ export default function App() {
               </div>
             </div>
           </>
-        ) : user.group === "admin" ? (
+        ) : user.group === "superadmin" || user.group === "admin" ? (
           <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} />
         ) : (
           <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>Ye section aapke account ke liye available nahi hai.</div>
