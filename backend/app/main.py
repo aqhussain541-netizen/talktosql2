@@ -273,13 +273,19 @@ def me(current_user: User = Depends(get_current_user)):
 
 
 @app.get("/auth/config")
-def auth_config():
+def auth_config(db: Session = Depends(get_db)):
     """Unauthenticated — the frontend calls this before rendering the login
     screen, to decide whether to show a "Continue with SSO" and/or "Continue
     with SAML SSO" button. sso_enabled means OIDC specifically (unchanged
     meaning — existing public API surface); saml_enabled is a separate,
-    independently-configurable flag."""
-    return {"sso_enabled": settings.SSO_ENABLED, "saml_enabled": settings.SAML_ENABLED and _SAML_LIBRARY_AVAILABLE}
+    independently-configurable flag. voice_input_enabled is the admin-controlled
+    toggle for the chat's mic / speech-to-text button (cosmetic, safe to expose
+    unauthenticated)."""
+    return {
+        "sso_enabled": settings.SSO_ENABLED,
+        "saml_enabled": settings.SAML_ENABLED and _SAML_LIBRARY_AVAILABLE,
+        "voice_input_enabled": get_voice_enabled(db),
+    }
 
 
 def _complete_sso_login(db: Session, *, subject: str, email: Optional[str], name: Optional[str], provider_name: str) -> RedirectResponse:
@@ -1927,6 +1933,32 @@ def chat_history(session_id: int, current_user: User = Depends(get_current_user)
 
 
 # ---------- Settings ----------
+
+VOICE_SETTING_KEY = "voice_input_enabled"
+
+
+def get_voice_enabled(db: Session) -> bool:
+    """Whether the mic / speech-to-text button shows in the chat input. Admin-
+    controlled global toggle, defaults to enabled. Stored in app_settings as the
+    string "true"/"false" (AppSetting.value is text)."""
+    row = db.query(AppSetting).get(VOICE_SETTING_KEY)
+    return row.value != "false" if row else True
+
+
+class VoiceSettingIn(BaseModel):
+    enabled: bool
+
+
+@app.patch("/settings/voice")
+def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    row = db.query(AppSetting).get(VOICE_SETTING_KEY)
+    if row:
+        row.value = "true" if payload.enabled else "false"
+    else:
+        db.add(AppSetting(key=VOICE_SETTING_KEY, value="true" if payload.enabled else "false"))
+    db.commit()
+    return {"voice_input_enabled": payload.enabled}
+
 
 SQL_PROMPT_SETTING_KEY = "sql_generation_system_prompt"
 

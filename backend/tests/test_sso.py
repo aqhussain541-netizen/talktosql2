@@ -41,7 +41,7 @@ def _mock_idp(monkeypatch, *, sub, email, name="Test User"):
 def test_sso_disabled_by_default(client):
     r = client.get("/auth/config")
     assert r.status_code == 200
-    assert r.json() == {"sso_enabled": False, "saml_enabled": False}
+    assert r.json() == {"sso_enabled": False, "saml_enabled": False, "voice_input_enabled": True}
 
 
 def test_sso_login_404_when_disabled(client):
