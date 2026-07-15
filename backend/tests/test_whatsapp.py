@@ -165,6 +165,50 @@ def test_whatsapp_webhook_uses_transcribed_voice_message(client, db_session, mon
     assert seen_questions == ["salary details dikhao"]
 
 
+def test_whatsapp_webhook_uses_twilios_speech_result(client, db_session, monkeypatch):
+    from app.models import Connection, User
+
+    user = User(email="speech@example.com", name="Speech", password_hash="unused", group="admin")
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+
+    connection = Connection(
+        owner_id=user.id,
+        name="Demo DB",
+        db_type="sqlite",
+        database="demo",
+        username="",
+        encrypted_password="",
+        status="connected",
+    )
+    db_session.add(connection)
+    db_session.commit()
+    db_session.refresh(connection)
+
+    seen_questions = []
+
+    def fake_chat_query(payload, current_user, db):
+        seen_questions.append(payload.question)
+        return {"answer": "Handled via speech", "rows": [], "columns": [], "sql": "SELECT 1", "query_log_id": 1}
+
+    monkeypatch.setattr("app.main.chat_query", fake_chat_query)
+
+    response = client.post(
+        "/whatsapp",
+        data={
+            "Body": "",
+            "From": "whatsapp:+15551234567",
+            "To": "whatsapp:+15557654321",
+            "SpeechResult": "show teachers salary",
+            "connection_id": str(connection.id),
+        },
+    )
+
+    assert response.status_code == 200
+    assert seen_questions == ["show teachers salary"]
+
+
 def test_whatsapp_webhook_returns_friendly_error_message_on_failure(client, monkeypatch):
     def fake_chat_query(payload, current_user, db):
         raise RuntimeError("boom")

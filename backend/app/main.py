@@ -563,6 +563,14 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     sender = (form.get("From") or form.get("from") or "unknown").strip()
     connection_id_raw = form.get("connection_id") or request.query_params.get("connection_id")
 
+    speech_result = (
+        form.get("SpeechResult")
+        or form.get("speechResult")
+        or form.get("SpeechResultText")
+        or form.get("speechResultText")
+        or ""
+    ).strip()
+
     media_url = ""
     for key in ["MediaUrl0", "mediaUrl0", "MediaUrl", "mediaUrl"]:
         value = form.get(key)
@@ -570,6 +578,8 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
             media_url = str(value).strip()
             break
 
+    if not message_body and speech_result:
+        message_body = speech_result
     if not message_body and media_url:
         message_body = _transcribe_whatsapp_audio(media_url)
 
