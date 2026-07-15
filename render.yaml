@@ -73,6 +73,15 @@ services:
       - key: GROQ_MODEL
         value: llama-3.3-70b-versatile
 
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+
+      - key: TWILIO_WHATSAPP_NUMBER
+        sync: false
+
       # CORS: must be the frontend's real https origin (no trailing slash),
       # e.g. https://talktosql-frontend.onrender.com
       - key: FRONTEND_URLS

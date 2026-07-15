@@ -120,6 +120,9 @@ export const api = {
 
   // Admin
   getAuditLog: () => request("/audit-log"),
+  getWhatsAppMappings: () => request("/admin/whatsapp-mappings"),
+  createWhatsAppMapping: (data) => request("/admin/whatsapp-mappings", { method: "POST", body: JSON.stringify(data) }),
+  deleteWhatsAppMapping: (sender) => request(`/admin/whatsapp-mappings/${encodeURIComponent(sender)}`, { method: "DELETE" }),
   clearCache: (connectionId) =>
     request(`/settings/clear-cache${connectionId ? `?connection_id=${connectionId}` : ""}`, { method: "POST" }),
 

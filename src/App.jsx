@@ -1846,6 +1846,11 @@ function LearningStoreCard({ activeConnectionId }) {
 
 function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema, voiceEnabled, setVoiceEnabled }) {
   const [showAddConn, setShowAddConn] = useState(false);
+  const [whatsAppMappings, setWhatsAppMappings] = useState([]);
+  const [newWhatsAppSender, setNewWhatsAppSender] = useState("");
+  const [newWhatsAppUserId, setNewWhatsAppUserId] = useState("");
+  const [whatsAppUserSearch, setWhatsAppUserSearch] = useState("");
+  const [whatsAppMessage, setWhatsAppMessage] = useState("");
   const [editingConnId, setEditingConnId] = useState(null);
   const [showAddRule, setShowAddRule] = useState(false);
   const [editingRule, setEditingRule] = useState(null);
@@ -1861,6 +1866,18 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     if (!activeConnectionId) return setRules([]);
     setRules(await api.listRules(activeConnectionId));
   };
+  const filteredWhatsAppUsers = users.filter((u) => {
+    const q = whatsAppUserSearch.trim().toLowerCase();
+    if (!q) return true;
+    return `${u.name || ""} ${u.email || ""} ${u.group || ""}`.toLowerCase().includes(q);
+  });
+  const loadWhatsAppMappings = async () => {
+    try {
+      setWhatsAppMappings(await api.getWhatsAppMappings());
+    } catch (err) {
+      setWhatsAppMessage(err.message || "Failed to load WhatsApp mappings");
+    }
+  };
   const loadIdentityMaps = async () => {
     if (!activeConnectionId) return setIdentityMaps([]);
     setIdentityMaps(await api.listIdentityMaps(activeConnectionId));
@@ -1873,6 +1890,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     loadIdentityMaps();
     loadUsers();
     loadAuditLog();
+    loadWhatsAppMappings();
   }, [activeConnectionId]);
 
   const testConn = async (id) => {
@@ -1957,6 +1975,95 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
           {users.map((u) => (
             <UserRoleRow key={u.id} user={u} onUpdated={loadUsers} />
           ))}
+        </SectionCard>
+
+        <SectionCard title="WhatsApp user mapping" icon={<MessageSquare size={14} color={palette.amber} />}>
+          <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+            Har WhatsApp number ko ek existing Talk-to-SQL user se link kar sakte ho. Is se multiple numbers alag-alag users ke saath kaam kar sakte hain.
+          </div>
+          {whatsAppMessage && <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>{whatsAppMessage}</div>}
+          <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+            <input
+              value={newWhatsAppSender}
+              onChange={(e) => setNewWhatsAppSender(e.target.value)}
+              placeholder="whatsapp:+15551234567"
+              style={{ flex: "1 1 180px", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 8px", color: palette.textPrimary, fontSize: 12 }}
+            />
+            <div style={{ minWidth: 230, display: "flex", flexDirection: "column", gap: 6 }}>
+              <input
+                value={whatsAppUserSearch}
+                onChange={(e) => {
+                  setWhatsAppUserSearch(e.target.value);
+                  if (!e.target.value) setNewWhatsAppUserId("");
+                }}
+                placeholder="Search user by name/email"
+                style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 8px", color: palette.textPrimary, fontSize: 12 }}
+              />
+              {(whatsAppUserSearch || newWhatsAppUserId) && (
+                <div style={{ maxHeight: 120, overflowY: "auto", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "4px 0", background: palette.surface }}>
+                  {filteredWhatsAppUsers.length === 0 && <div style={{ fontSize: 11, color: palette.textSecondary, padding: "4px 8px" }}>No matching users</div>}
+                  {filteredWhatsAppUsers.map((u) => (
+                    <button
+                      key={u.id}
+                      onClick={() => {
+                        setNewWhatsAppUserId(String(u.id));
+                        setWhatsAppUserSearch(`${u.name} (${u.email})`);
+                      }}
+                      style={{ display: "block", width: "100%", textAlign: "left", padding: "6px 8px", background: newWhatsAppUserId === String(u.id) ? palette.surfaceAlt : "transparent", color: palette.textPrimary, border: "none", cursor: "pointer", fontSize: 11 }}
+                    >
+                      {u.name} ({u.email})
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <PillButton
+              tone="amber"
+              onClick={async () => {
+                if (!newWhatsAppSender || !newWhatsAppUserId) {
+                  setWhatsAppMessage("Sender aur user dono required hain.");
+                  return;
+                }
+                try {
+                  await api.createWhatsAppMapping({ sender: newWhatsAppSender, user_id: Number(newWhatsAppUserId) });
+                  setNewWhatsAppSender("");
+                  setNewWhatsAppUserId("");
+                  setWhatsAppUserSearch("");
+                  setWhatsAppMessage("Mapping saved.");
+                  loadWhatsAppMappings();
+                } catch (err) {
+                  setWhatsAppMessage(err.message || "Failed to save mapping");
+                }
+              }}
+            >
+              <Plus size={11} /> Save
+            </PillButton>
+          </div>
+          {whatsAppMappings.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi WhatsApp mapping nahi hai.</div>}
+          {whatsAppMappings.length > 0 && (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                <thead>
+                  <tr style={{ color: palette.textSecondary }}>
+                    <th style={{ textAlign: "left", padding: "6px 8px", borderBottom: `1px solid ${palette.border}` }}>Sender</th>
+                    <th style={{ textAlign: "left", padding: "6px 8px", borderBottom: `1px solid ${palette.border}` }}>Linked user</th>
+                    <th style={{ width: 40, padding: "6px 8px", borderBottom: `1px solid ${palette.border}` }}></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {whatsAppMappings.map((m) => (
+                    <tr key={m.sender}>
+                      <td style={{ padding: "8px", color: palette.textPrimary, borderBottom: `1px solid ${palette.border}` }}>{m.sender}</td>
+                      <td style={{ padding: "8px", color: palette.textSecondary, borderBottom: `1px solid ${palette.border}` }}>{m.user_name ? `${m.user_name} (${m.user_email})` : `user #${m.user_id}`}</td>
+                      <td style={{ padding: "8px", borderBottom: `1px solid ${palette.border}` }}>
+                        <PillButton tone="danger" onClick={async () => { try { await api.deleteWhatsAppMapping(m.sender); setWhatsAppMessage("Mapping deleted."); loadWhatsAppMappings(); } catch (err) { setWhatsAppMessage(err.message || "Failed to delete mapping"); } }}><Trash2 size={11} /></PillButton>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </SectionCard>
 
         <SectionCard title="Model Settings" icon={<Cpu size={14} color={palette.amber} />}>

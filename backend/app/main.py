@@ -4,6 +4,7 @@ import json
 import secrets
 import datetime
 from typing import Optional
+from xml.sax.saxutils import escape
 from fastapi import FastAPI, Depends, HTTPException, Request, Form, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -515,6 +516,171 @@ class ChatQueryIn(BaseModel):
         if not cleaned:
             raise ValueError("question cannot be empty or only control characters")
         return cleaned
+
+
+@app.post("/whatsapp")
+async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
+    """Bridge endpoint for Twilio WhatsApp messages — forwards the incoming
+    question to the existing chat/query pipeline and returns a TwiML response."""
+    start_time = time.time()
+    form = await request.form()
+
+    message_body = (form.get("Body") or form.get("body") or "").strip()
+    sender = (form.get("From") or form.get("from") or "unknown").strip()
+    connection_id_raw = form.get("connection_id") or request.query_params.get("connection_id")
+
+    if not message_body:
+        reply_text = "Sorry, I didn’t receive a message to process."
+        logger.info(
+            "WhatsApp webhook received an empty message",
+            extra={"event": "whatsapp_empty", "sender": sender, "duration_ms": 0},
+        )
+        return _whatsapp_xml_response(reply_text)
+
+    try:
+        connection_id = int(connection_id_raw) if connection_id_raw else None
+    except ValueError:
+        connection_id = None
+
+    if connection_id is not None:
+        connection = db.query(Connection).get(connection_id)
+    else:
+        connection = db.query(Connection).order_by(Connection.id).first()
+
+    if not connection:
+        reply_text = "Sorry, no database connection is configured for this WhatsApp bridge."
+        logger.error(
+            "WhatsApp webhook could not find a connection",
+            extra={"event": "whatsapp_missing_connection", "sender": sender},
+        )
+        return _whatsapp_xml_response(reply_text)
+
+    bridge_user = _resolve_whatsapp_user(db, form, sender)
+
+    session = db.query(ChatSession).filter(
+        ChatSession.user_id == bridge_user.id,
+        ChatSession.connection_id == connection.id,
+        ChatSession.title != DELETED_CHAT_TITLE,
+    ).order_by(ChatSession.created_at.desc()).first()
+    if not session:
+        session = ChatSession(user_id=bridge_user.id, connection_id=connection.id, title="New chat")
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+
+    payload = ChatQueryIn(connection_id=connection.id, session_id=session.id, question=message_body)
+
+    try:
+        response = chat_query(payload=payload, current_user=bridge_user, db=db)
+        if response.get("needs_clarification"):
+            reply_text = response.get("clarification_question") or "I need a bit more detail to answer that."
+        else:
+            reply_text = (
+                response.get("answer")
+                or response.get("summary")
+                or response.get("clarification_question")
+                or f"I found {response.get('row_count', 0)} result(s)."
+            )
+        logger.info(
+            "WhatsApp webhook processed message successfully",
+            extra={
+                "event": "whatsapp_success",
+                "sender": sender,
+                "connection_id": connection.id,
+                "duration_ms": round((time.time() - start_time) * 1000, 1),
+            },
+        )
+    except HTTPException as exc:
+        reply_text = "Sorry, I couldn’t process that request right now. Please try again later."
+        logger.warning(
+            "WhatsApp webhook returned an HTTP error",
+            extra={
+                "event": "whatsapp_http_error",
+                "sender": sender,
+                "connection_id": connection.id,
+                "detail": str(exc.detail),
+                "duration_ms": round((time.time() - start_time) * 1000, 1),
+            },
+        )
+    except Exception as exc:
+        reply_text = "Sorry, I couldn’t process that request right now. Please try again later."
+        logger.exception(
+            "WhatsApp webhook failed",
+            extra={
+                "event": "whatsapp_failure",
+                "sender": sender,
+                "connection_id": connection.id,
+                "duration_ms": round((time.time() - start_time) * 1000, 1),
+            },
+        )
+
+    return _whatsapp_xml_response(reply_text)
+
+
+def _get_whatsapp_user_mapping(db: Session) -> dict[str, int]:
+    row = db.query(AppSetting).get("whatsapp_user_map")
+    if not row:
+        return {}
+    try:
+        payload = json.loads(row.value or "{}")
+    except Exception:
+        return {}
+    return {str(k).lower(): int(v) for k, v in payload.items() if str(v).isdigit()}
+
+
+def _set_whatsapp_user_mapping(db: Session, sender: str, user_id: int) -> None:
+    mapping = _get_whatsapp_user_mapping(db)
+    mapping[sender.lower()] = user_id
+    row = db.query(AppSetting).get("whatsapp_user_map")
+    value = json.dumps(mapping)
+    if row:
+        row.value = value
+    else:
+        db.add(AppSetting(key="whatsapp_user_map", value=value))
+
+
+def _resolve_whatsapp_user(db: Session, form, sender: str) -> User:
+    user_id_raw = (form.get("user_id") or form.get("userId") or "").strip()
+    if user_id_raw:
+        try:
+            user_id = int(user_id_raw)
+        except ValueError:
+            user_id = None
+        if user_id is not None:
+            user = db.query(User).get(user_id)
+            if user:
+                _set_whatsapp_user_mapping(db, sender, user.id)
+                return user
+
+    mapping = _get_whatsapp_user_mapping(db)
+    if sender.lower() in mapping:
+        user = db.query(User).get(mapping[sender.lower()])
+        if user:
+            return user
+
+    bridge_email = f"whatsapp_{re.sub(r'[^a-zA-Z0-9]+', '_', sender.lower()).strip('_') or 'unknown'}@local.invalid"
+    bridge_user = db.query(User).filter(User.email == bridge_email).first()
+    if not bridge_user:
+        bridge_user = User(
+            email=bridge_email,
+            name=f"WhatsApp {sender or 'user'}",
+            password_hash=hash_password(secrets.token_hex(32)),
+            group="admin",
+        )
+        db.add(bridge_user)
+        db.commit()
+        db.refresh(bridge_user)
+    return bridge_user
+
+
+def _whatsapp_xml_response(message: str) -> Response:
+    body = (
+        "<?xml version='1.0' encoding='UTF-8'?>"
+        "<Response><Message>"
+        f"{escape(message)}"
+        "</Message></Response>"
+    )
+    return Response(content=body, media_type="application/xml")
 
 
 class AccessRuleIn(BaseModel):
@@ -1861,6 +2027,47 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 class FeedbackIn(BaseModel):
     feedback: str  # "up" | "down"
     corrected_sql: str | None = None
+
+
+class WhatsAppMappingIn(BaseModel):
+    sender: str
+    user_id: int
+
+
+@app.get("/admin/whatsapp-mappings")
+def list_whatsapp_mappings(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    mapping = _get_whatsapp_user_mapping(db)
+    rows = []
+    for sender, user_id in sorted(mapping.items()):
+        user = db.query(User).get(user_id)
+        rows.append({"sender": sender, "user_id": user_id, "user_name": user.name if user else None, "user_email": user.email if user else None})
+    return rows
+
+
+@app.post("/admin/whatsapp-mappings")
+def create_whatsapp_mapping(payload: WhatsAppMappingIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    user = db.query(User).get(payload.user_id)
+    if not user:
+        raise HTTPException(404, "User not found")
+    _set_whatsapp_user_mapping(db, payload.sender, user.id)
+    db.commit()
+    return {"sender": payload.sender.lower(), "user_id": user.id, "user_name": user.name, "user_email": user.email}
+
+
+@app.delete("/admin/whatsapp-mappings/{sender}")
+def delete_whatsapp_mapping(sender: str, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    mapping = _get_whatsapp_user_mapping(db)
+    if sender.lower() not in mapping:
+        raise HTTPException(404, "Mapping not found")
+    mapping.pop(sender.lower(), None)
+    row = db.query(AppSetting).get("whatsapp_user_map")
+    value = json.dumps(mapping)
+    if row:
+        row.value = value
+    else:
+        db.add(AppSetting(key="whatsapp_user_map", value=value))
+    db.commit()
+    return {"deleted": True}
 
 
 @app.post("/chat/feedback/{query_log_id}")

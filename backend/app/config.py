@@ -35,6 +35,11 @@ class Settings:
     # Default LLM provider key (can be overridden per-connection from the admin UI later)
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
     GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+    # Optional Twilio WhatsApp bridge settings — used by /whatsapp webhook.
+    TWILIO_ACCOUNT_SID: str = os.getenv("TWILIO_ACCOUNT_SID", "")
+    TWILIO_AUTH_TOKEN: str = os.getenv("TWILIO_AUTH_TOKEN", "")
+    TWILIO_WHATSAPP_NUMBER: str = os.getenv("TWILIO_WHATSAPP_NUMBER", "")
     # Empty = the Groq SDK's own default endpoint. Set this to point at a
     # region-specific or self-hosted/OpenAI-compatible-proxy endpoint instead —
     # nothing in this app assumes Groq's default US endpoint is reachable or
