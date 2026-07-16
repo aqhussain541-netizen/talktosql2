@@ -1,6 +1,6 @@
 import json
-from groq import Groq
 from app.config import settings
+from app.llm_provider import generate_completion, LLMProviderError
 
 DESCRIBER_SYSTEM_PROMPT = """You are a database documentation assistant. You are given a database schema
 (table names, columns, and known foreign keys/relationships). For EACH table, write one short sentence
@@ -24,19 +24,13 @@ class SemanticLayerError(Exception):
     pass
 
 
-def generate_table_descriptions(schema: dict, model: str = None, max_tables: int = 40) -> list[dict]:
+def generate_table_descriptions(schema: dict, model: str = None, provider: str = None, max_tables: int = 40) -> list[dict]:
     """
     One LLM call per connection (not per question) to draft a business-purpose
     description for each table. Returns [{"table_name":..., "description":...}, ...],
     validated against the real schema — a hallucinated table name is dropped, same
     validation discipline as glossary_generator.py.
     """
-    if not settings.GROQ_API_KEY:
-        raise SemanticLayerError(
-            "GROQ_API_KEY is not set in the backend's .env file. "
-            "Get a free key at https://console.groq.com/keys and add it, then restart the server."
-        )
-
     table_names = list(schema.keys())[:max_tables]
     lines = []
     for table in table_names:
@@ -47,22 +41,20 @@ def generate_table_descriptions(schema: dict, model: str = None, max_tables: int
             lines.append(f"  FK: {table}.{fk['column']} -> {fk['references']}")
     schema_text = "\n".join(lines)
 
-    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-    model = model or settings.GROQ_MODEL
-
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = generate_completion(
             messages=[
                 {"role": "system", "content": DESCRIBER_SYSTEM_PROMPT},
                 {"role": "user", "content": f"DATABASE SCHEMA:\n{schema_text}"},
             ],
+            provider=provider,
+            model=model,
             temperature=0,
             max_tokens=2000,
             response_format={"type": "json_object"},
         )
-        raw = response.choices[0].message.content
-    except Exception as e:
+        raw = response["content"]
+    except LLMProviderError as e:
         raise SemanticLayerError(f"LLM call failed: {e}")
 
     try:

@@ -1,9 +1,15 @@
 import { defineConfig } from "@playwright/test";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.join(__dirname, "backend");
+const pythonExecutable = process.platform === "win32"
+  ? path.join(backendDir, "venv", "Scripts", "python.exe")
+  : fs.existsSync(path.join(backendDir, "venv", "bin", "python"))
+    ? path.join(backendDir, "venv", "bin", "python")
+    : "python3";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -22,7 +28,7 @@ export default defineConfig({
       // config.py) does NOT override already-set OS env vars, so this APP_DB_URL
       // wins over whatever backend/.env has, while GROQ_API_KEY/ENCRYPTION_KEY
       // etc. still load normally from backend/.env.
-      command: `"${path.join(backendDir, "venv", "Scripts", "python.exe")}" -m uvicorn app.main:app --port 8000`,
+      command: `"${pythonExecutable}" -m uvicorn app.main:app --port 8000`,
       cwd: backendDir,
       env: {
         APP_DB_URL: "sqlite:///./e2e_test.db",

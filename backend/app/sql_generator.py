@@ -1,6 +1,6 @@
 import json
-from groq import Groq
 from app.config import settings
+from app.llm_provider import generate_completion, LLMProviderError
 from app.prompt_builder import build_messages
 
 
@@ -100,7 +100,7 @@ class LLMGenerationError(Exception):
     pass
 
 
-def generate_sql(question: str, semantic_context: str, model: str = None, system_prompt: str = None) -> dict:
+def generate_sql(question: str, semantic_context: str, model: str = None, provider: str = None, system_prompt: str = None) -> dict:
     """
     Calls the LLM to turn a natural-language question into SQL.
     Returns: {"sql": str, "needs_clarification": bool, "clarification_question": str}
@@ -116,33 +116,26 @@ def generate_sql(question: str, semantic_context: str, model: str = None, system
     This function only wires it into the final messages via app/prompt_builder.py;
     it doesn't know or care how semantic_context was put together.
     """
-    if not settings.GROQ_API_KEY:
-        raise LLMGenerationError(
-            "GROQ_API_KEY is not set in the backend's .env file. "
-            "Get a free key at https://console.groq.com/keys and add it, then restart the server."
-        )
-
-    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-    model = model or settings.GROQ_MODEL
     active_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
 
     messages = build_messages(active_prompt, semantic_context, question)
 
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = generate_completion(
             messages=messages,
+            provider=provider,
+            model=model,
             temperature=0,
             max_tokens=settings.MAX_SQL_GEN_TOKENS,
             response_format={"type": "json_object"},
         )
-    except Exception as e:
+    except LLMProviderError as e:
         # Covers auth errors (bad key), rate limits, timeouts, invalid model name, etc.
         # Without this, any of these would crash the request unhandled.
         raise LLMGenerationError(f"LLM request failed: {e}")
 
-    raw = response.choices[0].message.content
-    usage = response.usage
+    raw = response["content"]
+    usage = response.get("usage") or {}
 
     try:
         parsed = json.loads(raw)
@@ -154,19 +147,17 @@ def generate_sql(question: str, semantic_context: str, model: str = None, system
         "sql": parsed.get("sql", "").strip(),
         "needs_clarification": parsed.get("needs_clarification", False),
         "clarification_question": parsed.get("clarification_question", ""),
-        "input_tokens": getattr(usage, "prompt_tokens", 0),
-        "output_tokens": getattr(usage, "completion_tokens", 0),
-        "model": model,
+        "input_tokens": usage.get("prompt_tokens", usage.get("input_tokens", 0)),
+        "output_tokens": usage.get("completion_tokens", usage.get("output_tokens", 0)),
+        "model": response.get("model") or model,
+        "provider": response.get("provider"),
     }
 
 
-def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None) -> str:
+def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None) -> str:
     """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer."""
     if rows and len(rows) <= 8 and len(columns) <= 4:
         return format_result_for_chat(question, columns, rows)
-
-    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-    model = model or settings.GROQ_MODEL
 
     preview = rows[:15]  # keep the prompt small
     prompt = f"""Question: {question}
@@ -177,14 +168,15 @@ Write a short (1-2 sentence) plain-language summary of what this result shows.
 Do not repeat the raw table. No SQL, no markdown."""
 
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = generate_completion(
             messages=[{"role": "user", "content": prompt}],
+            provider=provider,
+            model=model,
             temperature=0.3,
             max_tokens=120,
         )
-        return response.choices[0].message.content.strip()
-    except Exception:
+        return response["content"].strip()
+    except LLMProviderError:
         # Non-fatal: the query already succeeded and the raw results are still
         # returned to the user, so a summary failure shouldn't fail the whole request.
         return f"{len(rows)} row(s) returned."

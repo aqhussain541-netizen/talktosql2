@@ -1,6 +1,6 @@
 import json
-from groq import Groq
 from app.config import settings
+from app.llm_provider import generate_completion, LLMProviderError
 
 GENERATOR_SYSTEM_PROMPT = """You are a database business-glossary assistant. You are given a database
 schema (table names, column names, types, and known foreign keys). Your job is to find columns whose
@@ -45,7 +45,7 @@ Rules:
 """
 
 
-def suggest_term_from_unresolved_question(question: str, schema: dict, model: str = None) -> dict | None:
+def suggest_term_from_unresolved_question(question: str, schema: dict, model: str = None, provider: str = None) -> dict | None:
     """
     Closes the loop on the most common real-world glossary gap: a question uses
     a business verb/concept ("purchase", "revenue") that never literally appears
@@ -59,31 +59,26 @@ def suggest_term_from_unresolved_question(question: str, schema: dict, model: st
     couldn't confidently propose one (or the API call fails) — caller should
     treat None as "nothing to suggest," not an error.
     """
-    if not settings.GROQ_API_KEY:
-        return None
-
     lines = []
     for table, meta in schema.items():
         col_str = ", ".join(c["name"] for c in meta.get("columns", []))
         lines.append(f"TABLE {table} ({col_str})")
     schema_text = "\n".join(lines)
 
-    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-    model = model or settings.GROQ_MODEL
-
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = generate_completion(
             messages=[
                 {"role": "system", "content": CLARIFICATION_RESOLVER_PROMPT},
                 {"role": "user", "content": f"DATABASE SCHEMA:\n{schema_text}\n\nUNRESOLVED QUESTION:\n{question}"},
             ],
+            provider=provider,
+            model=model,
             temperature=0,
             max_tokens=300,
             response_format={"type": "json_object"},
         )
-        parsed = json.loads(response.choices[0].message.content)
-    except Exception:
+        parsed = json.loads(response["content"])
+    except (LLMProviderError, json.JSONDecodeError):
         return None  # best-effort — a failure here should never break the chat response itself
 
     if not parsed.get("suggested"):
@@ -106,19 +101,13 @@ def suggest_term_from_unresolved_question(question: str, schema: dict, model: st
     }
 
 
-def generate_glossary_suggestions(schema: dict, model: str = None, max_tables: int = 40) -> list[dict]:
+def generate_glossary_suggestions(schema: dict, model: str = None, provider: str = None, max_tables: int = 40) -> list[dict]:
     """
     Calls the LLM once against the schema to propose business-glossary candidates.
     Returns a list of dicts shaped like BusinessGlossaryTerm fields (minus id/connection_id/status) —
     the caller is responsible for deduping against existing terms and inserting with status="suggested".
     Never auto-confirms anything — that stays a human decision (see main.py review endpoint).
     """
-    if not settings.GROQ_API_KEY:
-        raise GlossaryGenerationError(
-            "GROQ_API_KEY is not set in the backend's .env file. "
-            "Get a free key at https://console.groq.com/keys and add it, then restart the server."
-        )
-
     # Keep the prompt bounded on very wide schemas — same spirit as schema-linking
     # for the main query flow, just simpler (first N tables) since this runs once
     # per connection, not per question.
@@ -132,22 +121,20 @@ def generate_glossary_suggestions(schema: dict, model: str = None, max_tables: i
             lines.append(f"  FK: {table}.{fk['column']} -> {fk['references']}")
     schema_text = "\n".join(lines)
 
-    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-    model = model or settings.GROQ_MODEL
-
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = generate_completion(
             messages=[
                 {"role": "system", "content": GENERATOR_SYSTEM_PROMPT},
                 {"role": "user", "content": f"DATABASE SCHEMA:\n{schema_text}"},
             ],
+            provider=provider,
+            model=model,
             temperature=0,
             max_tokens=1500,
             response_format={"type": "json_object"},
         )
-        raw = response.choices[0].message.content
-    except Exception as e:
+        raw = response["content"]
+    except LLMProviderError as e:
         raise GlossaryGenerationError(f"LLM call failed: {e}")
 
     try:

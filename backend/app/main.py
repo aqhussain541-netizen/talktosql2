@@ -60,6 +60,7 @@ from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
 from app.input_sanitizer import validate_identifier, sanitize_free_text
 from app import sso
 from app.sso_code_store import sso_code_store
+from app.llm_provider import resolve_provider_and_model
 
 try:
     # python3-saml (and its native xmlsec dependency) is only needed for SAML
@@ -1854,8 +1855,9 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
     # 3. Ask the LLM for SQL (or a clarifying question)
     active_prompt = get_active_sql_prompt(db)
+    provider_name, resolved_model = resolve_provider_and_model(payload.model)
     try:
-        generation = generate_sql(payload.question, semantic_context, model=payload.model, system_prompt=active_prompt)
+        generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt)
     except LLMGenerationError as e:
         log.status = "error"
         log.error_message = str(e)
@@ -2018,7 +2020,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
             raise HTTPException(403, f"Access denied by the database: {e}")
 
         try:
-            repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=payload.model)
+            repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name)
         except SqlRepairError:
             repair_result = {"repaired": False, "sql": ""}
 
@@ -2046,7 +2048,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
     # 7. Summarize + cache + log
     if conn.send_result_rows_to_llm:
-        summary = summarize_result(payload.question, result["columns"], result["rows"], model=payload.model)
+        summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name)
     else:
         # Privacy control (models.py:Connection.send_result_rows_to_llm, see
         # PRIVACY.md) — this connection has opted out of sending result rows to

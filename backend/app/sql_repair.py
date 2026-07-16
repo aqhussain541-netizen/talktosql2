@@ -1,6 +1,6 @@
 import json
-from groq import Groq
 from app.config import settings
+from app.llm_provider import generate_completion, LLMProviderError
 
 REPAIR_SYSTEM_PROMPT = """You are a SQL repair assistant. You are given a SQL SELECT statement that failed
 to execute against the real database, the exact database error message, and the schema. Fix the SQL so it
@@ -21,7 +21,7 @@ class SqlRepairError(Exception):
     pass
 
 
-def repair_sql(question: str, failed_sql: str, error_message: str, semantic_context: str, model: str = None) -> dict:
+def repair_sql(question: str, failed_sql: str, error_message: str, semantic_context: str, model: str = None, provider: str = None) -> dict:
     """
     Attempts ONE repair pass when a validated, security-approved SQL statement
     still fails at actual execution against the customer's DB (e.g. "no such
@@ -40,12 +40,6 @@ def repair_sql(question: str, failed_sql: str, error_message: str, semantic_cont
 
     Returns: {"repaired": bool, "sql": str, "reason": str}
     """
-    if not settings.GROQ_API_KEY:
-        raise SqlRepairError("GROQ_API_KEY is not set — cannot attempt SQL repair.")
-
-    client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-    model = model or settings.GROQ_MODEL
-
     user_prompt = f"""{semantic_context}
 
 ORIGINAL QUESTION:
@@ -59,18 +53,19 @@ DATABASE ERROR:
 """
 
     try:
-        response = client.chat.completions.create(
-            model=model,
+        response = generate_completion(
             messages=[
                 {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
+            provider=provider,
+            model=model,
             temperature=0,
             max_tokens=settings.MAX_SQL_GEN_TOKENS,
             response_format={"type": "json_object"},
         )
-        raw = response.choices[0].message.content
-    except Exception as e:
+        raw = response["content"]
+    except LLMProviderError as e:
         raise SqlRepairError(f"LLM call failed during repair: {e}")
 
     try:

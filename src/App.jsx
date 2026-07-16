@@ -35,13 +35,13 @@ function useIsMobile(breakpoint = 768) {
   return isMobile;
 }
 
-// The picker still lists these; only "Groq" models are actually callable by the
-// backend today (GROQ_MODEL in .env). Others are shown so the roadmap stays
-// visible, but selecting them currently falls back to the configured Groq model.
 const models = [
-  { id: "llama-3.3-70b-versatile", name: "Llama 3.3 70B", provider: "Groq", cost: "$" },
-  { id: "gpt-4o", name: "GPT-4o", provider: "OpenAI (soon)", cost: "$$$" },
-  { id: "claude-sonnet", name: "Claude Sonnet", provider: "Anthropic (soon)", cost: "$$" },
+  { id: "grok", name: "Grok", provider: "Grok", providerKey: "grok", cost: "$" },
+  { id: "openai", name: "OpenAI", provider: "OpenAI", providerKey: "openai", cost: "$$" },
+  { id: "claude", name: "Claude", provider: "Claude", providerKey: "claude", cost: "$$" },
+  { id: "gemini", name: "Gemini", provider: "Gemini", providerKey: "gemini", cost: "$$" },
+  { id: "openrouter", name: "OpenRouter", provider: "OpenRouter", providerKey: "openrouter", cost: "$$" },
+  { id: "groq", name: "Groq", provider: "Groq", providerKey: "groq", cost: "$" },
 ];
 
 // Used whenever the backend doesn't return an LLM-generated `summary` — either
@@ -499,22 +499,19 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
         </div>
         {menuOpen && (
           <div style={{ position: "absolute", top: 38, right: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, width: 220, zIndex: 10, overflow: "hidden" }}>
-            {models.map((m) => {
-              const disabled = m.provider !== "Groq";
-              return (
-                <div
-                  key={m.id}
-                  onClick={() => { if (!disabled) { setModel(m); setMenuOpen(false); } }}
-                  style={{ padding: "9px 12px", fontSize: 12.5, cursor: disabled ? "not-allowed" : "pointer", borderBottom: `1px solid ${palette.border}`, display: "flex", justifyContent: "space-between", opacity: disabled ? 0.45 : 1 }}
-                >
-                  <div>
-                    <div style={{ color: palette.textPrimary }}>{m.name}</div>
-                    <div style={{ color: palette.textSecondary, fontSize: 10.5 }}>{m.provider}</div>
-                  </div>
-                <span style={{ color: palette.amber, fontSize: 11 }}>{disabled ? "soon" : m.cost}</span>
+            {models.map((m) => (
+              <div
+                key={m.id}
+                onClick={() => { setModel(m); setMenuOpen(false); }}
+                style={{ padding: "9px 12px", fontSize: 12.5, cursor: "pointer", borderBottom: `1px solid ${palette.border}`, display: "flex", justifyContent: "space-between" }}
+              >
+                <div>
+                  <div style={{ color: palette.textPrimary }}>{m.name}</div>
+                  <div style={{ color: palette.textSecondary, fontSize: 10.5 }}>{m.provider}</div>
+                </div>
+                <span style={{ color: palette.amber, fontSize: 11 }}>{m.cost}</span>
               </div>
-              );
-            })}
+            ))}
           </div>
         )}
       </div>
@@ -869,6 +866,7 @@ function LoginScreen({ onAuthed, notice }) {
   const [form, setForm] = useState({ name: "", email: "", password: "" });
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [validationError, setValidationError] = useState(null);
   const [ssoEnabled, setSsoEnabled] = useState(false);
   const [samlEnabled, setSamlEnabled] = useState(false);
 
@@ -878,18 +876,25 @@ function LoginScreen({ onAuthed, notice }) {
 
   const submit = async (e) => {
     e.preventDefault();
+    const email = form.email.trim();
+    const password = form.password;
+    const nextError = !email ? "Please enter your email." : !password ? "Please enter your password." : null;
+    setValidationError(nextError);
+    setError(nextError);
+    if (nextError) return;
+
     setError(null);
     setLoading(true);
     try {
       const res = mode === "login"
-        ? await api.login({ email: form.email, password: form.password })
+        ? await api.login({ email, password })
         // "admin" is only ever actually granted by the backend to the very
         // first account created on a fresh deployment (see main.py:signup) —
         // every signup after that is forced to "user" regardless of this
         // value. Requesting it here is what lets a brand-new deployment's
         // first admin be bootstrapped through the product UI at all, instead
         // of requiring a raw API call or promote_admin.py.
-        : await api.signup({ name: form.name, email: form.email, password: form.password, group: "admin" });
+        : await api.signup({ name: form.name, email, password, group: "admin" });
       setToken(res.token);
       setStoredUser(res.user);
       onAuthed(res.user);
@@ -897,6 +902,7 @@ function LoginScreen({ onAuthed, notice }) {
       setError(err.message);
     } finally {
       setLoading(false);
+      setValidationError(null);
     }
   };
 
@@ -935,13 +941,19 @@ function LoginScreen({ onAuthed, notice }) {
 
         {error && <div data-testid="login-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 10 }}>{error}</div>}
 
+        <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
         <button
           data-testid="auth-submit"
           type="submit"
           disabled={loading}
-          style={{ width: "100%", background: palette.amber, color: "#0F1419", border: "none", borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer", marginBottom: 10 }}
+          style={{ width: "100%", background: palette.amber, color: "#0F1419", border: "none", borderRadius: 6, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: loading ? "wait" : "pointer", marginBottom: 10, opacity: loading ? 0.85 : 1 }}
         >
-          {loading ? "..." : mode === "login" ? "Log in" : "Sign up"}
+          {loading ? (
+            <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
+              <Loader2 size={14} className="spin" style={{ animation: "spin 1s linear infinite" }} />
+              Signing in...
+            </span>
+          ) : mode === "login" ? "Log in" : "Sign up"}
         </button>
 
         {(ssoEnabled || samlEnabled) && (
@@ -2325,7 +2337,7 @@ export default function App() {
         connection_id: activeConnectionId,
         session_id: sessionId,
         question,
-        model: model.provider === "Groq" ? model.id : undefined,
+        model: model.providerKey,
       });
 
       if (res.needs_clarification) {
