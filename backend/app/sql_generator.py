@@ -1,18 +1,23 @@
 import json
+import re
 from app.config import settings
 from app.llm_provider import generate_completion, LLMProviderError
 from app.prompt_builder import build_messages
 
 
 def _detect_language(question: str) -> str:
-    lowered = question.lower()
-    roman_hinglish_markers = [
+    # Whole-word matching only — plain substring containment (the previous
+    # approach) false-positives constantly, e.g. "employee" contains "ye" and
+    # "market" contains "ka", wrongly flagging ordinary English as Hinglish.
+    words = set(re.findall(r"[a-z]+", question.lower()))
+    roman_hinglish_markers = {
         "dikhao", "batao", "kya", "hai", "ka", "ki", "se", "mein", "wala", "waly",
-        "yeh", "ye", "kaise", "kya", "kyun", "hoga", "ho", "ga", "gaya", "gai",
+        "yeh", "ye", "kaise", "kyun", "hoga", "ho", "ga", "gaya", "gai",
         "sab", "apna", "ap", "ham", "hum", "mujhe", "tum", "aap", "main", "aur",
         "dekh", "chahte", "chahiye", "kar", "karna", "karoge", "karo", "lat", "laga"
-    ]
-    if any(marker in lowered for marker in roman_hinglish_markers):
+    }
+    lowered = question.lower()
+    if words & roman_hinglish_markers:
         return "hinglish"
     if any(char in lowered for char in ["ا", "ب", "ت", "ث", "ج", "ح", "خ", "د", "ذ", "ر", "ز", "س", "ش", "ص", "ض", "ط", "ظ", "ع", "غ", "ف", "ق", "ك", "ل", "م", "ن", "ه", "و", "ي"]):
         return "urdu"
@@ -32,23 +37,30 @@ def _format_intro(question: str, row_count: int) -> str:
     return f"Here is the result ({row_count} entry):"
 
 
+def _no_rows_message(question: str) -> str:
+    if _detect_language(question) == "hinglish":
+        return "Koi result nahi mila."
+    if _detect_language(question) == "urdu":
+        return "کوئی نتیجہ نہیں ملا۔"
+    if _detect_language(question) == "arabic":
+        return "لا توجد نتائج."
+    return "No rows found."
+
+
 def format_result_for_chat(question: str, columns: list[str], rows: list[list]) -> str:
     """Return a concrete, row-based answer for small result sets.
 
-    This is used by the chat/WhatsApp bridge for questions like "show salary
-    details" where the user wants the actual values, not a generic summary.
-    If the result is tiny and the row values are simple, we return a compact
-    row-based answer directly from the fetched rows, using the same language
-    family as the user's question when possible.
+    This is used by the WhatsApp bridge (plain text, no table UI available)
+    for questions like "show salary details" where the user wants the actual
+    values, not a generic summary. If the result is tiny and the row values
+    are simple, we return a compact row-based answer directly from the
+    fetched rows, using the same language family as the user's question when
+    possible. NOT used for the web app — the web UI already renders rows as
+    a table, so repeating them as text there would just be noise (see
+    summarize_result's `channel` param).
     """
     if not rows:
-        if _detect_language(question) == "hinglish":
-            return "Koi result nahi mila."
-        if _detect_language(question) == "urdu":
-            return "کوئی نتیجہ نہیں ملا۔"
-        if _detect_language(question) == "arabic":
-            return "لا توجد نتائج."
-        return "No rows found."
+        return _no_rows_message(question)
 
     if len(rows) > 8:
         return f"{len(rows)} row(s) returned."
@@ -78,6 +90,17 @@ Rules:
   names as options (e.g. "Purchase amount ya sales amount, kaunsa chahiye?").
 - Only ask for clarification when there is genuine ambiguity in the SCHEMA match —
   do not ask generic questions the schema already answers.
+- Never invent a filter as a fallback when a term in the question has NO real
+  match anywhere in the schema (no table, no column, no obvious synonym). In
+  particular, do not filter an identity/label column (like a "name" column)
+  by a literal word from the question just because both are strings — that
+  silently returns zero rows and looks like a bug, not "no data". A role, job
+  title, category, or attribute word (e.g. "teacher", "manager") is not the
+  same thing as a proper name, even though both are text. If nothing in the
+  schema plausibly represents that concept, set "needs_clarification": true
+  and say so explicitly (e.g. "Is database mein 'teacher' jaisa koi column ya
+  role nahi mila — kya aapka matlab kisi employee ka naam hai, ya koi aur
+  cheez?"), rather than guessing a WHERE clause that can't possibly match.
 - The question may contain spelling mistakes, mixed Hindi/English (Hinglish), or
   informal phrasing. Interpret intent charitably, but if you cannot confidently
   map it to real tables/columns even after allowing for typos, ask for clarification
@@ -86,6 +109,15 @@ Rules:
   other than SELECT.
 - Only reference tables/columns that appear in the provided schema. Never invent columns.
 - Prefer explicit column lists over SELECT *.
+- When the question asks for a single attribute of a specific named/identified
+  entity (e.g. "show X's salary", "Ali ki salary dikhao"), ALWAYS include the
+  entity's identifying column(s) (e.g. name, id, or whichever column the user
+  filtered/searched by) in the SELECT list alongside the requested attribute —
+  never return just the bare requested value with no label. For example, for
+  "teacher ki salary dikhao" write `SELECT name, salary FROM teachers WHERE ...`,
+  not `SELECT salary FROM teachers WHERE ...`. This applies regardless of the
+  schema's actual table/column names — always include enough columns for the
+  result to be self-explanatory on its own, without needing the question text.
 - Do not include comments or markdown fences in the "sql" value — plain SQL text only.
 - Do not attempt to filter by "the current user" yourself — row-level access
   restrictions are enforced automatically outside of your SQL, so write the query
@@ -154,9 +186,18 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
     }
 
 
-def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None) -> str:
-    """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer."""
-    if rows and len(rows) <= 8 and len(columns) <= 4:
+def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None, channel: str = "web") -> str:
+    """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer.
+
+    `channel` distinguishes the two callers: "whatsapp" (plain text is the
+    only UI, so small results get the full row-by-row dump from
+    format_result_for_chat) vs "web" (the table already shows every row, so
+    the summary here should stay a short sentence, never repeat the rows).
+    """
+    if not rows:
+        return _no_rows_message(question)
+
+    if channel == "whatsapp" and len(rows) <= 8 and len(columns) <= 4:
         return format_result_for_chat(question, columns, rows)
 
     preview = rows[:15]  # keep the prompt small

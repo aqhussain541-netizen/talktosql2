@@ -509,6 +509,10 @@ class ChatQueryIn(BaseModel):
     # / cost-abuse payload — also protects the LLM call's own token budget.
     question: str = Field(min_length=1, max_length=2000)
     model: str | None = None
+    # "web" (default) gets a short summary sentence — the table already shows
+    # every row. "whatsapp" (set internally by whatsapp_webhook) gets the
+    # verbose row-by-row dump instead, since plain text is its only UI.
+    channel: str = "web"
 
     @field_validator("question")
     @classmethod
@@ -535,7 +539,10 @@ def _transcribe_whatsapp_audio(media_url: str) -> str:
         import httpx
         from groq import Groq
 
-        response = httpx.get(media_url, timeout=10)
+        # Twilio media URLs are auth-protected — a plain unauthenticated GET
+        # gets a 401, not the audio bytes.
+        auth = (settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN) if settings.TWILIO_ACCOUNT_SID else None
+        response = httpx.get(media_url, timeout=10, auth=auth)
         response.raise_for_status()
         client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
         audio_file = ("voice.ogg", response.content, {"Content-Type": "audio/ogg"})
@@ -623,7 +630,7 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(session)
 
-    payload = ChatQueryIn(connection_id=connection.id, session_id=session.id, question=message_body)
+    payload = ChatQueryIn(connection_id=connection.id, session_id=session.id, question=message_body, channel="whatsapp")
 
     try:
         response = chat_query(payload=payload, current_user=bridge_user, db=db)
@@ -2048,7 +2055,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
     # 7. Summarize + cache + log
     if conn.send_result_rows_to_llm:
-        summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name)
+        summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel)
     else:
         # Privacy control (models.py:Connection.send_result_rows_to_llm, see
         # PRIVACY.md) — this connection has opted out of sending result rows to
