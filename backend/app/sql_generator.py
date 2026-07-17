@@ -118,6 +118,15 @@ Rules:
   not `SELECT salary FROM teachers WHERE ...`. This applies regardless of the
   schema's actual table/column names — always include enough columns for the
   result to be self-explanatory on its own, without needing the question text.
+- The same rule applies to ranking/superlative questions — "highest/lowest/
+  top/most/least/biggest/smallest X" (e.g. "highest salary teacher",
+  "sabse zyada salary wala employee"). These identify ONE specific record
+  (via ORDER BY ... LIMIT 1, or MAX()/MIN() in a subquery), and the answer
+  must say WHO/WHAT that record is, not just the bare number. Always include
+  the identifying column(s) alongside the measure — e.g.
+  `SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1`, never
+  `SELECT MAX(salary) FROM employees`. Apply this consistently every time
+  this pattern appears, regardless of how the entities/columns are named.
 - Do not include comments or markdown fences in the "sql" value — plain SQL text only.
 - Do not attempt to filter by "the current user" yourself — row-level access
   restrictions are enforced automatically outside of your SQL, so write the query
