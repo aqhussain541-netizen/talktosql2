@@ -2,7 +2,7 @@
 Admin-controlled voice-input toggle: /auth/config exposes voice_input_enabled
 (default true), and PATCH /settings/voice (admin-only) flips it.
 """
-import random
+from conftest import create_test_user
 
 
 def _auth(token):
@@ -26,7 +26,5 @@ def test_admin_can_disable_and_enable_voice(client, admin_token):
 
 
 def test_voice_toggle_is_admin_only(client):
-    email = f"v_{random.randint(1000000,9999999)}@test.com"
-    client.post("/auth/signup", json={"email": email, "name": "V", "password": "testpass123"})
-    tok = client.post("/auth/login", json={"email": email, "password": "testpass123"}).json()["token"]
+    _, tok, _ = create_test_user(name="V")
     assert client.patch("/settings/voice", json={"enabled": False}, headers=_auth(tok)).status_code == 403

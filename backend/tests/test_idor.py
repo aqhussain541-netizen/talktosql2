@@ -6,32 +6,48 @@ TestClient, not mocks — these are the actual authorization checks in main.py.
 """
 import random
 
-
-def _unique_email():
-    return f"idor_{random.randint(1000000, 9999999)}@test.com"
+from conftest import create_test_user
 
 
 def _signup_and_login(client):
-    # Seed one throwaway signup first so THIS user is never the very-first-user
-    # bootstrap admin (see test_auth_security.py) — these tests specifically
-    # need a plain "user" group account.
-    client.post("/auth/signup", json={"email": _unique_email(), "name": "Seed", "password": "pass12345"})
-    email = _unique_email()
-    r = client.post("/auth/signup", json={"email": email, "name": "IDOR Test", "password": "pass12345"})
-    assert r.status_code == 200, r.text
-    assert r.json()["user"]["group"] == "user"
-    return r.json()["token"]
+    """Creates a plain "user" group account (not org_admin/super_admin — these
+    tests specifically need a regular, non-admin account)."""
+    _, token, _ = create_test_user(name="IDOR Test")
+    return token
 
 
 def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
+def _create_connection(organization_id=None):
+    """A hardcoded connection_id=1 is fragile/order-dependent across the
+    whole test session (it may not exist, or may belong to a different org,
+    depending on what ran earlier) — create a real, unrestricted connection
+    directly instead, scoped to match the test users' org (None, same as
+    create_test_user's default)."""
+    from app.models import SessionLocal, Connection
+    db = SessionLocal()
+    try:
+        conn = Connection(
+            name=f"idor_test_{random.randint(1000000, 9999999)}", db_type="sqlite",
+            database="idor_test.db", username="", encrypted_password="",
+            status="connected", organization_id=organization_id,
+        )
+        db.add(conn)
+        db.commit()
+        db.refresh(conn)
+        return conn.id
+    finally:
+        db.close()
+
+
 def test_user_cannot_read_another_users_chat_history(client):
     token_a = _signup_and_login(client)
     token_b = _signup_and_login(client)
+    conn_id = _create_connection()
 
-    r = client.post("/chat/sessions?connection_id=1", headers=_auth(token_a))
+    r = client.post(f"/chat/sessions?connection_id={conn_id}", headers=_auth(token_a))
     assert r.status_code == 200, r.text
     session_id = r.json()["id"]
 
@@ -43,24 +59,26 @@ def test_user_cannot_read_another_users_chat_history(client):
 def test_user_cannot_delete_another_users_chat_session(client):
     token_a = _signup_and_login(client)
     token_b = _signup_and_login(client)
+    conn_id = _create_connection()
 
-    r = client.post("/chat/sessions?connection_id=1", headers=_auth(token_a))
+    r = client.post(f"/chat/sessions?connection_id={conn_id}", headers=_auth(token_a))
     session_id = r.json()["id"]
 
     r = client.delete(f"/chat/sessions/{session_id}", headers=_auth(token_b))
     assert r.status_code == 404
 
     # Confirm it's still there for the actual owner
-    r = client.get("/chat/sessions?connection_id=1", headers=_auth(token_a))
+    r = client.get(f"/chat/sessions?connection_id={conn_id}", headers=_auth(token_a))
     assert any(s["id"] == session_id for s in r.json())
 
 
 def test_user_cannot_list_another_users_sessions(client):
     token_a = _signup_and_login(client)
     token_b = _signup_and_login(client)
+    conn_id = _create_connection()
 
-    client.post("/chat/sessions?connection_id=2", headers=_auth(token_a))
-    r = client.get("/chat/sessions?connection_id=2", headers=_auth(token_b))
+    client.post(f"/chat/sessions?connection_id={conn_id}", headers=_auth(token_a))
+    r = client.get(f"/chat/sessions?connection_id={conn_id}", headers=_auth(token_b))
     assert r.status_code == 200
     assert r.json() == []  # B sees none of A's sessions
 

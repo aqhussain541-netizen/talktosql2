@@ -99,14 +99,28 @@ def execute_query(engine: Engine, sql: str, timeout_seconds: int = None) -> dict
     # timeout_seconds or a misconfigured setting push the wall-clock cutoff past it.
     hard_cap = min(max(timeout_seconds, settings.QUERY_HARD_TIMEOUT_SECONDS), 30)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(_run_query, engine, sql, timeout_seconds)
-        try:
-            return future.result(timeout=hard_cap)
-        except concurrent.futures.TimeoutError:
-            raise QueryTimeoutError(
-                f"Query timed out after {hard_cap}s. It may still be running on the "
-                f"database server — narrow the question (add filters/date range) and try again."
-            )
-        except Exception as e:
-            raise QueryExecutionError(str(e))
+    # Deliberately NOT a `with ThreadPoolExecutor() as pool:` block — the
+    # context manager's __exit__ calls shutdown(wait=True), which blocks
+    # until the worker thread actually finishes even after we've already
+    # given up on it below. That silently defeated this entire timeout for
+    # any dialect relying on the wall-clock fallback (SQLite, MSSQL): the
+    # caller would still block for the query's real duration, not hard_cap.
+    # shutdown(wait=False) lets this function return on time while the
+    # abandoned thread finishes (or the DB eventually kills it) in the
+    # background — same "can't guarantee DB-side resources are freed"
+    # limitation already documented above, now actually bounded API-side.
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_run_query, engine, sql, timeout_seconds)
+    try:
+        result = future.result(timeout=hard_cap)
+        pool.shutdown(wait=False)
+        return result
+    except concurrent.futures.TimeoutError:
+        pool.shutdown(wait=False)
+        raise QueryTimeoutError(
+            f"Query timed out after {hard_cap}s. It may still be running on the "
+            f"database server — narrow the question (add filters/date range) and try again."
+        )
+    except Exception as e:
+        pool.shutdown(wait=False)
+        raise QueryExecutionError(str(e))

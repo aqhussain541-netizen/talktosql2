@@ -56,6 +56,7 @@ export const api = {
   signup: (data) => request("/auth/signup", { method: "POST", body: JSON.stringify(data) }),
   login: (data) => request("/auth/login", { method: "POST", body: JSON.stringify(data) }),
   me: () => request("/auth/me"),
+  changePassword: (data) => request("/auth/change-password", { method: "POST", body: JSON.stringify(data) }),
   getAuthConfig: () => request("/auth/config"),
   updateVoiceSetting: (enabled) => request("/settings/voice", { method: "PATCH", body: JSON.stringify({ enabled }) }),
   exchangeSsoCode: (code) => request("/auth/sso/exchange", { method: "POST", body: JSON.stringify({ code }) }),
@@ -85,6 +86,9 @@ export const api = {
   listUsers: () => request("/users"),
   updateUserGroup: (userId, group) =>
     request(`/users/${userId}/group`, { method: "PATCH", body: JSON.stringify({ group }) }),
+  updateUserRole: (userId, role) =>
+    request(`/users/${userId}/role`, { method: "PATCH", body: JSON.stringify({ role }) }),
+  createUser: (data) => request("/users", { method: "POST", body: JSON.stringify(data) }),
   listIdentityMaps: (connectionId) => request(`/identity-map/${connectionId}`),
   addIdentityMap: (data) => request("/identity-map", { method: "POST", body: JSON.stringify(data) }),
   updateIdentityMap: (id, data) => request(`/identity-map/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
@@ -155,4 +159,11 @@ export const api = {
   profileSchema: (connectionId, includeSampleValues) =>
     request(`/connections/${connectionId}/profile-schema`, { method: "POST", body: JSON.stringify({ include_sample_values: includeSampleValues }) }),
   getSchemaProfile: (connectionId) => request(`/connections/${connectionId}/schema-profile`),
+
+  // Organizations (super_admin only) — multi-tenant company management
+  listOrganizations: () => request("/organizations"),
+  createOrganization: (data) => request("/organizations", { method: "POST", body: JSON.stringify(data) }),
+  updateOrganization: (id, data) => request(`/organizations/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  createOrgAdmin: (orgId, data) => request(`/organizations/${orgId}/admin`, { method: "POST", body: JSON.stringify(data) }),
+  deleteOrganization: (id) => request(`/organizations/${id}`, { method: "DELETE" }),
 };

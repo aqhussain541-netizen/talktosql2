@@ -11,13 +11,43 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
 
 
+class Organization(Base):
+    """
+    A paying customer company. Introduced for multi-tenancy: each org's users,
+    connections, and everything hanging off those (access rules, glossary,
+    chat history, etc. — via connection_id/user_id FK chains) is invisible to
+    every other org. See app/org_scope.py for the enforcement helpers.
+    """
+    __tablename__ = "organizations"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    slug = Column(String, unique=True, nullable=False)
+    is_active = Column(Boolean, default=True)
+    # Reserved for future billing/plan enforcement — nullable = unlimited/unset.
+    plan = Column(String, nullable=True)
+    max_users = Column(Integer, nullable=True)
+    max_connections = Column(Integer, nullable=True)
+    # This org's dedicated Twilio WhatsApp number (E.164, e.g. "+14155238886")
+    # — each paying company gets its own number, used to route an inbound
+    # /whatsapp webhook POST to the right org via the Twilio "To" field.
+    whatsapp_number = Column(String, nullable=True, unique=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True)
     email = Column(String, unique=True, nullable=False)
     name = Column(String, nullable=False)
     password_hash = Column(String, nullable=False)
-    group = Column(String, default="user")  # "admin" or "user" — drives access rules
+    group = Column(String, default="user")  # access-role label, e.g. "user"/"hr"/"finance" — drives AccessRule/RoleCapability matching, NOT admin tier
+    # Admin tier, separate from `group` (see org_scope.py). nullable=True only
+    # because the self-migrating init_db() can't retrofit NOT NULL onto an
+    # existing table — every code path always writes a real value.
+    role = Column(String, default="member")  # "super_admin" | "org_admin" | "member"
+    # nullable=True for the same reason — existing rows are backfilled to a
+    # "Default Organization" on startup, see _backfill_default_organization().
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
     is_active = Column(Boolean, default=True)  # False = disabled by an admin, blocked at auth time
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     # SSO-provisioned accounts (see app/sso.py). password_hash is still always
@@ -34,6 +64,8 @@ class Connection(Base):
     __tablename__ = "connections"
     id = Column(Integer, primary_key=True)
     owner_id = Column(Integer, ForeignKey("users.id"))
+    # nullable=True for the same ADD-COLUMN-only migration reason as User.organization_id.
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
     name = Column(String, nullable=False)          # friendly name, e.g. "hr_db"
     db_type = Column(String, nullable=False)        # postgresql | mysql | sqlite | mssql
     host = Column(String)
@@ -143,6 +175,16 @@ class AppSetting(Base):
     key = Column(String, primary_key=True)
     value = Column(Text, nullable=False)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
+def org_scoped_key(organization_id: int, base_key: str) -> str:
+    """
+    AppSetting's PK is a plain String `key` — it can't gain a composite
+    (organization_id, key) PK via the ADD-COLUMN-only migration mechanism, so
+    settings that need to be per-org (WhatsApp sender map, voice setting, SQL
+    prompt) are scoped by prefixing the key instead.
+    """
+    return f"org:{organization_id}:{base_key}"
 
 
 class BusinessGlossaryTerm(Base):
@@ -334,9 +376,57 @@ def _run_lightweight_migrations():
             print(f"[MIGRATION] Added column {table.name}.{column.name}")
 
 
+def _backfill_default_organization():
+    """
+    organization_id lands NULL on every pre-existing users/connections row the
+    first time this version runs (ADD COLUMN can't set a real FK default).
+    Idempotently create-or-fetch one "Default Organization" and backfill any
+    NULL row into it, so an already-running single-tenant deployment keeps
+    working unchanged — same "app-level backfill" pattern already used for
+    BusinessGlossaryTerm.status (see _run_lightweight_migrations' docstring).
+    Cheap no-op on every startup after the first.
+    """
+    db = SessionLocal()
+    try:
+        needs_backfill = (
+            db.query(User).filter(User.organization_id.is_(None)).first() is not None
+            or db.query(Connection).filter(Connection.organization_id.is_(None)).first() is not None
+        )
+        if not needs_backfill:
+            return
+
+        default_org = db.query(Organization).filter(Organization.slug == "default").first()
+        if not default_org:
+            default_org = Organization(name="Default Organization", slug="default")
+            db.add(default_org)
+            db.commit()
+            db.refresh(default_org)
+
+        db.query(User).filter(User.organization_id.is_(None)).update(
+            {User.organization_id: default_org.id}, synchronize_session=False
+        )
+        db.query(Connection).filter(Connection.organization_id.is_(None)).update(
+            {Connection.organization_id: default_org.id}, synchronize_session=False
+        )
+        # ADD COLUMN gave every existing row role='member' (the SQL-level
+        # DEFAULT). Anyone who was already group="admin"/"superadmin" under
+        # the old model must NOT be silently demoted to member — promote them
+        # to super_admin so nobody is locked out of admin access by this
+        # migration. New deployments after this version never hit this path
+        # (role is set explicitly at every user-creation call site).
+        db.query(User).filter(
+            User.role == "member", User.group.in_(["admin", "superadmin"])
+        ).update({User.role: "super_admin"}, synchronize_session=False)
+        db.commit()
+        print(f"[MIGRATION] Backfilled organization_id -> {default_org.id} ('{default_org.name}') for existing users/connections")
+    finally:
+        db.close()
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     _run_lightweight_migrations()
+    _backfill_default_organization()
 
 
 def get_db():

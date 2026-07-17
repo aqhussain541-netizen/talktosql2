@@ -13,6 +13,7 @@ from urllib.parse import urlparse, parse_qs
 from app.config import settings
 from app import sso
 from app.sso_code_store import sso_code_store, InMemoryCodeStore
+from conftest import create_test_user
 
 
 def _unique_email():
@@ -41,7 +42,13 @@ def _mock_idp(monkeypatch, *, sub, email, name="Test User"):
 def test_sso_disabled_by_default(client):
     r = client.get("/auth/config")
     assert r.status_code == 200
-    assert r.json() == {"sso_enabled": False, "saml_enabled": False, "voice_input_enabled": True}
+    body = r.json()
+    # signup_available is inherently order-dependent (false once ANY user
+    # exists anywhere in the suite) — checked by its own dedicated tests,
+    # not asserted here.
+    assert body["sso_enabled"] is False
+    assert body["saml_enabled"] is False
+    assert body["voice_input_enabled"] is True
 
 
 def test_sso_login_404_when_disabled(client):
@@ -103,10 +110,10 @@ def test_sso_login_redirects_with_state(client, sso_enabled, monkeypatch):
 
 
 def test_sso_callback_provisions_new_user_as_non_admin(client, sso_enabled, monkeypatch):
-    # Seed one throwaway signup first so the SSO-provisioned user below is
-    # never the very-first-user bootstrap case (see test_auth_security.py) —
-    # this test is specifically about the ordinary (non-first-user) path.
-    client.post("/auth/signup", json={"email": _unique_email(), "name": "Seed", "password": "pass12345"})
+    # Seed one user first so the SSO-provisioned user below is never the
+    # very-first-user bootstrap case (see test_auth_security.py) — this test
+    # is specifically about the ordinary (non-first-user) path.
+    create_test_user()
     email = _unique_email()
     _mock_idp(monkeypatch, sub=f"idp-sub-{email}", email=email)
     state = sso.create_sso_state()
@@ -129,10 +136,7 @@ def test_sso_callback_provisions_new_user_as_non_admin(client, sso_enabled, monk
 
 
 def test_sso_callback_links_existing_account_by_email(client, sso_enabled, monkeypatch):
-    email = _unique_email()
-    signup = client.post("/auth/signup", json={"email": email, "name": "Existing User", "password": "pass12345"})
-    assert signup.status_code == 200
-    existing_user_id = signup.json()["user"]["id"]
+    existing_user_id, _, email = create_test_user(name="Existing User")
 
     _mock_idp(monkeypatch, sub=f"idp-sub-link-{email}", email=email)
     state = sso.create_sso_state()
@@ -145,9 +149,7 @@ def test_sso_callback_links_existing_account_by_email(client, sso_enabled, monke
 
 
 def test_sso_callback_rejects_disabled_account(client, sso_enabled, monkeypatch, admin_token):
-    email = _unique_email()
-    signup = client.post("/auth/signup", json={"email": email, "name": "Disabled User", "password": "pass12345"})
-    user_id = signup.json()["user"]["id"]
+    user_id, _, email = create_test_user(name="Disabled User")
     client.patch(f"/users/{user_id}/status", json={"is_active": False},
                  headers={"Authorization": f"Bearer {admin_token}"})
 

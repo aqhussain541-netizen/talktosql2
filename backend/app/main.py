@@ -25,7 +25,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, org_scoped_key
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -41,8 +41,10 @@ from app.learning_store import get_positive_examples, get_negative_examples, exp
 from app.security import encrypt, mask
 from app.auth import (
     hash_password, verify_password, create_access_token, get_current_user, require_admin,
+    require_org_admin, require_super_admin,
     generate_api_key, hash_api_key,
 )
+from app.org_scope import get_owned_connection, get_owned_user, org_scoped, stamp_organization_id
 from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection
 from app.schema_fetcher import fetch_schema, schema_to_prompt_string
 from app.access_rules import (
@@ -232,26 +234,38 @@ def signup(request: Request, payload: SignupIn, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == payload.email).first():
         raise HTTPException(400, "An account with this email already exists")
 
-    # SECURITY: never trust a self-signup request to grant itself the admin group.
-    # The very first account (no users exist yet) is allowed to become admin so
-    # someone can actually bootstrap the system; every signup after that is forced
-    # to "user" regardless of what the request body says. Promote further admins
-    # via an existing admin/superadmin action, not signup.
+    # Public self-serve signup only ever does one useful thing in the
+    # multi-org model: bootstrapping the very first account (super_admin) on
+    # a brand-new deployment, since org creation — and every org's first
+    # org_admin — is otherwise super_admin-only (see POST /organizations,
+    # POST /organizations/{id}/admin). A signup after that would create an
+    # orphaned account with no organization and essentially no access to
+    # anything, so it's disabled entirely rather than silently producing
+    # useless accounts. Real users are created by their org_admin instead
+    # (POST /users), scoped to the right org from the start.
     is_first_user = db.query(User).count() == 0
-    effective_group = payload.group if (is_first_user and payload.group in {"admin", "superadmin"}) else "user"
+    if not is_first_user:
+        raise HTTPException(
+            403,
+            "Signup is disabled. Ask your organization admin to create your account, "
+            "or log in if you already have one.",
+        )
+    effective_group = payload.group if payload.group in {"admin", "superadmin"} else "admin"
 
     user = User(
         email=payload.email,
         name=payload.name,
         password_hash=hash_password(payload.password),
         group=effective_group,
+        role="super_admin",
+        organization_id=None,
     )
     db.add(user)
     db.commit()
     db.refresh(user)
 
-    token = create_access_token(user.id, user.group)
-    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group}}
+    token = create_access_token(user.id, user.group, user.role, user.organization_id)
+    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "role": user.role, "organization_id": user.organization_id}}
 
 
 @app.post("/auth/login")
@@ -265,13 +279,34 @@ def login(request: Request, payload: LoginIn, db: Session = Depends(get_db)):
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(401, "Incorrect email or password")
 
-    token = create_access_token(user.id, user.group)
-    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group}}
+    token = create_access_token(user.id, user.group, user.role, user.organization_id)
+    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "role": user.role, "organization_id": user.organization_id}}
 
 
 @app.get("/auth/me")
 def me(current_user: User = Depends(get_current_user)):
-    return {"id": current_user.id, "name": current_user.name, "email": current_user.email, "group": current_user.group}
+    return {
+        "id": current_user.id,
+        "name": current_user.name,
+        "email": current_user.email,
+        "group": current_user.group,
+        "role": current_user.role,
+        "organization_id": current_user.organization_id,
+    }
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+@app.post("/auth/change-password")
+def change_password(payload: ChangePasswordIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(401, "Current password is incorrect")
+    current_user.password_hash = hash_password(payload.new_password)
+    db.commit()
+    return {"success": True}
 
 
 @app.get("/auth/config")
@@ -282,11 +317,15 @@ def auth_config(db: Session = Depends(get_db)):
     meaning — existing public API surface); saml_enabled is a separate,
     independently-configurable flag. voice_input_enabled is the admin-controlled
     toggle for the chat's mic / speech-to-text button (cosmetic, safe to expose
-    unauthenticated)."""
+    unauthenticated). signup_available mirrors /auth/signup's own is_first_user
+    gate — lets the frontend hide the "Sign up" link entirely once any
+    account exists, while still allowing a genuinely fresh deployment to
+    bootstrap its first (super_admin) account through the product UI."""
     return {
         "sso_enabled": settings.SSO_ENABLED,
         "saml_enabled": settings.SAML_ENABLED and _SAML_LIBRARY_AVAILABLE,
         "voice_input_enabled": get_voice_enabled(db),
+        "signup_available": db.query(User).count() == 0,
     }
 
 
@@ -321,6 +360,8 @@ def _complete_sso_login(db: Session, *, subject: str, email: Optional[str], name
                 name=name or email,
                 password_hash=hash_password(secrets.token_hex(32)),
                 group="superadmin" if is_first_user else "user",
+                role="super_admin" if is_first_user else "member",
+                organization_id=None,
                 sso_subject=subject,
                 sso_provider=provider_name,
             )
@@ -431,8 +472,8 @@ def sso_exchange(payload: SsoExchangeIn, db: Session = Depends(get_db)):
     user = db.query(User).get(user_id)
     if not user or not user.is_active:
         raise HTTPException(403, "This account is not available.")
-    token = create_access_token(user.id, user.group)
-    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group}}
+    token = create_access_token(user.id, user.group, user.role, user.organization_id)
+    return {"token": token, "user": {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "role": user.role, "organization_id": user.organization_id}}
 
 
 @app.post("/chat/sessions")
@@ -485,6 +526,10 @@ class ConnectionIn(BaseModel):
     password: str = ""
     # Privacy control — see models.py:Connection.send_result_rows_to_llm.
     send_result_rows_to_llm: bool = True
+    # Only honored for a super_admin caller (see org_scope.stamp_organization_id)
+    # — lets the platform owner create a connection directly inside a specific
+    # company's org. Ignored for org_admin/member, who always get their own org.
+    organization_id: int | None = None
 
 
 class ConnectionUpdateIn(BaseModel):
@@ -550,12 +595,13 @@ def _transcribe_whatsapp_audio(media_url: str) -> str:
         from groq import Groq
 
         # Twilio media URLs are auth-protected — a plain unauthenticated GET
-        # gets a 401, not the audio bytes.
+        # gets a 401, not the audio bytes. They also 307-redirect to the
+        # actual CDN content, which httpx does not follow by default.
         auth = (settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN) if settings.TWILIO_ACCOUNT_SID else None
-        response = httpx.get(media_url, timeout=10, auth=auth)
+        response = httpx.get(media_url, timeout=10, auth=auth, follow_redirects=True)
         response.raise_for_status()
         client = Groq(api_key=settings.GROQ_API_KEY, base_url=settings.GROQ_BASE_URL or None)
-        audio_file = ("voice.ogg", response.content, {"Content-Type": "audio/ogg"})
+        audio_file = ("voice.ogg", response.content, "audio/ogg")
         transcription = client.audio.transcriptions.create(
             file=audio_file,
             model="whisper-large-v3",
@@ -630,20 +676,18 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     except ValueError:
         connection_id = None
 
-    if connection_id is not None:
-        connection = db.query(Connection).get(connection_id)
-    else:
-        connection = db.query(Connection).order_by(Connection.id).first()
+    to_number_raw = form.get("To") or form.get("to") or ""
+    connection = _resolve_whatsapp_connection(db, to_number_raw, connection_id)
 
     if not connection:
         reply_text = "Sorry, no database connection is configured for this WhatsApp bridge."
         logger.error(
             "WhatsApp webhook could not find a connection",
-            extra={"event": "whatsapp_missing_connection", "sender": sender},
+            extra={"event": "whatsapp_missing_connection", "sender": sender, "to": to_number_raw},
         )
         return _whatsapp_xml_response(reply_text)
 
-    bridge_user = _resolve_whatsapp_user(db, form, sender)
+    bridge_user = _resolve_whatsapp_user(db, form, sender, connection.organization_id)
 
     session = db.query(ChatSession).filter(
         ChatSession.user_id == bridge_user.id,
@@ -705,8 +749,40 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     return _whatsapp_xml_response(reply_text)
 
 
-def _get_whatsapp_user_mapping(db: Session) -> dict[str, int]:
-    row = db.query(AppSetting).get("whatsapp_user_map")
+def _resolve_whatsapp_connection(db: Session, to_number_raw: str, explicit_connection_id: int | None) -> Optional[Connection]:
+    """
+    Picks which connection an inbound WhatsApp message routes to.
+
+    Each organization gets its own dedicated Twilio number (see
+    Organization.whatsapp_number) — the inbound Twilio "To" field is matched
+    against it to find the right org, then that org's lowest-id connection is
+    used. An explicit connection_id (form/query param) always wins if given.
+    If no organization anywhere has a whatsapp_number configured yet (a
+    single-tenant deployment that hasn't set up per-org routing), falls back
+    to the legacy "lowest-id connection in the whole deployment" behavior.
+    Once any org HAS a number configured, an unmatched "To" number is
+    rejected outright rather than silently falling through to some other
+    org's connection.
+    """
+    if explicit_connection_id is not None:
+        return db.query(Connection).get(explicit_connection_id)
+
+    normalized_to = re.sub(r"(?i)^whatsapp:", "", (to_number_raw or "").strip()).strip()
+    any_routing_configured = db.query(Organization).filter(Organization.whatsapp_number.isnot(None)).first() is not None
+
+    if normalized_to:
+        org = db.query(Organization).filter(Organization.whatsapp_number == normalized_to).first()
+        if org:
+            return db.query(Connection).filter(Connection.organization_id == org.id).order_by(Connection.id).first()
+
+    if any_routing_configured:
+        return None  # a number was expected to match an org and didn't — don't guess
+
+    return db.query(Connection).order_by(Connection.id).first()
+
+
+def _get_whatsapp_user_mapping(db: Session, organization_id: int | None) -> dict[str, int]:
+    row = db.query(AppSetting).get(org_scoped_key(organization_id, "whatsapp_user_map"))
     if not row:
         return {}
     try:
@@ -716,18 +792,19 @@ def _get_whatsapp_user_mapping(db: Session) -> dict[str, int]:
     return {str(k).lower(): int(v) for k, v in payload.items() if str(v).isdigit()}
 
 
-def _set_whatsapp_user_mapping(db: Session, sender: str, user_id: int) -> None:
-    mapping = _get_whatsapp_user_mapping(db)
+def _set_whatsapp_user_mapping(db: Session, organization_id: int | None, sender: str, user_id: int) -> None:
+    mapping = _get_whatsapp_user_mapping(db, organization_id)
     mapping[sender.lower()] = user_id
-    row = db.query(AppSetting).get("whatsapp_user_map")
+    key = org_scoped_key(organization_id, "whatsapp_user_map")
+    row = db.query(AppSetting).get(key)
     value = json.dumps(mapping)
     if row:
         row.value = value
     else:
-        db.add(AppSetting(key="whatsapp_user_map", value=value))
+        db.add(AppSetting(key=key, value=value))
 
 
-def _resolve_whatsapp_user(db: Session, form, sender: str) -> User:
+def _resolve_whatsapp_user(db: Session, form, sender: str, organization_id: int | None) -> User:
     user_id_raw = (form.get("user_id") or form.get("userId") or "").strip()
     if user_id_raw:
         try:
@@ -736,24 +813,33 @@ def _resolve_whatsapp_user(db: Session, form, sender: str) -> User:
             user_id = None
         if user_id is not None:
             user = db.query(User).get(user_id)
-            if user:
-                _set_whatsapp_user_mapping(db, sender, user.id)
+            # Never bridge into a user outside the org this number/connection
+            # resolved to — an explicit user_id can't be used to cross a
+            # tenant boundary.
+            if user and user.organization_id == organization_id:
+                _set_whatsapp_user_mapping(db, organization_id, sender, user.id)
                 return user
 
-    mapping = _get_whatsapp_user_mapping(db)
+    mapping = _get_whatsapp_user_mapping(db, organization_id)
     if sender.lower() in mapping:
         user = db.query(User).get(mapping[sender.lower()])
-        if user:
+        if user and user.organization_id == organization_id:
             return user
 
     bridge_email = f"whatsapp_{re.sub(r'[^a-zA-Z0-9]+', '_', sender.lower()).strip('_') or 'unknown'}@local.invalid"
-    bridge_user = db.query(User).filter(User.email == bridge_email).first()
+    bridge_user = db.query(User).filter(User.email == bridge_email, User.organization_id == organization_id).first()
     if not bridge_user:
         bridge_user = User(
             email=bridge_email,
             name=f"WhatsApp {sender or 'user'}",
             password_hash=hash_password(secrets.token_hex(32)),
-            group="admin",
+            # CRITICAL: this used to be group="admin" — any unknown WhatsApp
+            # sender got auto-provisioned as a full, zero-authentication
+            # admin account. Never grant more than the default unprivileged
+            # role/group here; promote explicitly via the admin panel instead.
+            group="user",
+            role="member",
+            organization_id=organization_id,
         )
         db.add(bridge_user)
         db.commit()
@@ -830,16 +916,24 @@ def _restricted_connection_groups(db: Session) -> dict[int, set[str]]:
 
 
 def user_can_access_connection(db: Session, connection_id: int, user: User) -> bool:
-    """Admins and superadmins see everything. Otherwise a connection is allowed if it has no
-    access rows (unrestricted) or one matching the user's group."""
-    if user.group in {"admin", "superadmin"}:
+    """Org-scoped first: a connection outside the caller's organization is never
+    accessible, regardless of group, except for super_admin. Within their own
+    org, org_admin/super_admin see everything; otherwise a connection is
+    allowed if it has no access rows (unrestricted) or one matching the user's
+    group."""
+    conn = db.query(Connection).get(connection_id)
+    if not conn:
+        return False
+    if user.role != "super_admin" and conn.organization_id != user.organization_id:
+        return False
+    if user.role in {"org_admin", "super_admin"}:
         return True
     grants = [r.group for r in db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).all()]
     return (not grants) or (user.group in grants)
 
 
 @app.post("/connections")
-def create_connection(payload: ConnectionIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+def create_connection(payload: ConnectionIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
     conn = Connection(
         name=payload.name,
         db_type=payload.db_type,
@@ -850,18 +944,19 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
         encrypted_password=encrypt(payload.password),
         status="unknown",
         send_result_rows_to_llm=payload.send_result_rows_to_llm,
+        organization_id=stamp_organization_id(payload.organization_id, current_user),
     )
     db.add(conn)
     db.commit()
     db.refresh(conn)
     return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "status": conn.status,
-             "send_result_rows_to_llm": conn.send_result_rows_to_llm}
+             "send_result_rows_to_llm": conn.send_result_rows_to_llm, "organization_id": conn.organization_id}
 
 
 @app.get("/connections")
 def list_connections(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    conns = db.query(Connection).all()
-    is_admin = current_user.group in {"admin", "superadmin"}
+    conns = org_scoped(db.query(Connection), Connection, current_user).all()
+    is_admin = current_user.role in {"org_admin", "super_admin"}
     restricted = _restricted_connection_groups(db)
     out = []
     for c in conns:
@@ -870,7 +965,7 @@ def list_connections(current_user: User = Depends(get_current_user), db: Session
             continue
         item = {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
                 "database": c.database, "username": c.username, "status": c.status,
-                "send_result_rows_to_llm": c.send_result_rows_to_llm}
+                "send_result_rows_to_llm": c.send_result_rows_to_llm, "organization_id": c.organization_id}
         # Admins also get the allowed-group list so the UI can show/edit it.
         if is_admin:
             item["access_groups"] = sorted(restricted.get(c.id, set()))
@@ -888,9 +983,7 @@ def update_connection_privacy_settings(connection_id: int, payload: ConnectionPr
     """Toggles whether /chat/query sends this connection's result rows to the
     LLM provider for summarization (see models.py:Connection.send_result_rows_to_llm
     and PRIVACY.md). Does not affect SQL generation, which never sends row data."""
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     conn.send_result_rows_to_llm = payload.send_result_rows_to_llm
     db.commit()
     return {"id": conn.id, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
@@ -903,9 +996,7 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
     (glossary, relationships, access rules, chat history) instead of forcing a
     delete + recreate. Only supplied fields change; a blank/omitted password
     keeps the existing one."""
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
 
     if payload.name is not None:
         conn.name = payload.name
@@ -949,9 +1040,7 @@ class ConnectionAccessGroupsIn(BaseModel):
 
 @app.get("/connections/{connection_id}/access-groups")
 def get_connection_access_groups(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     groups = [r.group for r in db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).all()]
     return {"connection_id": connection_id, "groups": sorted(set(groups))}
 
@@ -962,9 +1051,7 @@ def set_connection_access_groups(connection_id: int, payload: ConnectionAccessGr
     """Replace the set of groups allowed to see/use this connection. An empty
     list clears every restriction, making the connection visible to all users
     again (see models.ConnectionAccess)."""
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     # De-dupe + drop blanks, "admin" is implicit (admins always see everything).
     wanted = sorted({g.strip() for g in payload.groups if g.strip() and g.strip() != "admin"})
     db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).delete(synchronize_session=False)
@@ -976,9 +1063,7 @@ def set_connection_access_groups(connection_id: int, payload: ConnectionAccessGr
 
 @app.post("/connections/{connection_id}/test")
 def test_saved_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
 
     ok, message = test_connection(conn.db_type, conn.host, conn.port, conn.database,
                                    conn.username, conn.encrypted_password)
@@ -989,9 +1074,7 @@ def test_saved_connection(connection_id: int, current_user: User = Depends(requi
 
 @app.delete("/connections/{connection_id}")
 def delete_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
 
     # Every row that references this connection must go first. Databases that
     # actually enforce foreign keys (Postgres/MySQL — i.e. a real deployment)
@@ -1029,9 +1112,7 @@ def refresh_schema(connection_id: int, current_user: User = Depends(require_admi
     """Forces a fresh schema fetch, bypassing the Metadata Store's cache — use
     this after altering the customer's DB structure (new table/column added)
     rather than waiting for METADATA_CACHE_TTL_MINUTES to expire on its own."""
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
     schema = metadata_store.get_schema(db, connection_id, engine, force_refresh=True)
     return {"refreshed": True, "table_count": len(schema)}
@@ -1051,9 +1132,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
     explicitly opt in per run to include actual data values (sensitive-looking
     columns are redacted from samples regardless, see schema_profiler.py).
     """
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
     schema = metadata_store.get_schema(db, connection_id, engine)
 
@@ -1087,9 +1166,7 @@ def get_schema_profile(connection_id: int, current_user: User = Depends(require_
 
 @app.get("/connections/{connection_id}/schema")
 def get_schema(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
     return fetch_schema(engine)
 
@@ -1113,9 +1190,7 @@ def analyze_relationships_endpoint(connection_id: int, current_user: User = Depe
     confirmed/rejected rows are left untouched — re-running this after a schema
     change won't wipe out an admin's prior review decisions.
     """
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
     schema = fetch_schema(engine)
     candidates = analyze_relationships(schema)
@@ -1136,6 +1211,7 @@ def analyze_relationships_endpoint(connection_id: int, current_user: User = Depe
 
 @app.get("/connections/{connection_id}/relationships")
 def list_relationships(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     rows = db.query(InferredRelationship).filter(
         InferredRelationship.connection_id == connection_id
     ).order_by(InferredRelationship.status, InferredRelationship.from_table).all()
@@ -1153,6 +1229,7 @@ def review_relationship(relationship_id: int, payload: RelationshipReviewIn, cur
     r = db.query(InferredRelationship).get(relationship_id)
     if not r:
         raise HTTPException(404, "Relationship not found")
+    get_owned_connection(r.connection_id, current_user, db)
     r.status = payload.status
     db.commit()
     return _relationship_out(r)
@@ -1175,9 +1252,7 @@ def generate_table_descriptions_endpoint(connection_id: int, current_user: User 
     generators — everything lands as status="suggested" and is invisible to real
     queries until an admin confirms it.
     """
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
     schema = fetch_schema(engine)
 
@@ -1201,6 +1276,7 @@ def generate_table_descriptions_endpoint(connection_id: int, current_user: User 
 
 @app.get("/connections/{connection_id}/table-descriptions")
 def list_table_descriptions(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     rows = db.query(TableDescription).filter(TableDescription.connection_id == connection_id).order_by(TableDescription.status, TableDescription.table_name).all()
     return [_table_description_out(td) for td in rows]
 
@@ -1217,6 +1293,7 @@ def review_table_description(description_id: int, payload: TableDescriptionRevie
     td = db.query(TableDescription).get(description_id)
     if not td:
         raise HTTPException(404, "Table description not found")
+    get_owned_connection(td.connection_id, current_user, db)
     td.status = payload.status
     if payload.description is not None and payload.description.strip():
         td.description = payload.description.strip()
@@ -1228,6 +1305,7 @@ def review_table_description(description_id: int, payload: TableDescriptionRevie
 
 @app.post("/access-rules")
 def add_access_rule(payload: AccessRuleIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(payload.connection_id, current_user, db)
     rule = AccessRule(**payload.dict())
     db.add(rule)
     db.commit()
@@ -1237,6 +1315,7 @@ def add_access_rule(payload: AccessRuleIn, current_user: User = Depends(require_
 
 @app.get("/access-rules/{connection_id}")
 def list_access_rules(connection_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     rules = db.query(AccessRule).filter(AccessRule.connection_id == connection_id).all()
     return [
         {"id": r.id, "table": r.table_name, "column": r.column_name,
@@ -1250,6 +1329,7 @@ def update_access_rule(rule_id: int, payload: AccessRuleIn, current_user: User =
     rule = db.query(AccessRule).get(rule_id)
     if not rule:
         raise HTTPException(404, "Rule not found")
+    get_owned_connection(rule.connection_id, current_user, db)
     rule.table_name = payload.table_name
     rule.column_name = payload.column_name
     rule.rule_type = payload.rule_type
@@ -1264,6 +1344,7 @@ def delete_access_rule(rule_id: int, current_user: User = Depends(require_admin)
     rule = db.query(AccessRule).get(rule_id)
     if not rule:
         raise HTTPException(404, "Rule not found")
+    get_owned_connection(rule.connection_id, current_user, db)
     db.delete(rule)
     db.commit()
     return {"deleted": True}
@@ -1272,9 +1353,10 @@ def delete_access_rule(rule_id: int, current_user: User = Depends(require_admin)
 # ---------- Users (for admin dropdowns) ----------
 
 @app.get("/users")
-def list_users(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    users = db.query(User).all()
-    return [{"id": u.id, "name": u.name, "email": u.email, "group": u.group, "is_active": u.is_active} for u in users]
+def list_users(current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    users = org_scoped(db.query(User), User, current_user).all()
+    return [{"id": u.id, "name": u.name, "email": u.email, "group": u.group, "role": u.role,
+             "organization_id": u.organization_id, "is_active": u.is_active} for u in users]
 
 
 class UpdateUserGroupIn(BaseModel):
@@ -1282,13 +1364,32 @@ class UpdateUserGroupIn(BaseModel):
 
 
 @app.patch("/users/{user_id}/group")
-def update_user_group(user_id: int, payload: UpdateUserGroupIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    user = db.query(User).get(user_id)
-    if not user:
-        raise HTTPException(404, "User not found")
+def update_user_group(user_id: int, payload: UpdateUserGroupIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    user = get_owned_user(user_id, current_user, db)
     user.group = payload.group.strip()
     db.commit()
     return {"id": user.id, "name": user.name, "email": user.email, "group": user.group}
+
+
+class UpdateUserRoleIn(BaseModel):
+    role: str  # "member" | "org_admin" | "super_admin"
+
+
+@app.patch("/users/{user_id}/role")
+def update_user_role(user_id: int, payload: UpdateUserRoleIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    """org_admin may promote/demote members within their own org between
+    "member" and "org_admin" only — never grant super_admin, and never touch
+    a user outside their org (enforced by get_owned_user). Only super_admin
+    may grant super_admin itself."""
+    new_role = payload.role.strip()
+    if new_role not in {"member", "org_admin", "super_admin"}:
+        raise HTTPException(400, "role must be one of: member, org_admin, super_admin")
+    if new_role == "super_admin" and current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can grant super_admin")
+    user = get_owned_user(user_id, current_user, db)
+    user.role = new_role
+    db.commit()
+    return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
 
 
 class UpdateUserStatusIn(BaseModel):
@@ -1296,18 +1397,175 @@ class UpdateUserStatusIn(BaseModel):
 
 
 @app.patch("/users/{user_id}/status")
-def update_user_status(user_id: int, payload: UpdateUserStatusIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+def update_user_status(user_id: int, payload: UpdateUserStatusIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
     """Disable/re-enable a user account. A disabled user's existing JWTs and API
     keys are rejected immediately at auth time (see auth.get_current_user) —
     no need to wait for token expiry."""
     if user_id == current_user.id and not payload.is_active:
         raise HTTPException(400, "You cannot disable your own account")
-    user = db.query(User).get(user_id)
-    if not user:
-        raise HTTPException(404, "User not found")
+    user = get_owned_user(user_id, current_user, db)
     user.is_active = payload.is_active
     db.commit()
     return {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "is_active": user.is_active}
+
+
+class CreateUserIn(BaseModel):
+    email: str
+    name: str
+    password: str = Field(min_length=8, max_length=128)
+    group: str = "user"
+    role: str = "member"  # org_admin may only set "member" or "org_admin" (never super_admin)
+
+
+@app.post("/users")
+def create_user(payload: CreateUserIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    """org_admin creates an account directly in their own org (temp password,
+    no invite-link flow — see the multi-org retrofit plan's locked-in
+    decisions). super_admin may do the same for any org via organization_id."""
+    if db.query(User).filter(User.email == payload.email).first():
+        raise HTTPException(400, "An account with this email already exists")
+    if payload.role == "super_admin" and current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can grant super_admin")
+    if payload.role not in {"member", "org_admin", "super_admin"}:
+        raise HTTPException(400, "role must be one of: member, org_admin, super_admin")
+
+    user = User(
+        email=payload.email,
+        name=payload.name,
+        password_hash=hash_password(payload.password),
+        group=payload.group,
+        role=payload.role,
+        organization_id=current_user.organization_id,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return {"id": user.id, "name": user.name, "email": user.email, "group": user.group,
+            "role": user.role, "organization_id": user.organization_id}
+
+
+# ---------- Organizations (super_admin only) ----------
+
+class OrganizationIn(BaseModel):
+    name: str
+    slug: str
+    plan: str | None = None
+    max_users: int | None = None
+    max_connections: int | None = None
+    whatsapp_number: str | None = None  # E.164, e.g. "+14155238886" — this org's dedicated Twilio number
+
+
+class OrganizationUpdateIn(BaseModel):
+    name: str | None = None
+    is_active: bool | None = None
+    plan: str | None = None
+    max_users: int | None = None
+    max_connections: int | None = None
+    whatsapp_number: str | None = None
+
+
+def _org_out(o: Organization) -> dict:
+    return {"id": o.id, "name": o.name, "slug": o.slug, "is_active": o.is_active,
+            "plan": o.plan, "max_users": o.max_users, "max_connections": o.max_connections,
+            "whatsapp_number": o.whatsapp_number}
+
+
+@app.post("/organizations")
+def create_organization(payload: OrganizationIn, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    """The owner onboards each paying company here — org creation is never
+    self-serve (see the multi-org retrofit plan's locked-in decisions)."""
+    if db.query(Organization).filter(Organization.slug == payload.slug).first():
+        raise HTTPException(400, "An organization with this slug already exists")
+    if payload.whatsapp_number and db.query(Organization).filter(Organization.whatsapp_number == payload.whatsapp_number).first():
+        raise HTTPException(400, "This WhatsApp number is already linked to another organization")
+    org = Organization(
+        name=payload.name, slug=payload.slug, plan=payload.plan,
+        max_users=payload.max_users, max_connections=payload.max_connections,
+        whatsapp_number=payload.whatsapp_number,
+    )
+    db.add(org)
+    db.commit()
+    db.refresh(org)
+    return _org_out(org)
+
+
+@app.get("/organizations")
+def list_organizations(current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    return [_org_out(o) for o in db.query(Organization).all()]
+
+
+@app.patch("/organizations/{organization_id}")
+def update_organization(organization_id: int, payload: OrganizationUpdateIn,
+                         current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    org = db.query(Organization).get(organization_id)
+    if not org:
+        raise HTTPException(404, "Organization not found")
+    if payload.name is not None:
+        org.name = payload.name
+    if payload.is_active is not None:
+        org.is_active = payload.is_active
+    if payload.plan is not None:
+        org.plan = payload.plan
+    if payload.max_users is not None:
+        org.max_users = payload.max_users
+    if payload.max_connections is not None:
+        org.max_connections = payload.max_connections
+    if payload.whatsapp_number is not None:
+        if db.query(Organization).filter(Organization.whatsapp_number == payload.whatsapp_number, Organization.id != org.id).first():
+            raise HTTPException(400, "This WhatsApp number is already linked to another organization")
+        org.whatsapp_number = payload.whatsapp_number
+    db.commit()
+    return _org_out(org)
+
+
+class CreateOrgAdminIn(BaseModel):
+    email: str
+    name: str
+    password: str = Field(min_length=8, max_length=128)
+
+
+@app.post("/organizations/{organization_id}/admin")
+def create_org_admin(organization_id: int, payload: CreateOrgAdminIn,
+                      current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    """Provision the first org_admin for a newly-created organization."""
+    org = db.query(Organization).get(organization_id)
+    if not org:
+        raise HTTPException(404, "Organization not found")
+    if db.query(User).filter(User.email == payload.email).first():
+        raise HTTPException(400, "An account with this email already exists")
+    user = User(
+        email=payload.email, name=payload.name, password_hash=hash_password(payload.password),
+        group="admin", role="org_admin", organization_id=org.id,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return {"id": user.id, "name": user.name, "email": user.email, "group": user.group,
+            "role": user.role, "organization_id": user.organization_id}
+
+
+@app.delete("/organizations/{organization_id}")
+def delete_organization(organization_id: int, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    """Hard delete, super_admin only. Organization has no cascade relationships
+    (see its docstring in models.py), so this only proceeds once the org has
+    zero users and zero connections left -- otherwise it would silently orphan
+    rows pointing at a deleted organization_id. To suspend a company without
+    losing its data, use PATCH /organizations/{id} with is_active=False
+    instead."""
+    org = db.query(Organization).get(organization_id)
+    if not org:
+        raise HTTPException(404, "Organization not found")
+    user_count = db.query(User).filter(User.organization_id == organization_id).count()
+    conn_count = db.query(Connection).filter(Connection.organization_id == organization_id).count()
+    if user_count or conn_count:
+        raise HTTPException(
+            400,
+            f"Cannot delete: this organization still has {user_count} user(s) and "
+            f"{conn_count} connection(s). Remove or reassign them first.",
+        )
+    db.delete(org)
+    db.commit()
+    return {"deleted": True}
 
 
 @app.get("/admin/usage-stats")
@@ -1342,10 +1600,13 @@ def admin_usage_stats(
         except ValueError:
             raise HTTPException(422, f"Invalid {field_name}: expected ISO date/datetime string")
 
-    total_users = db.query(User).count()
-    active_users = db.query(User).filter(User.is_active == True).count()  # noqa: E712
+    org_users = org_scoped(db.query(User), User, current_user).all()
+    total_users = len(org_users)
+    active_users = sum(1 for u in org_users if u.is_active)
 
     query_filter = db.query(QueryLog)
+    if current_user.role != "super_admin":
+        query_filter = query_filter.filter(QueryLog.user_id.in_([u.id for u in org_users]))
     if start_date:
         query_filter = query_filter.filter(QueryLog.created_at >= _parse_date(start_date, "start_date"))
     if end_date:
@@ -1366,7 +1627,7 @@ def admin_usage_stats(
         .group_by(QueryLog.user_id)
         .all()
     )
-    users_by_id = {u.id: u for u in db.query(User).all()}
+    users_by_id = {u.id: u for u in org_users} if current_user.role != "super_admin" else {u.id: u for u in db.query(User).all()}
     per_user = [
         {
             "user_id": row.user_id,
@@ -1460,6 +1721,7 @@ class CapabilityIn(BaseModel):
 @app.post("/capabilities")
 def set_capability(payload: CapabilityIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Upsert: one capability row per (connection, group, table)."""
+    get_owned_connection(payload.connection_id, current_user, db)
     existing = db.query(RoleCapability).filter(
         RoleCapability.connection_id == payload.connection_id,
         RoleCapability.group == payload.group,
@@ -1481,6 +1743,7 @@ def set_capability(payload: CapabilityIn, current_user: User = Depends(require_a
 
 @app.get("/capabilities/{connection_id}")
 def list_capabilities(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     caps = db.query(RoleCapability).filter(RoleCapability.connection_id == connection_id).all()
     return [
         {"id": c.id, "group": c.group, "table_name": c.table_name,
@@ -1494,6 +1757,7 @@ def list_capabilities(connection_id: int, current_user: User = Depends(require_a
 def my_capabilities(connection_id: int, table_name: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Lets the frontend know what to show/hide for the logged-in user on a given table
     (UI convenience — the real enforcement happens server-side in /chat/query regardless)."""
+    get_owned_connection(connection_id, current_user, db)
     cap = get_capability(db, connection_id, current_user.group, table_name)
     return {"can_view_reports": cap.can_view_reports, "can_bulk_list": cap.can_bulk_list, "can_export": cap.can_export}
 
@@ -1503,6 +1767,7 @@ def delete_capability(capability_id: int, current_user: User = Depends(require_a
     cap = db.query(RoleCapability).get(capability_id)
     if not cap:
         raise HTTPException(404, "Capability rule not found")
+    get_owned_connection(cap.connection_id, current_user, db)
     db.delete(cap)
     db.commit()
     return {"deleted": True}
@@ -1520,6 +1785,7 @@ class UserCapabilityOverrideIn(BaseModel):
 @app.post("/capability-overrides")
 def set_capability_override(payload: UserCapabilityOverrideIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Upsert: one override row per (user, connection, table)."""
+    get_owned_connection(payload.connection_id, current_user, db)
     existing = db.query(UserCapabilityOverride).filter(
         UserCapabilityOverride.user_id == payload.user_id,
         UserCapabilityOverride.connection_id == payload.connection_id,
@@ -1540,6 +1806,7 @@ def set_capability_override(payload: UserCapabilityOverrideIn, current_user: Use
 
 @app.get("/capability-overrides/{connection_id}")
 def list_capability_overrides(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     overrides = db.query(UserCapabilityOverride).filter(UserCapabilityOverride.connection_id == connection_id).all()
     result = []
     for o in overrides:
@@ -1557,6 +1824,7 @@ def delete_capability_override(override_id: int, current_user: User = Depends(re
     override = db.query(UserCapabilityOverride).get(override_id)
     if not override:
         raise HTTPException(404, "Override not found")
+    get_owned_connection(override.connection_id, current_user, db)
     db.delete(override)
     db.commit()
     return {"deleted": True}
@@ -1566,6 +1834,7 @@ def delete_capability_override(override_id: int, current_user: User = Depends(re
 
 @app.post("/identity-map")
 def add_identity_map(payload: IdentityMapIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(payload.connection_id, current_user, db)
     mapping = UserIdentityMap(**payload.dict())
     db.add(mapping)
     db.commit()
@@ -1575,6 +1844,7 @@ def add_identity_map(payload: IdentityMapIn, current_user: User = Depends(requir
 
 @app.get("/identity-map/{connection_id}")
 def list_identity_maps(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     maps = db.query(UserIdentityMap).filter(UserIdentityMap.connection_id == connection_id).all()
     result = []
     for m in maps:
@@ -1591,6 +1861,7 @@ def update_identity_map(map_id: int, payload: IdentityMapIn, current_user: User 
     mapping = db.query(UserIdentityMap).get(map_id)
     if not mapping:
         raise HTTPException(404, "Mapping not found")
+    get_owned_connection(mapping.connection_id, current_user, db)
     mapping.user_id = payload.user_id
     mapping.table_name = payload.table_name
     mapping.match_column = payload.match_column
@@ -1604,6 +1875,7 @@ def delete_identity_map(map_id: int, current_user: User = Depends(require_admin)
     mapping = db.query(UserIdentityMap).get(map_id)
     if not mapping:
         raise HTTPException(404, "Mapping not found")
+    get_owned_connection(mapping.connection_id, current_user, db)
     db.delete(mapping)
     db.commit()
     return {"deleted": True}
@@ -1631,6 +1903,7 @@ def _glossary_out(gt: BusinessGlossaryTerm) -> dict:
 
 @app.get("/glossary/{connection_id}")
 def get_glossary(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
     return [_glossary_out(gt) for gt in list_terms(db, connection_id)]
 
 
@@ -1643,9 +1916,7 @@ def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(
     Relationship Analyzer). Re-running skips terms already present for this
     connection so it won't duplicate or override a prior manual edit/rejection.
     """
-    conn = db.query(Connection).get(connection_id)
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = get_owned_connection(connection_id, current_user, db)
     engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
     schema = fetch_schema(engine)
 
@@ -1670,6 +1941,7 @@ def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(
 
 @app.post("/glossary")
 def add_glossary_term(payload: GlossaryTermIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(payload.connection_id, current_user, db)
     if not payload.term.strip() or not payload.table_name.strip():
         raise HTTPException(400, "Term aur table_name dono zaroori hain.")
     gt = BusinessGlossaryTerm(
@@ -1688,6 +1960,7 @@ def update_glossary_term(term_id: int, payload: GlossaryTermIn, current_user: Us
     gt = db.query(BusinessGlossaryTerm).get(term_id)
     if not gt:
         raise HTTPException(404, "Glossary term not found")
+    get_owned_connection(gt.connection_id, current_user, db)
     gt.term = payload.term.strip()
     gt.synonyms = payload.synonyms
     gt.table_name = payload.table_name.strip()
@@ -1708,6 +1981,7 @@ def review_glossary_term(term_id: int, payload: GlossaryReviewIn, current_user: 
     gt = db.query(BusinessGlossaryTerm).get(term_id)
     if not gt:
         raise HTTPException(404, "Glossary term not found")
+    get_owned_connection(gt.connection_id, current_user, db)
     gt.status = payload.status
     db.commit()
     return _glossary_out(gt)
@@ -1718,6 +1992,7 @@ def delete_glossary_term(term_id: int, current_user: User = Depends(require_admi
     gt = db.query(BusinessGlossaryTerm).get(term_id)
     if not gt:
         raise HTTPException(404, "Glossary term not found")
+    get_owned_connection(gt.connection_id, current_user, db)
     db.delete(gt)
     db.commit()
     return {"deleted": True}
@@ -1782,7 +2057,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         db.commit()
         db.refresh(log)
         response = {**cached, "from_cache": True, "query_log_id": log.id, "visualization": plan_visualization(cached["columns"], cached["rows"])}
-        if current_user.group not in {"admin", "superadmin"}:
+        if current_user.role not in {"org_admin", "super_admin"}:
             response.pop("sql", None)
         return response
 
@@ -1887,7 +2162,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         semantic_context = f"{context_block}\n\n{semantic_context}"
 
     # 3. Ask the LLM for SQL (or a clarifying question)
-    active_prompt = get_active_sql_prompt(db)
+    active_prompt = get_active_sql_prompt(db, current_user.organization_id)
     provider_name, resolved_model = resolve_provider_and_model(payload.model)
     try:
         generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt)
@@ -1994,6 +2269,12 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         checked_sql = _validate_and_authorize(sql_text)
         relevant_row_rules = [r for r in row_rules if re.search(rf"\b{re.escape(r.table_name)}\b", checked_sql, re.IGNORECASE)]
         checked_sql = apply_row_level_filters(checked_sql, relevant_row_rules, db, current_user.id, conn.id)
+        # Defense-in-depth: apply_row_level_filters rewrites/wraps the SQL by
+        # string-interpolating admin-supplied Identity Mapping values into it
+        # — re-run the SELECT-only gate on the FINAL text rather than trusting
+        # that the rewrite could never introduce anything the LLM's original
+        # output wouldn't have passed.
+        checked_sql = validate_select_only(checked_sql)
 
         # SQL Cost Estimator — checked AFTER row-level filtering, since a rule
         # that injects an ownership WHERE clause genuinely does reduce a
@@ -2102,7 +2383,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
     return {
         "needs_clarification": False,
-        "sql": safe_sql if current_user.group in {"admin", "superadmin"} else None,
+        "sql": safe_sql if current_user.role in {"org_admin", "super_admin"} else None,
         "columns": result["columns"],
         "rows": result["rows"],
         "row_count": result["row_count"],
@@ -2124,8 +2405,8 @@ class WhatsAppMappingIn(BaseModel):
 
 
 @app.get("/admin/whatsapp-mappings")
-def list_whatsapp_mappings(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    mapping = _get_whatsapp_user_mapping(db)
+def list_whatsapp_mappings(current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    mapping = _get_whatsapp_user_mapping(db, current_user.organization_id)
     rows = []
     for sender, user_id in sorted(mapping.items()):
         user = db.query(User).get(user_id)
@@ -2134,27 +2415,26 @@ def list_whatsapp_mappings(current_user: User = Depends(require_admin), db: Sess
 
 
 @app.post("/admin/whatsapp-mappings")
-def create_whatsapp_mapping(payload: WhatsAppMappingIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    user = db.query(User).get(payload.user_id)
-    if not user:
-        raise HTTPException(404, "User not found")
-    _set_whatsapp_user_mapping(db, payload.sender, user.id)
+def create_whatsapp_mapping(payload: WhatsAppMappingIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    user = get_owned_user(payload.user_id, current_user, db)
+    _set_whatsapp_user_mapping(db, current_user.organization_id, payload.sender, user.id)
     db.commit()
     return {"sender": payload.sender.lower(), "user_id": user.id, "user_name": user.name, "user_email": user.email}
 
 
 @app.delete("/admin/whatsapp-mappings/{sender}")
-def delete_whatsapp_mapping(sender: str, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    mapping = _get_whatsapp_user_mapping(db)
+def delete_whatsapp_mapping(sender: str, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    mapping = _get_whatsapp_user_mapping(db, current_user.organization_id)
     if sender.lower() not in mapping:
         raise HTTPException(404, "Mapping not found")
     mapping.pop(sender.lower(), None)
-    row = db.query(AppSetting).get("whatsapp_user_map")
+    key = org_scoped_key(current_user.organization_id, "whatsapp_user_map")
+    row = db.query(AppSetting).get(key)
     value = json.dumps(mapping)
     if row:
         row.value = value
     else:
-        db.add(AppSetting(key="whatsapp_user_map", value=value))
+        db.add(AppSetting(key=key, value=value))
     db.commit()
     return {"deleted": True}
 
@@ -2174,8 +2454,12 @@ def submit_feedback(query_log_id: int, payload: FeedbackIn, current_user: User =
     log = db.query(QueryLog).get(query_log_id)
     if not log:
         raise HTTPException(404, "Query not found")
-    if log.user_id != current_user.id and current_user.group not in {"admin", "superadmin"}:
-        raise HTTPException(403, "Cannot leave feedback on another user's query")
+    if log.user_id != current_user.id:
+        log_owner = db.query(User).get(log.user_id)
+        same_org = log_owner is not None and log_owner.organization_id == current_user.organization_id
+        is_admin_over_it = current_user.role == "super_admin" or (current_user.role == "org_admin" and same_org)
+        if not is_admin_over_it:
+            raise HTTPException(403, "Cannot leave feedback on another user's query")
     log.feedback = payload.feedback
     if payload.feedback == "down" and payload.corrected_sql:
         log.corrected_sql = payload.corrected_sql
@@ -2183,19 +2467,32 @@ def submit_feedback(query_log_id: int, payload: FeedbackIn, current_user: User =
     return {"saved": True}
 
 
+def _require_owned_or_org_wide_connection(connection_id: int | None, current_user: User, db: Session) -> None:
+    """learning-store endpoints take an optional connection_id ('all
+    connections' when omitted) — verify ownership when given; when omitted,
+    only super_admin may see across every connection at once."""
+    if connection_id is not None:
+        get_owned_connection(connection_id, current_user, db)
+    elif current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can view learning-store data across every connection at once")
+
+
 @app.get("/learning-store/stats")
 def learning_store_stats(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    _require_owned_or_org_wide_connection(connection_id, current_user, db)
     return get_learning_stats(db, connection_id)
 
 
 @app.get("/learning-store/negative")
 def learning_store_negative(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Admin worklist: everything marked 👎, corrections shown where the user provided one."""
+    _require_owned_or_org_wide_connection(connection_id, current_user, db)
     return get_negative_examples(db, connection_id)
 
 
 @app.get("/learning-store/positive")
 def learning_store_positive(connection_id: int = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    _require_owned_or_org_wide_connection(connection_id, current_user, db)
     return get_positive_examples(db, connection_id)
 
 
@@ -2207,6 +2504,7 @@ def learning_store_export(connection_id: int = None, current_user: User = Depend
     examples or fine-tuning data. Nothing here is applied automatically —
     a human reviews and decides what to actually do with it.
     """
+    _require_owned_or_org_wide_connection(connection_id, current_user, db)
     return export_training_data(db, connection_id)
 
 
@@ -2259,14 +2557,14 @@ def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(r
 SQL_PROMPT_SETTING_KEY = "sql_generation_system_prompt"
 
 
-def get_active_sql_prompt(db: Session) -> str:
-    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+def get_active_sql_prompt(db: Session, organization_id: int | None) -> str:
+    row = db.query(AppSetting).get(org_scoped_key(organization_id, SQL_PROMPT_SETTING_KEY))
     return row.value if row else DEFAULT_SYSTEM_PROMPT
 
 
 @app.get("/settings/sql-prompt")
 def get_sql_prompt(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    row = db.query(AppSetting).get(org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY))
     return {
         "prompt": row.value if row else DEFAULT_SYSTEM_PROMPT,
         "is_default": row is None,
@@ -2283,11 +2581,12 @@ class SqlPromptIn(BaseModel):
 def update_sql_prompt(payload: SqlPromptIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     if not payload.prompt.strip():
         raise HTTPException(400, "Prompt can't be empty.")
-    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    key = org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY)
+    row = db.query(AppSetting).get(key)
     if row:
         row.value = payload.prompt
     else:
-        row = AppSetting(key=SQL_PROMPT_SETTING_KEY, value=payload.prompt)
+        row = AppSetting(key=key, value=payload.prompt)
         db.add(row)
     db.commit()
     return {"saved": True}
@@ -2295,7 +2594,7 @@ def update_sql_prompt(payload: SqlPromptIn, current_user: User = Depends(require
 
 @app.post("/settings/sql-prompt/reset")
 def reset_sql_prompt(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    row = db.query(AppSetting).get(SQL_PROMPT_SETTING_KEY)
+    row = db.query(AppSetting).get(org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY))
     if row:
         db.delete(row)
         db.commit()
@@ -2304,13 +2603,21 @@ def reset_sql_prompt(current_user: User = Depends(require_admin), db: Session = 
 
 @app.post("/settings/clear-cache")
 def clear_cache_endpoint(connection_id: int | None = None, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if connection_id is not None:
+        get_owned_connection(connection_id, current_user, db)
+    elif current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can clear the cache for every connection at once")
     clear_cache(db, connection_id)
     return {"cleared": True}
 
 
 @app.get("/audit-log")
 def audit_log(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    logs = db.query(QueryLog).order_by(QueryLog.created_at.desc()).limit(100).all()
+    logs_query = db.query(QueryLog).order_by(QueryLog.created_at.desc())
+    if current_user.role != "super_admin":
+        org_user_ids = [u.id for u in db.query(User.id).filter(User.organization_id == current_user.organization_id).all()]
+        logs_query = logs_query.filter(QueryLog.user_id.in_(org_user_ids))
+    logs = logs_query.limit(100).all()
     return [
         {"user_id": l.user_id, "question": l.question, "status": l.status,
          "row_count": l.row_count, "created_at": l.created_at.isoformat(),

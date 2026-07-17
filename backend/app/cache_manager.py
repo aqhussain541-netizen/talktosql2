@@ -28,6 +28,11 @@ def get_cached(db: Session, connection_id: int, user_id: int, question: str) -> 
 
     age_minutes = (datetime.datetime.utcnow() - entry.created_at).total_seconds() / 60
     if age_minutes > settings.CACHE_TTL_MINUTES:
+        # Opportunistic cleanup: we already fetched this stale row, so delete
+        # it now rather than leaving it to accumulate forever — the only
+        # other deletion path was an admin manually clicking "Clear cache".
+        db.delete(entry)
+        db.commit()
         return None
 
     result = json.loads(entry.result_json)
@@ -42,6 +47,16 @@ def get_cached(db: Session, connection_id: int, user_id: int, question: str) -> 
 
 
 def set_cache(db: Session, connection_id: int, user_id: int, question: str, sql: str, columns: list, rows: list, summary: str = ""):
+    # Opportunistic cleanup: every real (uncached) query is exactly when
+    # we're about to write a new row anyway, so piggyback a bounded sweep of
+    # this connection's own expired rows here — this is what actually keeps
+    # query_cache from growing forever, rather than relying on an admin
+    # remembering to click "Clear cache" (see clear_cache below).
+    cutoff = datetime.datetime.utcnow() - datetime.timedelta(minutes=settings.CACHE_TTL_MINUTES)
+    db.query(QueryCache).filter(
+        QueryCache.connection_id == connection_id, QueryCache.created_at < cutoff
+    ).delete(synchronize_session=False)
+
     q_hash = _hash_question(connection_id, user_id, question)
     entry = QueryCache(
         connection_id=connection_id,

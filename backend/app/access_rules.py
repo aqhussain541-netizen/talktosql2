@@ -105,6 +105,22 @@ def _is_scalar_aggregate(sql: str) -> bool:
     return has_agg
 
 
+def _escape_sql_literal(value: str) -> str:
+    """
+    Escapes a value for interpolation into a single-quoted SQL string
+    literal. Doubling `'` alone is NOT sufficient on MySQL: with its default
+    sql_mode (NO_BACKSLASH_ESCAPES unset), backslash is itself a string
+    escape character, so a match_value ending in a lone `\\` would make the
+    literal's closing quote get backslash-escaped away, letting the string
+    "swallow" and re-interpret whatever SQL follows as part of the literal —
+    a real injection path via admin-supplied Identity Mapping match_value.
+    Escaping backslashes first (so a literal `\\` becomes `\\\\`) closes
+    that gap for MySQL while remaining a correct no-op for Postgres/SQLite,
+    where backslash has no special meaning in a plain string literal.
+    """
+    return value.replace("\\", "\\\\").replace("'", "''")
+
+
 def _inject_where(sql: str, condition: str) -> str:
     """Adds `condition` to the query's WHERE clause (creating one if needed),
     applied before any GROUP BY / ORDER BY / LIMIT."""
@@ -118,32 +134,42 @@ def _inject_where(sql: str, condition: str) -> str:
     return f"{sql.rstrip(';')} WHERE {condition}"
 
 
-def _ensure_column_in_select(sql: str, table_name: str, column_name: str) -> str:
+def _ensure_column_in_select(sql: str, table_name: str, column_name: str, filter_alias: str) -> tuple[str, str]:
     """
-    Makes sure `column_name` is present in the query's SELECT list so it survives
-    into the outer wrapping query. If the query already does SELECT *, nothing
-    to do. Otherwise, naively appends the column to the select list if it isn't
-    already referenced there.
+    Guarantees `column_name` is retrievable from the OUTER wrapping query,
+    returning (possibly-rewritten sql, the column name to filter on in that
+    outer query).
+
+    Always appends a fresh `table_name.column_name AS filter_alias` rather
+    than trying to detect whether the column is "already present" in the
+    LLM's own SELECT list. That presence check used to be a naive regex
+    text-search — which wrongly treats "SELECT e.email AS contact_email ..."
+    as already exposing `email`, when the outer wrapping query's real column
+    name is `contact_email`. The caller then filtered on `email`, a column
+    that doesn't exist in the wrapped result set, and every restricted user
+    got a DB error instead of their (correctly narrowed) rows. Always
+    injecting our own controlled alias sidesteps that regardless of what
+    aliasing the LLM's own query happens to use — the minor cost is an
+    occasional duplicate column in the result when the LLM's query already
+    selected the same column unaliased.
+
+    If the query is SELECT *, the real column name already survives into the
+    outer query unaliased — no rewrite needed.
 
     Limitation (MVP): uses simple regex on the first top-level FROM, not a full
     SQL parser — works for the flat, single-statement SELECTs this system
     generates and validates, but won't handle exotic subquery-in-FROM cases.
     """
     if _is_select_star(sql):
-        return sql
+        return sql, column_name
 
     match = re.search(r"\bFROM\b", sql, re.IGNORECASE)
     if not match:
-        return sql
+        return sql, column_name
 
     select_part = sql[:match.start()]
     rest = sql[match.start():]
-
-    already_present = re.search(r"(?:^|[\s,.])" + re.escape(column_name) + r"\b", select_part, re.IGNORECASE)
-    if already_present:
-        return sql
-
-    return f"{select_part.rstrip()}, {table_name}.{column_name} {rest}"
+    return f"{select_part.rstrip()}, {table_name}.{column_name} AS {filter_alias} {rest}", filter_alias
 
 
 def apply_row_level_filters(sql: str, rules: list[AccessRule], db: Session,
@@ -184,16 +210,17 @@ def apply_row_level_filters(sql: str, rules: list[AccessRule], db: Session,
 
     if _is_scalar_aggregate(sql):
         for table_name, match_column, match_value in mappings:
-            escaped_value = match_value.replace("'", "''")
+            escaped_value = _escape_sql_literal(match_value)
             condition = f"LOWER({table_name}.{match_column}) = LOWER('{escaped_value}')"
             sql = _inject_where(sql, condition)
         return sql
 
     filters = []
-    for table_name, match_column, match_value in mappings:
-        sql = _ensure_column_in_select(sql, table_name, match_column)
-        escaped_value = match_value.replace("'", "''")  # basic SQL-safe escaping
-        filters.append(f"LOWER({match_column}) = LOWER('{escaped_value}')")
+    for idx, (table_name, match_column, match_value) in enumerate(mappings):
+        filter_alias = f"__row_filter_{idx}"
+        sql, effective_column = _ensure_column_in_select(sql, table_name, match_column, filter_alias)
+        escaped_value = _escape_sql_literal(match_value)
+        filters.append(f"LOWER({effective_column}) = LOWER('{escaped_value}')")
 
     where_clause = " AND ".join(filters)
     wrapped = f"SELECT * FROM ({sql.rstrip(';')}) AS restricted_result WHERE {where_clause}"

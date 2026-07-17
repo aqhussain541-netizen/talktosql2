@@ -36,8 +36,12 @@ def validate_select_only(sql: str) -> str:
 
     upper_sql = sql.upper()
     for keyword in BLOCKED_KEYWORDS:
-        # word-boundary-ish check to avoid false positives on column names
-        if f" {keyword} " in f" {upper_sql} " or upper_sql.startswith(keyword + " "):
+        # \b is a genuine word boundary (any non \w char, or start/end of
+        # string) — unlike the previous literal-space padding check, this
+        # also catches a keyword separated by a tab/newline instead of a
+        # space, while still avoiding false positives on column names like
+        # "insert_date" (no boundary between "insert" and "_date").
+        if re.search(rf"\b{keyword}\b", upper_sql):
             raise SQLValidationError(f"Blocked keyword detected: {keyword}")
 
     if ";" in sql:

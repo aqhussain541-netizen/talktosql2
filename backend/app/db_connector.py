@@ -1,6 +1,6 @@
 import threading
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, URL
 from app.config import settings
 from app.security import decrypt
 
@@ -13,17 +13,25 @@ DRIVER_MAP = {
 
 
 def build_connection_url(db_type: str, host: str, port: int, database: str,
-                          username: str, encrypted_password: str) -> str:
-    """Builds a SQLAlchemy connection URL from stored (encrypted) connection details."""
+                          username: str, encrypted_password: str) -> URL:
+    """
+    Builds a SQLAlchemy connection URL from stored (encrypted) connection
+    details. Returns a `URL` object (create_engine accepts these directly)
+    rather than an f-string-interpolated str — a real password containing
+    `@ : / # %` etc. (very plausible for a strong, admin-chosen password)
+    would corrupt a hand-built URL string's structure, at best breaking the
+    connection and at worst misparsing credentials/host. URL.create()
+    percent-encodes username/password correctly regardless of content.
+    """
     if db_type not in DRIVER_MAP:
         raise ValueError(f"Unsupported db_type: {db_type}")
 
     if db_type == "sqlite":
-        return f"sqlite:///{database}"
+        return URL.create("sqlite", database=database)
 
     password = decrypt(encrypted_password)
     driver = DRIVER_MAP[db_type]
-    return f"{driver}://{username}:{password}@{host}:{port}/{database}"
+    return URL.create(driver, username=username, password=password, host=host, port=port, database=database)
 
 
 def get_engine(db_type: str, host: str, port: int, database: str,

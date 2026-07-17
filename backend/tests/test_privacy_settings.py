@@ -6,6 +6,8 @@ sends the actual result rows to the LLM provider) — see PRIVACY.md.
 import random
 import sqlite3
 
+from conftest import create_test_user
+
 
 def _unique_email():
     return f"privacy_{random.randint(1000000, 9999999)}@test.com"
@@ -64,8 +66,7 @@ def test_non_admin_cannot_toggle_privacy_setting(client, admin_token):
                           headers=_auth(admin_token))
     conn_id = create.json()["id"]
 
-    signup = client.post("/auth/signup", json={"email": _unique_email(), "name": "Reg", "password": "pass12345"})
-    user_token = signup.json()["token"]
+    _, user_token, _ = create_test_user(name="Reg")
 
     r = client.patch(f"/connections/{conn_id}/privacy-settings", json={"send_result_rows_to_llm": False},
                       headers=_auth(user_token))

@@ -14,6 +14,17 @@ const palette = {
   danger: "#D96C6C",
 };
 
+// Admin tier is `user.role` (super_admin/org_admin/member) — separate from
+// `user.group`, which is an access-role label (hr/finance/etc.), not an
+// admin check. Centralized here instead of repeating the OR-check inline at
+// every call site.
+function isOrgAdminUser(user) {
+  return user?.role === "org_admin" || user?.role === "super_admin";
+}
+function isSuperAdminUser(user) {
+  return user?.role === "super_admin";
+}
+
 // Tracks whether the viewport is phone-sized. Everything here is inline-styled
 // (no CSS media queries), so components branch on this to switch to a
 // mobile-friendly layout — collapsing the fixed side panels, single-column
@@ -460,7 +471,26 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
   const [menuOpen, setMenuOpen] = useState(false);
   const [connMenuOpen, setConnMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [pwForm, setPwForm] = useState({ current_password: "", new_password: "" });
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwMessage, setPwMessage] = useState(null);
   const active = connections.find((c) => c.id === activeConnectionId);
+
+  const submitPasswordChange = async () => {
+    setPwSaving(true);
+    setPwMessage(null);
+    try {
+      await api.changePassword(pwForm);
+      setPwMessage({ type: "success", text: "Password change ho gaya." });
+      setPwForm({ current_password: "", new_password: "" });
+      setTimeout(() => { setShowChangePassword(false); setPwMessage(null); }, 1200);
+    } catch (e) {
+      setPwMessage({ type: "error", text: e.message });
+    } finally {
+      setPwSaving(false);
+    }
+  };
 
   return (
     <div style={{ height: 52, borderBottom: `1px solid ${palette.border}`, display: "flex", alignItems: "center", justifyContent: "space-between", padding: isMobile ? "0 10px" : "0 16px", flexShrink: 0, background: palette.bg, gap: 8 }}>
@@ -519,17 +549,58 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
       <div style={{ position: "relative", flexShrink: 0 }}>
         <div data-testid="user-menu-trigger" onClick={() => setUserMenuOpen(!userMenuOpen)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: palette.textSecondary, cursor: "pointer", padding: isMobile ? "6px 4px" : "6px 10px" }}>
           {isMobile ? (
-            <span data-testid="user-group-badge" style={{ width: 26, height: 26, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 600, background: user?.group === "superadmin" || user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "superadmin" || user?.group === "admin" ? palette.amber : palette.textSecondary }}>
+            <span data-testid="user-group-badge" style={{ width: 26, height: 26, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 600, background: isOrgAdminUser(user) ? `${palette.amber}22` : palette.surfaceAlt, color: isOrgAdminUser(user) ? palette.amber : palette.textSecondary }}>
               {(user?.name || "?").trim().charAt(0).toUpperCase()}
             </span>
           ) : (
-            <>{user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: user?.group === "superadmin" || user?.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user?.group === "superadmin" || user?.group === "admin" ? palette.amber : palette.textSecondary }}>{user?.group}</span></>
+            <>{user?.name} <span data-testid="user-group-badge" style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: isOrgAdminUser(user) ? `${palette.amber}22` : palette.surfaceAlt, color: isOrgAdminUser(user) ? palette.amber : palette.textSecondary }}>{user?.group}</span></>
           )}
           <ChevronDown size={11} />
         </div>
         {userMenuOpen && (
-          <div style={{ position: "absolute", top: 32, right: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, minWidth: 120, zIndex: 10 }}>
-            <div data-testid="logout-button" onClick={() => onLogout()} style={{ padding: "8px 12px", fontSize: 12, color: palette.danger, cursor: "pointer" }}>Log out</div>
+          <div style={{ position: "absolute", top: 32, right: 0, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, minWidth: showChangePassword ? 220 : 150, zIndex: 10 }}>
+            {!showChangePassword ? (
+              <>
+                <div
+                  data-testid="change-password-button"
+                  onClick={() => { setShowChangePassword(true); setPwMessage(null); }}
+                  style={{ padding: "8px 12px", fontSize: 12, color: palette.textPrimary, cursor: "pointer", borderBottom: `1px solid ${palette.border}` }}
+                >
+                  Change password
+                </div>
+                <div data-testid="logout-button" onClick={() => onLogout()} style={{ padding: "8px 12px", fontSize: 12, color: palette.danger, cursor: "pointer" }}>Log out</div>
+              </>
+            ) : (
+              <div style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                <input
+                  type="password"
+                  value={pwForm.current_password}
+                  onChange={(e) => setPwForm({ ...pwForm, current_password: e.target.value })}
+                  placeholder="Current password"
+                  style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12 }}
+                />
+                <input
+                  type="password"
+                  value={pwForm.new_password}
+                  onChange={(e) => setPwForm({ ...pwForm, new_password: e.target.value })}
+                  placeholder="New password (min 8 chars)"
+                  style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12 }}
+                />
+                {pwMessage && (
+                  <div style={{ fontSize: 10.5, color: pwMessage.type === "error" ? palette.danger : palette.teal }}>{pwMessage.text}</div>
+                )}
+                <div style={{ display: "flex", gap: 6 }}>
+                  <PillButton
+                    tone="amber"
+                    disabled={pwSaving || !pwForm.current_password || pwForm.new_password.length < 8}
+                    onClick={submitPasswordChange}
+                  >
+                    {pwSaving ? "Saving..." : "Save"}
+                  </PillButton>
+                  <PillButton onClick={() => { setShowChangePassword(false); setPwForm({ current_password: "", new_password: "" }); setPwMessage(null); }}>Cancel</PillButton>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -679,6 +750,137 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
       {error && <div data-testid="conn-form-error" style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
         <PillButton tone="amber" onClick={save}><span data-testid="conn-save-button">{saving ? "Saving..." : isEdit ? "Save changes" : "Save connection"}</span></PillButton>
+        <PillButton onClick={onCancel}>Cancel</PillButton>
+      </div>
+    </div>
+  );
+}
+
+function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin }) {
+  const [form, setForm] = useState({ name: "", email: "", password: "", group: "user", role: "member" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const [created, setCreated] = useState(null);
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await api.createUser(form);
+      setCreated(res);
+      onSaved();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (created) {
+    return (
+      <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 6 }}>User created: {created.email}</div>
+        <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 8 }}>
+          Password diya gaya woh unhe do — yahan wapas nahi dikhega. Wo login karke apna account use kar sakte hain.
+        </div>
+        <PillButton onClick={onCancel}>Close</PillButton>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+      <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <TextInput value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="Name" />
+        <TextInput value={form.email} onChange={(v) => setForm({ ...form, email: v })} placeholder="Email" />
+        <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder="Temporary password (min 8 chars)" />
+        <TextInput value={form.group} onChange={(v) => setForm({ ...form, group: v })} placeholder="Access role label (e.g. hr, finance)" />
+        <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+          <option value="member">Member</option>
+          {canGrantOrgAdmin && <option value="org_admin">Org Admin</option>}
+        </select>
+      </div>
+      {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 6 }}>
+        <PillButton tone="amber" onClick={save}>{saving ? "Saving..." : "Create user"}</PillButton>
+        <PillButton onClick={onCancel}>Cancel</PillButton>
+      </div>
+    </div>
+  );
+}
+
+function AddOrganizationForm({ onSaved, onCancel }) {
+  const [form, setForm] = useState({ name: "", slug: "", whatsapp_number: "" });
+  const [adminForm, setAdminForm] = useState({ name: "", email: "", password: "" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const [createdOrg, setCreatedOrg] = useState(null);
+  const [createdAdmin, setCreatedAdmin] = useState(null);
+
+  const saveOrg = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const org = await api.createOrganization({ ...form, whatsapp_number: form.whatsapp_number || null });
+      setCreatedOrg(org);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveAdmin = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const admin = await api.createOrgAdmin(createdOrg.id, adminForm);
+      setCreatedAdmin(admin);
+      onSaved();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (createdOrg && !createdAdmin) {
+    return (
+      <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 8 }}>Organization "{createdOrg.name}" created — ab iska pehla org_admin banao.</div>
+        <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+          <TextInput value={adminForm.name} onChange={(v) => setAdminForm({ ...adminForm, name: v })} placeholder="Admin name" />
+          <TextInput value={adminForm.email} onChange={(v) => setAdminForm({ ...adminForm, email: v })} placeholder="Admin email" />
+          <TextInput value={adminForm.password} onChange={(v) => setAdminForm({ ...adminForm, password: v })} placeholder="Temporary password" />
+        </div>
+        {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
+        <div style={{ display: "flex", gap: 6 }}>
+          <PillButton tone="amber" onClick={saveAdmin}>{saving ? "Saving..." : "Create org admin"}</PillButton>
+          <PillButton onClick={onCancel}>Skip / Close</PillButton>
+        </div>
+      </div>
+    );
+  }
+
+  if (createdAdmin) {
+    return (
+      <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 6 }}>Done — {createdAdmin.email} is org_admin for the new organization.</div>
+        <PillButton onClick={onCancel}>Close</PillButton>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
+      <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+        <TextInput value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="Company name" />
+        <TextInput value={form.slug} onChange={(v) => setForm({ ...form, slug: v })} placeholder="Slug (unique, e.g. acme)" />
+        <TextInput value={form.whatsapp_number} onChange={(v) => setForm({ ...form, whatsapp_number: v })} placeholder="WhatsApp number, e.g. +14155238886 (optional)" />
+      </div>
+      {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 6 }}>
+        <PillButton tone="amber" onClick={saveOrg}>{saving ? "Saving..." : "Create organization"}</PillButton>
         <PillButton onClick={onCancel}>Cancel</PillButton>
       </div>
     </div>
@@ -862,6 +1064,15 @@ function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, 
 }
 
 function LoginScreen({ onAuthed, notice }) {
+  // Public self-serve signup is disabled backend-side once any account
+  // exists (see main.py's /auth/signup — org creation, and every org's
+  // first org_admin, is super_admin-only after that). signupAvailable
+  // mirrors that same is_first_user gate (via /auth/config) so a genuinely
+  // fresh deployment can still bootstrap its first (super_admin) account
+  // through the product UI, but the link never appears again once any
+  // account exists — real users after that are created by an org_admin
+  // (Admin panel -> Users & Roles -> Add user) or a super_admin
+  // provisioning a new organization, never through self-serve signup.
   const [mode, setMode] = useState("login"); // "login" | "signup"
   const [form, setForm] = useState({ name: "", email: "", password: "" });
   const [error, setError] = useState(null);
@@ -869,9 +1080,14 @@ function LoginScreen({ onAuthed, notice }) {
   const [validationError, setValidationError] = useState(null);
   const [ssoEnabled, setSsoEnabled] = useState(false);
   const [samlEnabled, setSamlEnabled] = useState(false);
+  const [signupAvailable, setSignupAvailable] = useState(false);
 
   useEffect(() => {
-    api.getAuthConfig().then((c) => { setSsoEnabled(c.sso_enabled); setSamlEnabled(c.saml_enabled); }).catch(() => {});
+    api.getAuthConfig().then((c) => {
+      setSsoEnabled(c.sso_enabled);
+      setSamlEnabled(c.saml_enabled);
+      setSignupAvailable(!!c.signup_available);
+    }).catch(() => {});
   }, []);
 
   const submit = async (e) => {
@@ -886,15 +1102,9 @@ function LoginScreen({ onAuthed, notice }) {
     setError(null);
     setLoading(true);
     try {
-      const res = mode === "login"
-        ? await api.login({ email, password })
-        // "admin" is only ever actually granted by the backend to the very
-        // first account created on a fresh deployment (see main.py:signup) —
-        // every signup after that is forced to "user" regardless of this
-        // value. Requesting it here is what lets a brand-new deployment's
-        // first admin be bootstrapped through the product UI at all, instead
-        // of requiring a raw API call or promote_admin.py.
-        : await api.signup({ name: form.name, email, password, group: "admin" });
+      const res = mode === "signup" && signupAvailable
+        ? await api.signup({ name: form.name, email, password, group: "admin" })
+        : await api.login({ email, password });
       setToken(res.token);
       setStoredUser(res.user);
       onAuthed(res.user);
@@ -915,12 +1125,12 @@ function LoginScreen({ onAuthed, notice }) {
           queryfloor
         </div>
         <div style={{ fontSize: 12, color: palette.textSecondary, marginBottom: 20 }}>
-          {mode === "login" ? "Apne account mein login karo" : "Naya account banao"}
+          {mode === "signup" ? "Naya account banao" : "Apne account mein login karo"}
         </div>
 
         {notice && <div data-testid="session-notice" style={{ color: palette.amber, fontSize: 11.5, marginBottom: 10 }}>{notice}</div>}
 
-        {mode === "signup" && (
+        {mode === "signup" && signupAvailable && (
           <div style={{ marginBottom: 10 }}>
             <TextInput testId="signup-name-input" value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="Full name" />
           </div>
@@ -953,7 +1163,7 @@ function LoginScreen({ onAuthed, notice }) {
               <Loader2 size={14} className="spin" style={{ animation: "spin 1s linear infinite" }} />
               Signing in...
             </span>
-          ) : mode === "login" ? "Log in" : "Sign up"}
+          ) : mode === "signup" && signupAvailable ? "Sign up" : "Log in"}
         </button>
 
         {(ssoEnabled || samlEnabled) && (
@@ -986,21 +1196,24 @@ function LoginScreen({ onAuthed, notice }) {
           </>
         )}
 
-        <div style={{ fontSize: 11.5, color: palette.textSecondary, textAlign: "center" }}>
-          {mode === "login" ? (
-            <>Naya user ho? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up karo</span></>
-          ) : (
-            <>Pehle se account hai? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in karo</span></>
-          )}
-        </div>
+        {signupAvailable && (
+          <div style={{ fontSize: 11.5, color: palette.textSecondary, textAlign: "center" }}>
+            {mode === "login" ? (
+              <>Naya user ho? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up karo</span></>
+            ) : (
+              <>Pehle se account hai? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in karo</span></>
+            )}
+          </div>
+        )}
       </form>
     </div>
   );
 }
 
-function UserRoleRow({ user, onUpdated }) {
+function UserRoleRow({ user, onUpdated, canGrantOrgAdmin, orgName, showOrgColumn }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(user.group);
+  const [savingRole, setSavingRole] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const save = async () => {
@@ -1014,31 +1227,66 @@ function UserRoleRow({ user, onUpdated }) {
     }
   };
 
+  const changeRole = async (e) => {
+    const newRole = e.target.value;
+    setSavingRole(true);
+    try {
+      await api.updateUserRole(user.id, newRole);
+      onUpdated();
+    } finally {
+      setSavingRole(false);
+    }
+  };
+
   return (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${palette.border}` }}>
-      <div>
+    <tr style={{ borderBottom: `1px solid ${palette.border}` }}>
+      <td style={{ padding: "9px 10px" }}>
         <div style={{ fontSize: 12.5, color: palette.textPrimary }}>{user.name}</div>
         <div style={{ fontSize: 10.5, color: palette.textSecondary }}>{user.email}</div>
-      </div>
-      {editing ? (
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <input
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            style={{ width: 100, background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.textPrimary, fontSize: 12 }}
-          />
-          <PillButton tone="amber" onClick={save}>{saving ? "..." : "Save"}</PillButton>
-          <PillButton onClick={() => { setEditing(false); setValue(user.group); }}>Cancel</PillButton>
-        </div>
-      ) : (
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ fontSize: 10.5, padding: "3px 8px", borderRadius: 5, background: user.group === "superadmin" || user.group === "admin" ? `${palette.amber}22` : palette.surfaceAlt, color: user.group === "superadmin" || user.group === "admin" ? palette.amber : palette.textSecondary }}>
+      </td>
+      {showOrgColumn && (
+        <td style={{ padding: "9px 10px" }}>
+          <span style={{ fontSize: 10.5, padding: "3px 8px", borderRadius: 5, background: palette.surfaceAlt, color: palette.textSecondary }}>
+            {orgName || "no org"}
+          </span>
+        </td>
+      )}
+      <td style={{ padding: "9px 10px" }}>
+        {editing ? (
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              style={{ width: 90, background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.textPrimary, fontSize: 12 }}
+            />
+            <PillButton tone="amber" onClick={save}>{saving ? "..." : "Save"}</PillButton>
+            <PillButton onClick={() => { setEditing(false); setValue(user.group); }}>Cancel</PillButton>
+          </div>
+        ) : (
+          <span style={{ fontSize: 10.5, padding: "3px 8px", borderRadius: 5, background: isOrgAdminUser(user) ? `${palette.amber}22` : palette.surfaceAlt, color: isOrgAdminUser(user) ? palette.amber : palette.textSecondary }}>
             {user.group}
           </span>
-          <PillButton onClick={() => setEditing(true)}><Pencil size={11} /></PillButton>
-        </div>
-      )}
-    </div>
+        )}
+      </td>
+      <td style={{ padding: "9px 10px" }}>
+        {user.role !== "super_admin" ? (
+          <select
+            value={user.role || "member"}
+            onChange={changeRole}
+            disabled={savingRole}
+            style={{ fontSize: 10.5, background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 5, padding: "3px 6px", color: palette.textPrimary }}
+          >
+            <option value="member">member</option>
+            {(canGrantOrgAdmin || user.role === "org_admin") && <option value="org_admin">org_admin</option>}
+          </select>
+        ) : (
+          <span style={{ fontSize: 10.5, color: palette.amber }}>super_admin</span>
+        )}
+      </td>
+      <td style={{ padding: "9px 10px", textAlign: "right" }}>
+        {!editing && <PillButton onClick={() => setEditing(true)}><Pencil size={11} /></PillButton>}
+      </td>
+    </tr>
   );
 }
 
@@ -1866,8 +2114,82 @@ function LearningStoreCard({ activeConnectionId }) {
   );
 }
 
-function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema, voiceEnabled, setVoiceEnabled }) {
+function OrganizationRow({ org, onUpdated }) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(org.name);
+  const [saving, setSaving] = useState(false);
+
+  const saveName = async () => {
+    if (!name.trim()) return;
+    setSaving(true);
+    try {
+      await api.updateOrganization(org.id, { name: name.trim() });
+      setEditing(false);
+      onUpdated();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <tr style={{ borderBottom: `1px solid ${palette.border}` }}>
+      <td style={{ padding: "9px 10px" }}>
+        {editing ? (
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              style={{ width: 140, background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.textPrimary, fontSize: 12 }}
+            />
+            <PillButton tone="amber" onClick={saveName}>{saving ? "..." : "Save"}</PillButton>
+            <PillButton onClick={() => { setEditing(false); setName(org.name); }}>Cancel</PillButton>
+          </div>
+        ) : (
+          <>
+            <div style={{ fontSize: 12.5, color: palette.textPrimary, display: "flex", alignItems: "center", gap: 6 }}>
+              {org.name}
+              <span onClick={() => setEditing(true)} style={{ cursor: "pointer", color: palette.textSecondary, display: "inline-flex" }}><Pencil size={11} /></span>
+            </div>
+            <div style={{ fontSize: 10.5, color: palette.textSecondary }}>{org.slug}</div>
+          </>
+        )}
+      </td>
+      <td style={{ padding: "9px 10px", fontSize: 10.5, color: palette.textSecondary }}>
+        {org.whatsapp_number || "no WhatsApp number set"} {org.plan && `· plan: ${org.plan}`}
+      </td>
+      <td style={{ padding: "9px 10px" }}>
+        <PillButton
+          tone={org.is_active ? "default" : "amber"}
+          onClick={async () => { await api.updateOrganization(org.id, { is_active: !org.is_active }); onUpdated(); }}
+        >
+          {org.is_active ? "Active" : "Disabled"}
+        </PillButton>
+      </td>
+      <td style={{ padding: "9px 10px", textAlign: "right" }}>
+        <PillButton
+          tone="danger"
+          onClick={async () => {
+            if (!confirm(`Delete organization "${org.name}"? Sirf tabhi delete hoga jab isme koi user/connection na ho.`)) return;
+            try {
+              await api.deleteOrganization(org.id);
+              onUpdated();
+            } catch (e) {
+              alert(e.message);
+            }
+          }}
+        >
+          <Trash2 size={11} />
+        </PillButton>
+      </td>
+    </tr>
+  );
+}
+
+function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema, voiceEnabled, setVoiceEnabled, currentUser }) {
   const [showAddConn, setShowAddConn] = useState(false);
+  const [showAddUser, setShowAddUser] = useState(false);
+  const [organizations, setOrganizations] = useState([]);
+  const [showAddOrg, setShowAddOrg] = useState(false);
   const [whatsAppMappings, setWhatsAppMappings] = useState([]);
   const [newWhatsAppSender, setNewWhatsAppSender] = useState("");
   const [newWhatsAppUserId, setNewWhatsAppUserId] = useState("");
@@ -1893,6 +2215,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     if (!q) return true;
     return `${u.name || ""} ${u.email || ""} ${u.group || ""}`.toLowerCase().includes(q);
   });
+  const orgById = Object.fromEntries(organizations.map((o) => [o.id, o.name]));
   const loadWhatsAppMappings = async () => {
     try {
       setWhatsAppMappings(await api.getWhatsAppMappings());
@@ -1906,6 +2229,12 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
   };
   const loadUsers = async () => setUsers(await api.listUsers());
   const loadAuditLog = async () => setAuditLog(await api.getAuditLog());
+  const loadOrganizations = async () => {
+    if (!isSuperAdminUser(currentUser)) return;
+    try {
+      setOrganizations(await api.listOrganizations());
+    } catch { /* not a super_admin, or backend doesn't have it yet — ignore */ }
+  };
 
   useEffect(() => {
     loadRules();
@@ -1913,6 +2242,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     loadUsers();
     loadAuditLog();
     loadWhatsAppMappings();
+    loadOrganizations();
   }, [activeConnectionId]);
 
   const testConn = async (id) => {
@@ -1990,14 +2320,64 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
           ))}
         </SectionCard>
 
-        <SectionCard title="Users & Roles" icon={<Users size={14} color={palette.amber} />}>
+        <SectionCard title="Users & Roles" icon={<Users size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddUser(!showAddUser)}><Plus size={12} /> Add user</PillButton>}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
             Har user ko koi bhi role naam de sakte ho — "hr", "account", "finance" — sirf "admin"/"user" tak limited nahi. Access Rules mein isi role naam se restrictions banti hain.
+            "member"/"org_admin" dropdown se decide hota hai ki user apne organization ka admin hai ya nahi.
           </div>
-          {users.map((u) => (
-            <UserRoleRow key={u.id} user={u} onUpdated={loadUsers} />
-          ))}
+          {showAddUser && <AddUserForm canGrantOrgAdmin={isOrgAdminUser(currentUser)} onSaved={loadUsers} onCancel={() => setShowAddUser(false)} />}
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ borderBottom: `1px solid ${palette.border}` }}>
+                  <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>User</th>
+                  {isSuperAdminUser(currentUser) && <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Organization</th>}
+                  <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Group</th>
+                  <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Role</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => (
+                  <UserRoleRow
+                    key={u.id}
+                    user={u}
+                    canGrantOrgAdmin={isOrgAdminUser(currentUser)}
+                    onUpdated={loadUsers}
+                    orgName={orgById[u.organization_id]}
+                    showOrgColumn={isSuperAdminUser(currentUser)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
         </SectionCard>
+
+        {isSuperAdminUser(currentUser) && (
+          <SectionCard title="Organizations" icon={<Database size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddOrg(!showAddOrg)}><Plus size={12} /> Add organization</PillButton>}>
+            <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
+              Har company apna alag organization hai — apne users, connections, aur data ek dusre se completely alag rehte hain. Sirf tum (super_admin) sabko manage kar sakte ho.
+            </div>
+            {showAddOrg && <AddOrganizationForm onSaved={loadOrganizations} onCancel={() => setShowAddOrg(false)} />}
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr style={{ borderBottom: `1px solid ${palette.border}` }}>
+                    <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Organization</th>
+                    <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>WhatsApp / plan</th>
+                    <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Status</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {organizations.map((o) => (
+                    <OrganizationRow key={o.id} org={o} onUpdated={loadOrganizations} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </SectionCard>
+        )}
 
         <SectionCard title="WhatsApp user mapping" icon={<MessageSquare size={14} color={palette.amber} />}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
@@ -2275,7 +2655,7 @@ export default function App() {
 
   useEffect(() => {
     if (!activeConnectionId) return;
-    if (user.group === "superadmin" || user.group === "admin") {
+    if (isOrgAdminUser(user)) {
       api.getSchema(activeConnectionId).then(setSchema).catch(() => setSchema(null));
     }
     loadSessions(activeConnectionId).then((list) => {
@@ -2383,11 +2763,11 @@ export default function App() {
           .qf-admin-pad { padding: 16px 14px !important; }
         }
       `}</style>
-      <NavRail view={view} setView={setView} isAdmin={user.group === "superadmin" || user.group === "admin"} />
+      <NavRail view={view} setView={setView} isAdmin={isOrgAdminUser(user)} />
       {isMobile && drawerOpen && view === "chat" && (
         <div onClick={() => setDrawerOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 39 }} />
       )}
-      {showSidebar && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={user.group === "superadmin" || user.group === "admin"} isMobile={isMobile} onClose={() => setDrawerOpen(false)} />}
+      {showSidebar && <Sidebar schema={schema} connectionName={activeConnection?.name} sessions={sessions} activeSessionId={sessionId} onSelectSession={selectSession} onNewChat={newChat} onDeleteSession={deleteSession} isAdmin={isOrgAdminUser(user)} isMobile={isMobile} onClose={() => setDrawerOpen(false)} />}
       <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
         <TopBar model={model} setModel={setModel} connections={connections} activeConnectionId={activeConnectionId} setActiveConnectionId={setActiveConnectionId} user={user} onLogout={logout} showMenuButton={isMobile && view === "chat"} onMenuClick={() => setDrawerOpen(true)} isMobile={isMobile} />
 
@@ -2403,10 +2783,10 @@ export default function App() {
               <div style={{ maxWidth: 720, margin: "0 auto" }}>
                 {messages.length === 0 && !loadError && (
                   <div style={{ color: palette.textSecondary, fontSize: 13, textAlign: "center", marginTop: 60 }}>
-                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : user.group === "superadmin" || user.group === "admin" ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
+                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : isOrgAdminUser(user) ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
                   </div>
                 )}
-                {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={user.group === "superadmin" || user.group === "admin"} />)}
+                {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={isOrgAdminUser(user)} />)}
                 {sending && (
                   <div data-testid="sending-indicator" style={{ display: "flex", alignItems: "center", gap: 8, color: palette.textSecondary, fontSize: 12.5 }}>
                     <Loader2 size={13} /> generating SQL...
@@ -2439,8 +2819,8 @@ export default function App() {
               </div>
             </div>
           </>
-        ) : user.group === "superadmin" || user.group === "admin" ? (
-          <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} />
+        ) : isOrgAdminUser(user) ? (
+          <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} currentUser={user} />
         ) : (
           <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>Ye section aapke account ke liye available nahi hai.</div>
         )}

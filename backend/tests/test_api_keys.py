@@ -1,16 +1,10 @@
 """API key authentication — the enterprise-integration alternative to a JWT."""
-import random
-
-
-def _unique_email():
-    return f"apikey_{random.randint(1000000, 9999999)}@test.com"
+from conftest import create_test_user
 
 
 def _signup(client):
-    email = _unique_email()
-    r = client.post("/auth/signup", json={"email": email, "name": "Api Key Test", "password": "pass12345"})
-    assert r.status_code == 200, r.text
-    return r.json()["token"]
+    _, token, _ = create_test_user(name="Api Key Test")
+    return token
 
 
 def _auth(token):

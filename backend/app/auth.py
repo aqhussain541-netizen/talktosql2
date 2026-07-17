@@ -28,9 +28,9 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return bcrypt.checkpw(plain_password.encode("utf-8")[:72], hashed_password.encode("utf-8"))
 
 
-def create_access_token(user_id: int, group: str) -> str:
+def create_access_token(user_id: int, group: str, role: str = "member", organization_id: int | None = None) -> str:
     expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
-    payload = {"sub": str(user_id), "group": group, "exp": expire}
+    payload = {"sub": str(user_id), "group": group, "role": role, "org": organization_id, "exp": expire}
     return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
@@ -94,7 +94,26 @@ def get_current_user(
 
 
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    """Use on routes that only admins should be able to call (managing connections, rules, users)."""
-    if current_user.group != "admin":
+    """
+    Deprecated alias, kept only so any not-yet-migrated route dependency
+    still works during the multi-org rollout — new code should use
+    require_org_admin/require_super_admin instead, which are role-based and
+    therefore org-scoping-aware (this one is not, and only ever checked the
+    literal string "admin", inconsistently with several inline
+    group-in-{"admin","superadmin"} checks elsewhere in main.py).
+    """
+    return require_org_admin(current_user)
+
+
+def require_org_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Use on routes an org_admin (or super_admin) may call — scoped to their own organization by the caller."""
+    if current_user.role not in {"org_admin", "super_admin"}:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin access required")
+    return current_user
+
+
+def require_super_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Use on routes only the platform owner should be able to call (organization management, cross-org data)."""
+    if current_user.role != "super_admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Super admin access required")
     return current_user

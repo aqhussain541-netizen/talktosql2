@@ -8,6 +8,8 @@ delete + recreate).
 """
 import random
 
+from conftest import create_test_user
+
 
 def _auth(token):
     return {"Authorization": f"Bearer {token}"}
@@ -80,11 +82,8 @@ def test_update_missing_connection_returns_404(client, admin_token):
 
 
 def test_update_requires_admin(client, admin_token):
-    import random as _r
     cid = _create(client, admin_token)
     # a plain (non-admin) user
-    email = f"u_{_r.randint(1000000,9999999)}@test.com"
-    client.post("/auth/signup", json={"email": email, "name": "U", "password": "testpass123"})
-    tok = client.post("/auth/login", json={"email": email, "password": "testpass123"}).json()["token"]
+    _, tok, _ = create_test_user()
     r = client.patch(f"/connections/{cid}", json={"host": "x"}, headers=_auth(tok))
     assert r.status_code == 403

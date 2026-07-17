@@ -25,11 +25,16 @@ class InMemoryMultiWindowLimiter:
     implementation below instead — no code change needed.
     """
 
+    # How often (in check() calls) to sweep for fully-expired keys. Not every
+    # call, to keep the common case cheap — see _prune_stale_keys.
+    _PRUNE_EVERY_N_CHECKS = 500
+
     def __init__(self, windows: list[tuple[int, int]], label: str):
         self.windows = windows
         self.label = label
         self._lock = threading.Lock()
         self._hits: dict[str, dict[int, deque]] = defaultdict(lambda: defaultdict(deque))
+        self._check_count = 0
 
     def check(self, key):
         now = time.time()
@@ -47,12 +52,35 @@ class InMemoryMultiWindowLimiter:
             for window_seconds, _ in self.windows:
                 self._hits[key][window_seconds].append(now)
 
+            self._check_count += 1
+            if self._check_count % self._PRUNE_EVERY_N_CHECKS == 0:
+                self._prune_stale_keys(now)
+
+    def _prune_stale_keys(self, now):
+        """
+        Evicts per-key entries whose every window has fully aged out. Without
+        this, `_hits` grows by one permanent dict entry per distinct key
+        (e.g. every IP that ever hit /auth/login, including one-off
+        scanners/bots that never come back) on a long-running single-process
+        deployment (the documented --workers 1 / no-Redis fallback path) —
+        a slow, unbounded memory leak. Must be called with `_lock` already
+        held; runs only every _PRUNE_EVERY_N_CHECKS calls to keep the common
+        case (an active key well within its window) cheap.
+        """
+        stale_keys = [
+            key for key, per_window in self._hits.items()
+            if all(not q or now - q[-1] > window_seconds for window_seconds, q in per_window.items())
+        ]
+        for key in stale_keys:
+            del self._hits[key]
+
     def reset(self):
         """Test-only helper: clears all tracked hits. Not used by the running
         app itself — just here so the test suite can isolate rate-limit state
         between tests instead of every test sharing one process-wide counter."""
         with self._lock:
             self._hits.clear()
+            self._check_count = 0
 
 
 class RedisMultiWindowLimiter:

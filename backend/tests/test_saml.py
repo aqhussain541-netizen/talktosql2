@@ -26,6 +26,7 @@ pytest.importorskip("onelogin.saml2.auth", reason="python3-saml (and its native 
 from app.config import settings
 from app import sso
 from app import saml
+from conftest import create_test_user
 
 
 def _unique_email():
@@ -85,9 +86,9 @@ def test_saml_login_redirects_with_relay_state(client, saml_enabled, monkeypatch
 
 
 def test_saml_acs_provisions_new_user_as_non_admin(client, saml_enabled, monkeypatch):
-    # Seed one throwaway signup first so this isn't the very-first-user
-    # bootstrap case — same reasoning as test_sso.py's equivalent.
-    client.post("/auth/signup", json={"email": _unique_email(), "name": "Seed", "password": "pass12345"})
+    # Seed one user first so this isn't the very-first-user bootstrap case —
+    # same reasoning as test_sso.py's equivalent.
+    create_test_user()
     email = _unique_email()
     _mock_idp_saml(monkeypatch, sub=f"idp-sub-{email}", email=email)
     state = sso.create_sso_state()
@@ -110,10 +111,7 @@ def test_saml_acs_provisions_new_user_as_non_admin(client, saml_enabled, monkeyp
 
 
 def test_saml_acs_links_existing_account_by_email(client, saml_enabled, monkeypatch):
-    email = _unique_email()
-    signup = client.post("/auth/signup", json={"email": email, "name": "Existing User", "password": "pass12345"})
-    assert signup.status_code == 200
-    existing_user_id = signup.json()["user"]["id"]
+    existing_user_id, _, email = create_test_user(name="Existing User")
 
     _mock_idp_saml(monkeypatch, sub=f"idp-sub-link-{email}", email=email)
     state = sso.create_sso_state()
@@ -126,9 +124,7 @@ def test_saml_acs_links_existing_account_by_email(client, saml_enabled, monkeypa
 
 
 def test_saml_acs_rejects_disabled_account(client, saml_enabled, monkeypatch, admin_token):
-    email = _unique_email()
-    signup = client.post("/auth/signup", json={"email": email, "name": "Disabled User", "password": "pass12345"})
-    user_id = signup.json()["user"]["id"]
+    user_id, _, email = create_test_user(name="Disabled User")
     client.patch(f"/users/{user_id}/status", json={"is_active": False},
                  headers={"Authorization": f"Bearer {admin_token}"})
 
@@ -236,7 +232,7 @@ def test_saml_real_signature_verification_end_to_end(client, saml_enabled, monke
     response_xml = _wrap_response_xml(signed, issue_instant=issue_instant)
     b64_response = base64.b64encode(response_xml.encode()).decode()
 
-    client.post("/auth/signup", json={"email": _unique_email(), "name": "Seed", "password": "pass12345"})
+    create_test_user()
     state = sso.create_sso_state()
     r = client.post("/auth/saml/acs", data={"SAMLResponse": b64_response, "RelayState": state}, follow_redirects=False)
     assert r.status_code in (302, 307), r.text

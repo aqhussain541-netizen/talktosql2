@@ -2,9 +2,7 @@
 import random
 import datetime
 
-
-def _unique_email():
-    return f"admin_panel_{random.randint(1000000, 9999999)}@test.com"
+from conftest import create_test_user
 
 
 def _auth(token):
@@ -18,10 +16,7 @@ def test_list_users_includes_is_active(client, admin_token):
 
 
 def test_admin_can_disable_and_reenable_a_user(client, admin_token):
-    email = _unique_email()
-    signup = client.post("/auth/signup", json={"email": email, "name": "Disable Me", "password": "pass12345"})
-    user_id = signup.json()["user"]["id"]
-    user_token = signup.json()["token"]
+    user_id, user_token, _ = create_test_user(name="Disable Me")
 
     r = client.patch(f"/users/{user_id}/status", json={"is_active": False}, headers=_auth(admin_token))
     assert r.status_code == 200
@@ -44,12 +39,8 @@ def test_admin_cannot_disable_own_account(client, admin_token):
 
 
 def test_non_admin_cannot_disable_users(client, admin_token):
-    email = _unique_email()
-    signup = client.post("/auth/signup", json={"email": email, "name": "Regular", "password": "pass12345"})
-    user_token = signup.json()["token"]
-    other_email = _unique_email()
-    other_signup = client.post("/auth/signup", json={"email": other_email, "name": "Other", "password": "pass12345"})
-    other_id = other_signup.json()["user"]["id"]
+    _, user_token, _ = create_test_user(name="Regular")
+    other_id, _, _ = create_test_user(name="Other")
 
     r = client.patch(f"/users/{other_id}/status", json={"is_active": False}, headers=_auth(user_token))
     assert r.status_code == 403
@@ -66,16 +57,21 @@ def test_usage_stats_requires_admin(client, admin_token):
 
 
 def test_usage_stats_pagination(client, admin_token):
-    from app.models import SessionLocal, QueryLog
+    from app.models import SessionLocal, QueryLog, User
 
-    # A distinct user_id per QueryLog row is enough to produce distinct
-    # per_user groups — the user need not exist in the users table for
-    # this grouping/pagination behavior (per_user["email"] is just None then).
+    # /admin/usage-stats is org-scoped, so each QueryLog row needs a real user
+    # in the same organization as admin_token (None, same as admin_token's own
+    # org — see conftest.admin_token) for it to show up in the results at all.
     db = SessionLocal()
     try:
         base_id = random.randint(2000000, 2999999)
         for i in range(5):
-            db.add(QueryLog(user_id=base_id + i, question="q", generated_sql="SELECT 1", status="ok"))
+            u = User(email=f"stats_user_{base_id + i}@test.com", name="Stats User",
+                      password_hash="unused", organization_id=None)
+            db.add(u)
+            db.commit()
+            db.refresh(u)
+            db.add(QueryLog(user_id=u.id, question="q", generated_sql="SELECT 1", status="ok"))
         db.commit()
     finally:
         db.close()
@@ -107,12 +103,23 @@ def test_usage_stats_rejects_invalid_pagination(client, admin_token):
 
 
 def test_usage_stats_date_range_filter(client, admin_token):
-    from app.models import SessionLocal, QueryLog
+    from app.models import SessionLocal, QueryLog, User
 
+    # Same org-scoping requirement as test_usage_stats_pagination — QueryLog
+    # rows only show up for users in admin_token's organization (None).
     db = SessionLocal()
     try:
-        old_user_id = random.randint(3000000, 3999999)
-        recent_user_id = random.randint(4000000, 4999999)
+        old_id = random.randint(3000000, 3999999)
+        recent_id = random.randint(4000000, 4999999)
+        old_user = User(email=f"old_{old_id}@test.com", name="Old User", password_hash="unused", organization_id=None)
+        recent_user = User(email=f"recent_{recent_id}@test.com", name="Recent User", password_hash="unused", organization_id=None)
+        db.add(old_user)
+        db.add(recent_user)
+        db.commit()
+        db.refresh(old_user)
+        db.refresh(recent_user)
+        old_user_id = old_user.id
+        recent_user_id = recent_user.id
         old_log = QueryLog(
             user_id=old_user_id, question="old", generated_sql="SELECT 1", status="ok",
             created_at=datetime.datetime(2020, 1, 1),

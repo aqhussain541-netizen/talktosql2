@@ -6,16 +6,17 @@ everyone (backward compatible); once groups are assigned, only those groups
 """
 import random
 
+from conftest import create_test_user
+
 
 def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
 def _make_user(client, group=None):
-    """Signs up a regular user; optionally sets their group (needs an admin)."""
-    email = f"acc_{random.randint(1000000, 9999999)}@test.com"
-    client.post("/auth/signup", json={"email": email, "name": "U", "password": "testpass123"})
-    token = client.post("/auth/login", json={"email": email, "password": "testpass123"}).json()["token"]
+    """Creates a regular user (same org as admin_token — organization_id=None);
+    optionally sets their group (needs an admin)."""
+    _, token, email = create_test_user()
     return email, token
 
 

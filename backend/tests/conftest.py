@@ -62,30 +62,95 @@ def _reset_rate_limiters():
     yield
 
 
-@pytest.fixture
-def admin_token(client):
+def create_test_user(email=None, name="Test User", password="testpass123",
+                      group="user", role="member", organization_id=None, is_active=True):
     """
-    Signs up a fresh user and promotes them to admin directly in the DB (same
-    approach as promote_admin.py) — NOT by relying on the "first signup becomes
-    admin" bootstrap rule, since this fixture can run anywhere in the suite
-    after other tests have already created users. get_current_user re-reads
-    `group` from the DB on every request, so the already-issued token's stale
-    JWT "group" claim doesn't matter — only the DB row does.
+    Creates a User directly via the ORM and returns (user_id, token, email).
+
+    Public self-serve signup is disabled after the very first account (see
+    main.py's /auth/signup — it now 403s for everyone except a genuinely
+    empty users table), so it can no longer be used as a general-purpose
+    test user factory the way it used to be. This is the replacement: same
+    end result (a real row + a valid JWT), without depending on an endpoint
+    that only ever succeeds once per test session.
     """
     import random
+    from app.auth import hash_password, create_access_token
     from app.models import SessionLocal, User
-    email = f"admin_{random.randint(100000,999999)}@test.com"
-    r = client.post("/auth/signup", json={"email": email, "name": "Test Admin", "password": "testpass123"})
-    assert r.status_code == 200, r.text
-    token = r.json()["token"]
-    user_id = r.json()["user"]["id"]
+
+    if email is None:
+        email = f"testuser_{random.randint(1000000, 9999999)}@test.com"
 
     db = SessionLocal()
     try:
-        user = db.query(User).get(user_id)
-        user.group = "admin"
+        user = User(
+            email=email, name=name, password_hash=hash_password(password),
+            group=group, role=role, organization_id=organization_id, is_active=is_active,
+        )
+        db.add(user)
         db.commit()
+        db.refresh(user)
+        user_id = user.id
     finally:
         db.close()
 
+    token = create_access_token(user_id, group, role, organization_id)
+    return user_id, token, email
+
+
+@pytest.fixture
+def admin_token(client):
+    """org_admin, no organization (matches historical behavior of this
+    fixture — tests using it don't exercise org-scoping specifically)."""
+    _, token, _ = create_test_user(name="Test Admin", group="admin", role="org_admin")
     return token
+
+
+@pytest.fixture
+def super_admin_token(client):
+    _, token, _ = create_test_user(name="Test Super Admin", group="admin", role="super_admin")
+    return token
+
+
+def _make_org_admin(client, org_label):
+    """Creates a brand-new Organization plus an org_admin user scoped to it.
+    Returns a dict {token, org_id, user_id, email} — the building block every
+    cross-org isolation test needs (two calls to this = two orgs that must
+    never see each other's data)."""
+    import random
+    from app.models import SessionLocal, Organization
+
+    suffix = random.randint(100000, 999999)
+    db = SessionLocal()
+    try:
+        org = Organization(name=f"Test Org {org_label} {suffix}", slug=f"test-org-{org_label.lower()}-{suffix}")
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+        org_id = org.id
+    finally:
+        db.close()
+
+    user_id, token, email = create_test_user(
+        email=f"orgadmin_{org_label.lower()}_{suffix}@test.com", name=f"{org_label} Admin",
+        group="admin", role="org_admin", organization_id=org_id,
+    )
+    return {"token": token, "org_id": org_id, "user_id": user_id, "email": email}
+
+
+@pytest.fixture
+def org_admin_a(client):
+    """org_admin for organization A — pair with org_admin_b in cross-org tests."""
+    return _make_org_admin(client, "A")
+
+
+@pytest.fixture
+def org_admin_b(client):
+    """org_admin for organization B — a second, independent organization from org_admin_a."""
+    return _make_org_admin(client, "B")
+
+
+# Backward/alternate name matching the multi-org retrofit plan's wording.
+@pytest.fixture
+def second_org_admin_token(org_admin_b):
+    return org_admin_b["token"]
