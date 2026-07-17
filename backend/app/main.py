@@ -533,7 +533,17 @@ def _transcribe_whatsapp_audio(media_url: str) -> str:
     if not media_url:
         return ""
     if not settings.GROQ_API_KEY:
+        logger.warning(
+            "WhatsApp audio transcription skipped — GROQ_API_KEY not set",
+            extra={"event": "whatsapp_audio_no_groq_key", "media_url": media_url},
+        )
         return ""
+    if not settings.TWILIO_ACCOUNT_SID or not settings.TWILIO_AUTH_TOKEN:
+        logger.warning(
+            "WhatsApp audio transcription attempting unauthenticated media fetch — "
+            "TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN not set, Twilio will likely reject with 401",
+            extra={"event": "whatsapp_audio_no_twilio_creds", "media_url": media_url},
+        )
 
     try:
         import httpx
@@ -551,7 +561,23 @@ def _transcribe_whatsapp_audio(media_url: str) -> str:
             model="whisper-large-v3",
             response_format="text",
         )
-        return str(transcription).strip()
+        result = str(transcription).strip()
+        logger.info(
+            "WhatsApp audio transcribed successfully",
+            extra={"event": "whatsapp_audio_transcribed", "media_url": media_url, "transcript_length": len(result)},
+        )
+        return result
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "WhatsApp audio media fetch failed",
+            extra={
+                "event": "whatsapp_audio_fetch_failed",
+                "media_url": media_url,
+                "status_code": exc.response.status_code,
+                "response_body": exc.response.text[:300],
+            },
+        )
+        return ""
     except Exception as exc:
         logger.warning(
             "WhatsApp audio transcription failed",
