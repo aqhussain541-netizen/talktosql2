@@ -1415,13 +1415,20 @@ class CreateUserIn(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     group: str = "user"
     role: str = "member"  # org_admin may only set "member" or "org_admin" (never super_admin)
+    # Only honored for a super_admin caller (see org_scope.stamp_organization_id)
+    # — lets the platform owner create a user (incl. an org_admin) directly
+    # inside a specific company's org. Ignored for org_admin/member, who
+    # always get their own org regardless of what's sent here.
+    organization_id: int | None = None
 
 
 @app.post("/users")
 def create_user(payload: CreateUserIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
     """org_admin creates an account directly in their own org (temp password,
     no invite-link flow — see the multi-org retrofit plan's locked-in
-    decisions). super_admin may do the same for any org via organization_id."""
+    decisions). super_admin may do the same for any org via organization_id
+    — e.g. to add another org_admin to a company without needing that
+    company's own org_admin to do it."""
     if db.query(User).filter(User.email == payload.email).first():
         raise HTTPException(400, "An account with this email already exists")
     if payload.role == "super_admin" and current_user.role != "super_admin":
@@ -1435,7 +1442,7 @@ def create_user(payload: CreateUserIn, current_user: User = Depends(require_org_
         password_hash=hash_password(payload.password),
         group=payload.group,
         role=payload.role,
-        organization_id=current_user.organization_id,
+        organization_id=stamp_organization_id(payload.organization_id, current_user),
     )
     db.add(user)
     db.commit()

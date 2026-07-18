@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -564,14 +564,27 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
                 <div
                   data-testid="change-password-button"
                   onClick={() => { setShowChangePassword(true); setPwMessage(null); }}
-                  style={{ padding: "8px 12px", fontSize: 12, color: palette.textPrimary, cursor: "pointer", borderBottom: `1px solid ${palette.border}` }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = palette.surfaceAlt; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+                  style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 12px", fontSize: 12, color: palette.textPrimary, cursor: "pointer", borderBottom: `1px solid ${palette.border}` }}
                 >
-                  Change password
+                  <KeyRound size={13} color={palette.textSecondary} /> Change password
                 </div>
-                <div data-testid="logout-button" onClick={() => onLogout()} style={{ padding: "8px 12px", fontSize: 12, color: palette.danger, cursor: "pointer" }}>Log out</div>
+                <div
+                  data-testid="logout-button"
+                  onClick={() => onLogout()}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = `${palette.danger}14`; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+                  style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 12px", fontSize: 12, color: palette.danger, cursor: "pointer" }}
+                >
+                  <LogOut size={13} /> Log out
+                </div>
               </>
             ) : (
               <div style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: palette.textPrimary, fontWeight: 600, marginBottom: 2 }}>
+                  <KeyRound size={13} color={palette.amber} /> Change password
+                </div>
                 <input
                   type="password"
                   value={pwForm.current_password}
@@ -756,17 +769,26 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
   );
 }
 
-function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin }) {
-  const [form, setForm] = useState({ name: "", email: "", password: "", group: "user", role: "member" });
+function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin, organizations, isSuperAdmin }) {
+  const [form, setForm] = useState({ name: "", email: "", password: "", group: "user", role: "member", organization_id: "" });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
   const [created, setCreated] = useState(null);
+
+  useEffect(() => {
+    if (isSuperAdmin && organizations.length && !form.organization_id) {
+      setForm((f) => ({ ...f, organization_id: String(organizations[0].id) }));
+    }
+  }, [isSuperAdmin, organizations]);
 
   const save = async () => {
     setSaving(true);
     setError(null);
     try {
-      const res = await api.createUser(form);
+      const payload = { ...form };
+      if (isSuperAdmin) payload.organization_id = form.organization_id ? Number(form.organization_id) : null;
+      else delete payload.organization_id;
+      const res = await api.createUser(payload);
       setCreated(res);
       onSaved();
     } catch (e) {
@@ -799,10 +821,18 @@ function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin }) {
           <option value="member">Member</option>
           {canGrantOrgAdmin && <option value="org_admin">Org Admin</option>}
         </select>
+        {isSuperAdmin && (
+          <select value={form.organization_id} onChange={(e) => setForm({ ...form, organization_id: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+            {organizations.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+          </select>
+        )}
       </div>
+      {isSuperAdmin && !organizations.length && (
+        <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>Pehle "Organizations" section se ek organization banao — usse pehle yahan user create nahi ho sakta.</div>
+      )}
       {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
-        <PillButton tone="amber" onClick={save}>{saving ? "Saving..." : "Create user"}</PillButton>
+        <PillButton tone="amber" onClick={save} disabled={isSuperAdmin && !organizations.length}>{saving ? "Saving..." : "Create user"}</PillButton>
         <PillButton onClick={onCancel}>Cancel</PillButton>
       </div>
     </div>
@@ -2322,10 +2352,19 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
 
         <SectionCard title="Users & Roles" icon={<Users size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddUser(!showAddUser)}><Plus size={12} /> Add user</PillButton>}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-            Har user ko koi bhi role naam de sakte ho — "hr", "account", "finance" — sirf "admin"/"user" tak limited nahi. Access Rules mein isi role naam se restrictions banti hain.
-            "member"/"org_admin" dropdown se decide hota hai ki user apne organization ka admin hai ya nahi.
+            {isSuperAdminUser(currentUser)
+              ? "Super admin kisi bhi organization ke liye seedha admin/member bana sakta hai (dropdown se organization choose karo) — ya us organization ka apna org_admin bhi khud bana sakta hai."
+              : "Har user ko koi bhi role naam de sakte ho — \"hr\", \"account\", \"finance\" — sirf \"admin\"/\"user\" tak limited nahi. Access Rules mein isi role naam se restrictions banti hain. \"member\"/\"org_admin\" dropdown se decide hota hai ki user apne organization ka admin hai ya nahi."}
           </div>
-          {showAddUser && <AddUserForm canGrantOrgAdmin={isOrgAdminUser(currentUser)} onSaved={loadUsers} onCancel={() => setShowAddUser(false)} />}
+          {showAddUser && (
+            <AddUserForm
+              canGrantOrgAdmin={isOrgAdminUser(currentUser)}
+              isSuperAdmin={isSuperAdminUser(currentUser)}
+              organizations={organizations}
+              onSaved={loadUsers}
+              onCancel={() => setShowAddUser(false)}
+            />
+          )}
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
               <thead>
