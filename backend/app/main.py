@@ -45,7 +45,7 @@ from app.auth import (
     generate_api_key, hash_api_key,
 )
 from app.org_scope import get_owned_connection, get_owned_user, org_scoped, stamp_organization_id
-from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection
+from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection, probe_read_only
 from app.schema_fetcher import fetch_schema, schema_to_prompt_string
 from app.access_rules import (
     get_blocked_columns, get_blocked_tables, get_row_level_rules, apply_row_level_filters, MissingIdentityMappingError
@@ -1094,7 +1094,22 @@ def test_saved_connection(connection_id: int, current_user: User = Depends(requi
                                    conn.username, conn.encrypted_password)
     conn.status = "connected" if ok else "error"
     db.commit()
-    return {"success": ok, "message": message}
+
+    # Safety check: warn the admin if these credentials can write to the
+    # customer's database (this app only ever needs SELECT). Best-effort and
+    # never blocks the connection — see db_connector.probe_read_only.
+    read_only = None
+    if ok:
+        try:
+            engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port,
+                                       conn.database, conn.username, conn.encrypted_password)
+            verdict, ro_message = probe_read_only(engine, conn.db_type)
+            read_only = verdict
+            message = f"{message} · {ro_message}"
+        except Exception as e:
+            logger.warning(f"Read-only probe failed (non-fatal) for connection {conn.id}: {e}")
+
+    return {"success": ok, "message": message, "read_only": read_only}
 
 
 @app.delete("/connections/{connection_id}")
