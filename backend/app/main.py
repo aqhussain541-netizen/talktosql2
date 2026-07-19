@@ -789,11 +789,22 @@ def _resolve_whatsapp_connection(db: Session, to_number_raw: str, explicit_conne
     rejected outright rather than silently falling through to some other
     org's connection.
     """
-    if explicit_connection_id is not None:
-        return db.query(Connection).get(explicit_connection_id)
-
     normalized_to = re.sub(r"(?i)^whatsapp:", "", (to_number_raw or "").strip()).strip()
     any_routing_configured = db.query(Organization).filter(Organization.whatsapp_number.isnot(None)).first() is not None
+
+    if explicit_connection_id is not None:
+        connection = db.query(Connection).get(explicit_connection_id)
+        if connection is None:
+            return None
+        # Cross-org guard: once per-org routing is configured, an explicit
+        # connection_id can't be used to reach a connection outside the org
+        # the inbound "To" number belongs to. Preserves the legacy dev path
+        # (no org has a whatsapp_number, or no "To" supplied): explicit id wins.
+        if any_routing_configured and normalized_to:
+            org = db.query(Organization).filter(Organization.whatsapp_number == normalized_to).first()
+            if org is None or connection.organization_id != org.id:
+                return None
+        return connection
 
     if normalized_to:
         org = db.query(Organization).filter(Organization.whatsapp_number == normalized_to).first()
@@ -1193,6 +1204,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
 
 @app.get("/connections/{connection_id}/schema-profile")
 def get_schema_profile(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)  # 404 on cross-org / missing (super_admin bypasses)
     row = db.query(SchemaProfile).get(connection_id)
     if not row:
         return {"profiled": False}
@@ -1427,6 +1439,8 @@ def update_user_role(user_id: int, payload: UpdateUserRoleIn, current_user: User
     if new_role == "super_admin" and current_user.role != "super_admin":
         raise HTTPException(403, "Only a super_admin can grant super_admin")
     user = get_owned_user(user_id, current_user, db)
+    if user.role == "super_admin" and current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can modify a super_admin")
     user.role = new_role
     db.commit()
     return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
@@ -1444,6 +1458,8 @@ def update_user_status(user_id: int, payload: UpdateUserStatusIn, current_user: 
     if user_id == current_user.id and not payload.is_active:
         raise HTTPException(400, "You cannot disable your own account")
     user = get_owned_user(user_id, current_user, db)
+    if user.role == "super_admin" and current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can modify a super_admin")
     user.is_active = payload.is_active
     db.commit()
     return {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "is_active": user.is_active}
@@ -1833,6 +1849,7 @@ class UserCapabilityOverrideIn(BaseModel):
 def set_capability_override(payload: UserCapabilityOverrideIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Upsert: one override row per (user, connection, table)."""
     get_owned_connection(payload.connection_id, current_user, db)
+    get_owned_user(payload.user_id, current_user, db)  # forged cross-org user_id -> 404
     existing = db.query(UserCapabilityOverride).filter(
         UserCapabilityOverride.user_id == payload.user_id,
         UserCapabilityOverride.connection_id == payload.connection_id,
@@ -1882,6 +1899,7 @@ def delete_capability_override(override_id: int, current_user: User = Depends(re
 @app.post("/identity-map")
 def add_identity_map(payload: IdentityMapIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     get_owned_connection(payload.connection_id, current_user, db)
+    get_owned_user(payload.user_id, current_user, db)  # forged cross-org user_id -> 404
     mapping = UserIdentityMap(**payload.dict())
     db.add(mapping)
     db.commit()
@@ -1909,6 +1927,7 @@ def update_identity_map(map_id: int, payload: IdentityMapIn, current_user: User 
     if not mapping:
         raise HTTPException(404, "Mapping not found")
     get_owned_connection(mapping.connection_id, current_user, db)
+    get_owned_user(payload.user_id, current_user, db)  # repointing to a cross-org user -> 404
     mapping.user_id = payload.user_id
     mapping.table_name = payload.table_name
     mapping.match_column = payload.match_column
@@ -2604,7 +2623,10 @@ class VoiceSettingIn(BaseModel):
 
 
 @app.patch("/settings/voice")
-def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    # Voice is an intentional platform-global cosmetic toggle (single app_settings
+    # key, read globally incl. by the unauthenticated /auth/config) — so the WRITE
+    # is restricted to the platform owner (super_admin), not per-org admins.
     row = db.query(AppSetting).get(VOICE_SETTING_KEY)
     if row:
         row.value = "true" if payload.enabled else "false"
