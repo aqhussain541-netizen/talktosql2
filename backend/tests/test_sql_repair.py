@@ -22,14 +22,13 @@ class _FakeResponse:
 
 
 def _install_fake_groq(monkeypatch, response_json: dict):
-    def fake_create(**kwargs):
-        return _FakeResponse(json.dumps(response_json))
+    # repair_sql now goes through app.llm_provider.generate_completion (provider-
+    # aware) rather than instantiating a Groq client directly, so patch that —
+    # it returns a dict whose "content" is the raw model string.
+    def fake_generate_completion(**kwargs):
+        return {"content": json.dumps(response_json)}
 
-    class FakeClient:
-        def __init__(self, api_key, base_url=None):
-            self.chat = type("C", (), {"completions": type("Comp", (), {"create": staticmethod(fake_create)})()})()
-
-    monkeypatch.setattr(sql_repair_module, "Groq", FakeClient)
+    monkeypatch.setattr(sql_repair_module, "generate_completion", fake_generate_completion)
     monkeypatch.setattr(sql_repair_module.settings, "GROQ_API_KEY", "test-dummy-key")
 
 

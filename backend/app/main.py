@@ -52,7 +52,7 @@ from app.access_rules import (
 )
 from app.sql_validator import (
     validate_select_only, enforce_row_limit, check_no_blocked_tables,
-    contains_aggregate, has_where_clause, SQLValidationError
+    contains_aggregate, has_where_clause, find_unknown_tables, SQLValidationError
 )
 from app.capabilities import get_capability, get_all_capabilities_for_group, get_effective_capabilities
 from app.sql_generator import generate_sql, summarize_result, LLMGenerationError, DEFAULT_SYSTEM_PROMPT
@@ -62,6 +62,7 @@ from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
 from app.input_sanitizer import validate_identifier, sanitize_free_text
 from app import sso
 from app.sso_code_store import sso_code_store
+from app.twilio_verify import verify_signature as verify_twilio_signature, reconstruct_url
 from app.llm_provider import resolve_provider_and_model
 
 try:
@@ -638,6 +639,30 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     question to the existing chat/query pipeline and returns a TwiML response."""
     start_time = time.time()
     form = await request.form()
+
+    # SECURITY: prove this POST actually came from Twilio before doing anything
+    # with it. /whatsapp is necessarily unauthenticated (Twilio can't send a
+    # bearer token), so an X-Twilio-Signature check is the ONLY thing standing
+    # between the open internet and running SQL on a customer's database.
+    # Fail closed: reject if the signature is missing/wrong, or (in production)
+    # if no auth token is configured to check against at all.
+    signature = request.headers.get("X-Twilio-Signature", "")
+    form_params = {k: v for k, v in form.items()}
+    if settings.TWILIO_AUTH_TOKEN:
+        url = reconstruct_url(request)
+        if not verify_twilio_signature(settings.TWILIO_AUTH_TOKEN, signature, url, form_params):
+            logger.warning(
+                "WhatsApp webhook rejected: invalid Twilio signature",
+                extra={"event": "whatsapp_bad_signature", "url": url},
+            )
+            return Response(status_code=403, content="Invalid signature")
+    elif settings.ENV == "production":
+        logger.error(
+            "WhatsApp webhook rejected: TWILIO_AUTH_TOKEN not set (cannot verify sender in production)",
+            extra={"event": "whatsapp_no_auth_token"},
+        )
+        return Response(status_code=403, content="Webhook not configured")
+    # else: development without a token — allowed for local testing only.
 
     message_body = (form.get("Body") or form.get("body") or "").strip()
     sender = (form.get("From") or form.get("from") or "unknown").strip()
@@ -2225,6 +2250,19 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         """
         checked_sql = validate_select_only(sql_to_check)
         check_no_blocked_tables(checked_sql, blocked_tables)
+
+        # Anti-hallucination guard: if the LLM referenced a table that doesn't
+        # exist in the real schema, don't execute it (a bogus table usually
+        # means an invented answer, or at best a confusing raw DB error). Raise
+        # as a QueryExecutionError so it flows into the SAME one-shot SQL Repair
+        # path as a real execution mistake — repair gets the actual schema and
+        # can correct the table name instead of us returning garbage.
+        unknown = find_unknown_tables(checked_sql, full_schema.keys())
+        if unknown:
+            raise QueryExecutionError(
+                f"Query references table(s) not in the schema: {', '.join(sorted(unknown))}. "
+                f"Use only tables that exist in the provided schema."
+            )
 
         # Capability checks are per-table AND per-user (role default + any
         # individual override). A role can set a specific table's rule, OR a

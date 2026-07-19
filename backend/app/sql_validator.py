@@ -5,6 +5,33 @@ from sqlparse.sql import Statement
 BLOCKED_KEYWORDS = {
     "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE",
     "CREATE", "GRANT", "REVOKE", "EXEC", "EXECUTE", "MERGE", "REPLACE",
+    # Read-that-writes / statement forms that a bare "must start with SELECT"
+    # check doesn't stop on its own:
+    "INTO",        # SELECT ... INTO <newtable> / INTO OUTFILE / INTO DUMPFILE = a write
+    "COPY",        # Postgres COPY ... TO/FROM (incl. COPY ... TO PROGRAM = RCE)
+    "CALL", "DO", "VACUUM", "ANALYZE", "SET", "RESET", "LOCK",
+    "WAITFOR",     # MSSQL time-delay DoS
+    "DBLINK",      # cross-DB / SSRF-ish
+    "ATTACH", "DETACH",  # SQLite
+}
+
+# Functions that let a *read-only-looking* SELECT exfiltrate files, run
+# commands, or hold a connection open (resource-exhaustion DoS). The first
+# token can legitimately be SELECT, so the keyword check above never catches
+# these — they must be blocked by name. Checked with a word boundary, so a
+# column like "sleep_hours" or "file_load_id" is NOT a false positive (there's
+# no boundary across the underscore).
+BLOCKED_FUNCTIONS = {
+    # Postgres — file/OS access + sleep
+    "pg_sleep", "pg_sleep_for", "pg_read_file", "pg_read_binary_file",
+    "pg_ls_dir", "pg_stat_file", "lo_import", "lo_export", "pg_ls_logdir",
+    "pg_terminate_backend", "pg_cancel_backend", "dblink", "dblink_exec",
+    # MySQL — sleep/DoS + file access
+    "sleep", "benchmark", "load_file",
+    # MSSQL — command exec / remote data
+    "xp_cmdshell", "openrowset", "opendatasource", "xp_dirtree", "xp_fileexist",
+    # generic huge-cartesian DoS helper
+    "generate_series",
 }
 
 
@@ -44,18 +71,85 @@ def validate_select_only(sql: str) -> str:
         if re.search(rf"\b{keyword}\b", upper_sql):
             raise SQLValidationError(f"Blocked keyword detected: {keyword}")
 
+    # A SELECT can still smuggle file-read / OS-exec / sleep functions past the
+    # "starts with SELECT" gate (e.g. SELECT pg_read_file('/etc/passwd')), so
+    # block those by name too — this is NOT covered by the read-only DB role
+    # alone (some of these are readable by ordinary roles).
+    for func in BLOCKED_FUNCTIONS:
+        if re.search(rf"\b{func}\b", sql, re.IGNORECASE):
+            raise SQLValidationError(f"Blocked function detected: {func}")
+
     if ";" in sql:
         raise SQLValidationError("Statement chaining (;) is not allowed.")
 
     return sql
 
 
+_LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\s*(?:,\s*(\d+))?", re.IGNORECASE)
+
+
 def enforce_row_limit(sql: str, max_rows: int) -> str:
-    """Appends a LIMIT clause if the LLM didn't include one, or the existing one exceeds the cap."""
-    upper_sql = sql.upper()
-    if "LIMIT" in upper_sql:
-        return sql  # trust an existing LIMIT for MVP; Phase 2 can parse and cap it precisely
-    return f"{sql.rstrip(';')} LIMIT {max_rows}"
+    """
+    Guarantees the query returns at most `max_rows`. Previous version did a
+    naive `if "LIMIT" in sql` substring check, which (a) matched incidental
+    text like a string literal 'no limit' and skipped adding a cap, and
+    (b) blindly trusted an existing `LIMIT 100000000`. This parses the real
+    LIMIT clause with a word boundary and CLAMPS the row count down to the cap
+    instead of trusting whatever the LLM wrote.
+    """
+    sql = sql.rstrip(";")
+    m = _LIMIT_RE.search(sql)
+    if not m:
+        return f"{sql} LIMIT {max_rows}"
+    # MySQL "LIMIT offset, count": the row count is the second number.
+    if m.group(2) is not None:
+        count = int(m.group(2))
+        if count > max_rows:
+            return sql[:m.start()] + f"LIMIT {m.group(1)}, {max_rows}" + sql[m.end():]
+        return sql
+    # "LIMIT count" (optionally "... OFFSET n", which we leave untouched).
+    if int(m.group(1)) > max_rows:
+        return sql[:m.start()] + f"LIMIT {max_rows}" + sql[m.end():]
+    return sql
+
+
+_TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+([`\"\[]?[\w.]+[`\"\]]?)", re.IGNORECASE)
+_CTE_NAME_RE = re.compile(r"([`\"\[]?\w+[`\"\]]?)\s+AS\s*\(", re.IGNORECASE)
+
+
+def _strip_ident(raw: str) -> str:
+    """Normalise an identifier: drop surrounding quotes/brackets and any
+    schema/database qualifier (schema.table -> table), lowercased."""
+    name = raw.strip('`"[]')
+    if "." in name:
+        name = name.split(".")[-1]
+    return name.strip('`"[]').lower()
+
+
+def referenced_base_tables(sql: str) -> set:
+    """Best-effort set of base-table names a query reads from (the identifier
+    right after FROM/JOIN). Subqueries — FROM (SELECT ...) — are skipped
+    because a '(' isn't captured. CTE names (WITH x AS (...)) are excluded so
+    they aren't mistaken for missing base tables."""
+    cte_names = {_strip_ident(m.group(1)) for m in _CTE_NAME_RE.finditer(sql)}
+    tables = set()
+    for m in _TABLE_REF_RE.finditer(sql):
+        name = _strip_ident(m.group(1))
+        if name and name not in cte_names:
+            tables.add(name)
+    return tables
+
+
+def find_unknown_tables(sql: str, known_tables) -> set:
+    """
+    Anti-hallucination guard: which FROM/JOIN base tables in `sql` do NOT exist
+    in the real schema. A non-empty result means the LLM invented a table — the
+    query must not run as-is (the caller routes it to SQL Repair with the real
+    schema instead of executing garbage that returns a plausible-but-wrong
+    answer or a raw DB error).
+    """
+    known = {str(t).lower() for t in known_tables}
+    return {t for t in referenced_base_tables(sql) if t not in known}
 
 
 def check_no_blocked_tables(sql: str, blocked_tables: set) -> None:
