@@ -12,28 +12,29 @@ class QueryTimeoutError(QueryExecutionError):
     pass
 
 
+_TIMEOUT_MARKERS = (
+    "statement timeout", "canceling statement", "max_execution_time",
+    "max_statement_time", "hyt00", "interrupted", "query interrupted",
+)
+
+
 def _run_query(engine: Engine, sql: str, timeout_seconds: int) -> dict:
+    # The real DB-side statement timeout is now installed once, per connection,
+    # inside db_connector.get_engine (per-dialect: Postgres/MySQL/MSSQL/SQLite).
+    # See db_connector.get_engine for the per-dialect timeout hooks.
     with engine.connect() as conn:
-        dialect = engine.dialect.name
-
-        # Dialect-specific session-level timeouts: these actually cancel the
-        # query server-side, not just the API's wait for it.
-        if dialect == "postgresql":
-            conn.exec_driver_sql(f"SET statement_timeout = {timeout_seconds * 1000}")
-        elif dialect == "mysql":
-            # max_execution_time is milliseconds and only applies to SELECT —
-            # fine here since sql_validator.py only ever lets SELECT through.
-            conn.exec_driver_sql(f"SET SESSION max_execution_time = {timeout_seconds * 1000}")
-        # mssql: no reliable session-level SQL statement for this: SQL Server's
-        # query governor cost limit isn't a time-based timeout, and setting it
-        # requires sysadmin. Relying on the thread-based wall-clock cutoff below
-        # for this dialect (and any other one not listed here) instead.
-
         result = conn.execute(text(sql))
         columns = list(result.keys())
-        rows = [list(row) for row in result.fetchall()]
+        # Bounded fetch: never pull an unbounded result set into memory. Fetch
+        # one more than MAX_ROWS so we can tell whether the result was truncated.
+        fetched = result.fetchmany(settings.MAX_ROWS + 1)
 
-    return {"columns": columns, "rows": rows, "row_count": len(rows)}
+    truncated = len(fetched) > settings.MAX_ROWS
+    if truncated:
+        fetched = fetched[:settings.MAX_ROWS]
+    rows = [list(row) for row in fetched]
+
+    return {"columns": columns, "rows": rows, "row_count": len(rows), "truncated": truncated}
 
 
 def estimate_table_row_counts(engine: Engine) -> dict:
@@ -76,20 +77,20 @@ def estimate_table_row_counts(engine: Engine) -> dict:
 def execute_query(engine: Engine, sql: str, timeout_seconds: int = None) -> dict:
     """
     Executes a validated, read-only SQL statement against the client DB.
-    Returns {"columns": [...], "rows": [[...], ...], "row_count": int}
+    Returns {"columns": [...], "rows": [[...], ...], "row_count": int,
+    "truncated": bool} — `truncated` is True when the result exceeded MAX_ROWS
+    and only the first MAX_ROWS were kept.
 
     Timeout strategy (dialect-agnostic, since a customer's DB type isn't
     known/fixed for this product):
-    - Postgres/MySQL: a real session-level timeout is set first, so the DB
-      itself cancels the query server-side.
-    - Any dialect (including MSSQL, SQLite, or one not explicitly handled
-      above): a hard wall-clock cutoff via a worker thread, so the API request
-      itself never hangs indefinitely even if the underlying DB keeps running
-      the query in the background. This is a safety net for the API/user
-      experience, NOT a guarantee that the client DB's own resources are freed —
-      for dialects without a native timeout, a genuinely stuck query can still
-      consume DB-side resources after this function has already returned an
-      error to the user. Flagging this limitation rather than hiding it.
+    - Every dialect (Postgres/MySQL/MSSQL/SQLite) now has a REAL DB-side
+      statement timeout, installed once per connection in
+      db_connector.get_engine — so the customer's database itself aborts a
+      runaway query rather than letting it keep consuming DB resources after
+      the API has moved on.
+    - On top of that, a hard wall-clock cutoff via a worker thread is the
+      UNIVERSAL fallback, so the API request never hangs indefinitely even if
+      a particular driver/dialect fails to honor its statement timeout.
 
     Always runs through a connection using the read-only role configured on
     db_connector.get_engine — this function does not grant any extra privileges.
@@ -123,4 +124,11 @@ def execute_query(engine: Engine, sql: str, timeout_seconds: int = None) -> dict
         )
     except Exception as e:
         pool.shutdown(wait=False)
+        # If the DB-side statement timeout fired, surface it as a timeout for a
+        # clearer message rather than a generic execution error.
+        if any(marker in str(e).lower() for marker in _TIMEOUT_MARKERS):
+            raise QueryTimeoutError(
+                f"Query was aborted by the database's statement timeout "
+                f"(~{timeout_seconds}s). Narrow the question (add filters/date range) and try again."
+            )
         raise QueryExecutionError(str(e))
