@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 from sqlalchemy import create_engine, event, inspect
@@ -11,11 +12,21 @@ DRIVER_MAP = {
     "mysql": "mysql+pymysql",
     "sqlite": "sqlite",
     "mssql": "mssql+pyodbc",  # requires ODBC driver installed on the host
+    # Cloud warehouses. Their drivers (snowflake-sqlalchemy / sqlalchemy-bigquery)
+    # are OPTIONAL extras (see backend/requirements-cloud.txt) and are imported
+    # LAZILY inside the relevant branch below — importing this module never pulls
+    # them in, so the app runs (and the full test suite passes) with neither
+    # installed. A connection of one of these types raises a clear error only if
+    # its driver is genuinely missing.
+    "snowflake": "snowflake",
+    "bigquery": "bigquery",
 }
 
 
 def build_connection_url(db_type: str, host: str, port: int, database: str,
-                          username: str, encrypted_password: str) -> URL:
+                          username: str, encrypted_password: str,
+                          extra_params: dict | None = None,
+                          encrypted_extra_secret: str | None = None) -> URL:
     """
     Builds a SQLAlchemy connection URL from stored (encrypted) connection
     details. Returns a `URL` object (create_engine accepts these directly)
@@ -24,6 +35,10 @@ def build_connection_url(db_type: str, host: str, port: int, database: str,
     would corrupt a hand-built URL string's structure, at best breaking the
     connection and at worst misparsing credentials/host. URL.create()
     percent-encodes username/password correctly regardless of content.
+
+    `extra_params`/`encrypted_extra_secret` are trailing-optional (default None)
+    so every existing positional caller/test keeps working unchanged — they only
+    carry the cloud-warehouse provider metadata (Snowflake/BigQuery).
     """
     if db_type not in DRIVER_MAP:
         raise ValueError(f"Unsupported db_type: {db_type}")
@@ -31,13 +46,54 @@ def build_connection_url(db_type: str, host: str, port: int, database: str,
     if db_type == "sqlite":
         return URL.create("sqlite", database=database)
 
+    if db_type == "snowflake":
+        # LAZY import — only pulled in when a Snowflake connection is actually
+        # built, never at module import time (keeps the driver a true optional
+        # extra). snowflake.sqlalchemy.URL builds the account/warehouse/role
+        # URL correctly (its own parameter set, not the generic host/port form).
+        try:
+            from snowflake.sqlalchemy import URL as SnowflakeURL
+        except ImportError:
+            raise ValueError(
+                "Snowflake support requires 'snowflake-sqlalchemy'. "
+                "pip install snowflake-sqlalchemy"
+            )
+        ep = extra_params or {}
+        password = decrypt(encrypted_password)  # in-memory only, at connect-build time
+        return SnowflakeURL(
+            account=ep["account"],
+            user=username,
+            password=password,
+            database=database,
+            schema=ep.get("schema"),
+            warehouse=ep.get("warehouse"),
+            role=ep.get("role"),
+        )
+
+    if db_type == "bigquery":
+        # LAZY import — importing sqlalchemy_bigquery registers the bigquery://
+        # dialect. The service-account credentials are NOT part of the URL; they
+        # are passed to create_engine as a kwarg (credentials_info) in get_engine.
+        try:
+            import sqlalchemy_bigquery  # noqa: F401  (side-effect: registers dialect)
+        except ImportError:
+            raise ValueError(
+                "BigQuery support requires 'sqlalchemy-bigquery'. "
+                "pip install sqlalchemy-bigquery"
+            )
+        ep = extra_params or {}
+        # host=project, database=dataset (both non-secret).
+        return URL.create("bigquery", host=ep["project"], database=ep.get("dataset"))
+
     password = decrypt(encrypted_password)
     driver = DRIVER_MAP[db_type]
     return URL.create(driver, username=username, password=password, host=host, port=port, database=database)
 
 
 def get_engine(db_type: str, host: str, port: int, database: str,
-               username: str, encrypted_password: str) -> Engine:
+               username: str, encrypted_password: str,
+               extra_params: dict | None = None,
+               encrypted_extra_secret: str | None = None) -> Engine:
     """
     Returns a SQLAlchemy engine for the CLIENT's database (not the app's own metadata DB).
 
@@ -52,16 +108,23 @@ def get_engine(db_type: str, host: str, port: int, database: str,
     around for one-off uses (the "Test connection" button) where a short-lived
     engine is actually what you want.
     """
-    url = build_connection_url(db_type, host, port, database, username, encrypted_password)
+    url = build_connection_url(db_type, host, port, database, username, encrypted_password,
+                               extra_params=extra_params, encrypted_extra_secret=encrypted_extra_secret)
     is_sqlite = db_type == "sqlite"
-    engine = create_engine(
-        url,
-        pool_pre_ping=True,
-        pool_recycle=1800,
+    engine_kwargs = {
+        "pool_pre_ping": True,
+        "pool_recycle": 1800,
         # SQLite has no real connection pool concept (file-based, single
         # writer) — pool_size/max_overflow only apply to real server DBs.
         **({} if is_sqlite else {"pool_size": settings.DB_POOL_SIZE, "max_overflow": settings.DB_MAX_OVERFLOW}),
-    )
+    }
+    if db_type == "bigquery":
+        # BigQuery credentials are supplied as a create_engine kwarg, not in the
+        # URL. Decrypt the service-account JSON in-memory ONLY at connect-build
+        # time (same posture as the password path) — never stored/logged.
+        creds = json.loads(decrypt(encrypted_extra_secret))
+        engine_kwargs["credentials_info"] = creds
+    engine = create_engine(url, **engine_kwargs)
 
     # Real DB-SIDE statement timeout, baked into every connection this engine
     # opens. This is what actually stops a runaway query from continuing to
@@ -143,6 +206,24 @@ def get_engine(db_type: str, host: str, port: int, database: str,
                         dbapi_conn.timeout = stmt_timeout_s
                     except Exception as e:
                         logger.warning(f"mssql: failed to set connection timeout: {e}")
+                elif db_type == "snowflake":
+                    # Snowflake has a real session-level statement timeout —
+                    # aborts a runaway query server-side, same clamp as the rest.
+                    cursor = dbapi_conn.cursor()
+                    try:
+                        cursor.execute(
+                            f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {stmt_timeout_s}"
+                        )
+                    finally:
+                        cursor.close()
+                elif db_type == "bigquery":
+                    # BigQuery has NO per-session statement_timeout knob, and a
+                    # running BQ job can't be cancelled from here — only
+                    # query_executor.py's 30s wall-clock cutoff applies (it frees
+                    # the API thread but leaves the BQ job running server-side).
+                    # Deliberately do nothing rather than pretend a DB-side
+                    # timeout exists.
+                    pass
             except Exception as e:
                 logger.warning(f"{db_type}: failed to set statement timeout: {e}")
 
@@ -174,6 +255,12 @@ def probe_read_only(engine: Engine, db_type: str) -> tuple[str, str]:
     """
     if db_type == "sqlite":
         return "read_only", "Read-only enforced (writes are blocked)."
+    if db_type == "bigquery":
+        # Do NOT run the DELETE probe on BigQuery: DML is billed and there is no
+        # transaction to roll it back inside. Can't verify read-only here —
+        # guide the admin to a least-privilege service account instead.
+        return "unknown", ("Couldn't verify read-only access — use a service account limited to "
+                            "BigQuery Data Viewer + Job User (no Data Editor).")
     try:
         tables = [t for t in inspect(engine).get_table_names()]
     except Exception:
@@ -203,24 +290,53 @@ _engine_cache_lock = threading.Lock()
 
 
 def get_cached_engine(connection_id: int, db_type: str, host: str, port: int, database: str,
-                       username: str, encrypted_password: str) -> Engine:
+                       username: str, encrypted_password: str,
+                       extra_params: dict | None = None,
+                       encrypted_extra_secret: str | None = None) -> Engine:
     """
     Returns a pooled engine reused across requests for the same connection_id,
     instead of creating (and leaking, until GC) a brand-new connection pool on
     every single /chat/query call. Keyed by connection_id, but also checks the
     connection's own fields haven't changed (e.g. an admin edited host/creds)
     so a stale cached engine never silently keeps using old credentials.
+
+    The cache key includes the cloud-warehouse provider metadata + encrypted
+    service-account secret, so editing e.g. a Snowflake warehouse/role or a
+    BigQuery service account invalidates (and re-pools) the cached engine.
     """
-    cache_key = (db_type, host, port, database, username, encrypted_password)
+    # extra_params is a dict (unhashable) — serialize it deterministically so a
+    # provider-field change flows into the cache key.
+    extra_key = json.dumps(extra_params, sort_keys=True, default=str) if extra_params else None
+    cache_key = (db_type, host, port, database, username, encrypted_password,
+                 extra_key, encrypted_extra_secret)
     with _engine_cache_lock:
         cached = _engine_cache.get(connection_id)
         if cached and cached[1] == cache_key:
             return cached[0]
         if cached:
             cached[0].dispose()
-        engine = get_engine(db_type, host, port, database, username, encrypted_password)
+        engine = get_engine(db_type, host, port, database, username, encrypted_password,
+                            extra_params=extra_params, encrypted_extra_secret=encrypted_extra_secret)
         _engine_cache[connection_id] = (engine, cache_key)
         return engine
+
+
+def engine_for_connection(conn) -> Engine:
+    """
+    Single entry point that turns a stored Connection ORM row into a pooled
+    engine — json-parses its non-secret extra_params, forwards its encrypted
+    service-account secret, and delegates to get_cached_engine. Every /chat and
+    admin route builds its customer-DB engine through this so the cloud-warehouse
+    fields are wired identically everywhere (and the four original db_types,
+    whose extra columns are NULL, behave exactly as before).
+    """
+    extra_params = json.loads(conn.extra_params) if getattr(conn, "extra_params", None) else None
+    encrypted_extra_secret = getattr(conn, "encrypted_extra_secret", None)
+    return get_cached_engine(
+        conn.id, conn.db_type, conn.host, conn.port, conn.database,
+        conn.username, conn.encrypted_password,
+        extra_params=extra_params, encrypted_extra_secret=encrypted_extra_secret,
+    )
 
 
 def invalidate_cached_engine(connection_id: int) -> None:
@@ -232,10 +348,13 @@ def invalidate_cached_engine(connection_id: int) -> None:
 
 
 def test_connection(db_type: str, host: str, port: int, database: str,
-                     username: str, encrypted_password: str) -> tuple[bool, str]:
+                     username: str, encrypted_password: str,
+                     extra_params: dict | None = None,
+                     encrypted_extra_secret: str | None = None) -> tuple[bool, str]:
     """Used by the 'Test' button in the admin UI. Returns (success, message)."""
     try:
-        engine = get_engine(db_type, host, port, database, username, encrypted_password)
+        engine = get_engine(db_type, host, port, database, username, encrypted_password,
+                            extra_params=extra_params, encrypted_extra_secret=encrypted_extra_secret)
         with engine.connect() as conn:
             conn.exec_driver_sql("SELECT 1")
         return True, "Connected successfully"

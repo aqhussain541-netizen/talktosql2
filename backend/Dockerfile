@@ -25,6 +25,13 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# OPTIONAL: to build an image that can connect to Snowflake/BigQuery, also copy
+# and install the cloud-warehouse extras. Left OUT of the default image on
+# purpose (large, conflict-prone dependency trees; drivers are lazy-imported so
+# the app runs fine without them). To enable, uncomment:
+#   COPY requirements-cloud.txt .
+#   RUN pip install --no-cache-dir -r requirements-cloud.txt
+
 COPY app ./app
 
 # Runs as a non-root user — this container never needs root, and the customer

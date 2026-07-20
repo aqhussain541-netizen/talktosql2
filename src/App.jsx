@@ -924,6 +924,10 @@ function TextInput({ value, onChange, placeholder, testId }) {
 
 function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
   const isEdit = !!editingConnection;
+  // Non-secret cloud-warehouse fields (Snowflake/BigQuery) live in
+  // editingConnection.extra_params on edit — prefill those, but NEVER the
+  // password or the service-account JSON (both are secrets; blank = keep current).
+  const ep = (isEdit && editingConnection.extra_params) || {};
   const [form, setForm] = useState(
     isEdit
       ? {
@@ -934,9 +938,18 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
           database: editingConnection.database || "",
           username: editingConnection.username || "",
           password: "",  // never prefilled — blank means "keep current password"
+          account: ep.account || "",
+          warehouse: ep.warehouse || "",
+          role: ep.role || "",
+          db_schema: ep.schema || "",
+          project: ep.project || "",
+          dataset: ep.dataset || "",
+          service_account_json: "",  // never prefilled — blank means "keep current"
           send_result_rows_to_llm: editingConnection.send_result_rows_to_llm,
         }
-      : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true }
+      : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "",
+          account: "", warehouse: "", role: "", db_schema: "", project: "", dataset: "", service_account_json: "",
+          send_result_rows_to_llm: true }
   );
   // Comma-separated groups allowed to see/use this connection (blank = everyone).
   const [accessGroups, setAccessGroups] = useState(isEdit ? (editingConnection.access_groups || []).join(", ") : "");
@@ -948,10 +961,12 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
     setError(null);
     try {
       if (isEdit) {
-        // Only send the password if the admin typed a new one; blank leaves it unchanged.
-        const { password, ...rest } = form;
+        // Only send secrets if the admin typed a new value; blank leaves them
+        // unchanged (same rule for password and the BigQuery service-account JSON).
+        const { password, service_account_json, ...rest } = form;
         const payload = { ...rest, port: Number(form.port) };
         if (password) payload.password = password;
+        if (service_account_json) payload.service_account_json = service_account_json;
         await api.updateConnection(editingConnection.id, payload);
         const groups = accessGroups.split(",").map((g) => g.trim()).filter(Boolean);
         await api.setConnectionAccessGroups(editingConnection.id, groups);
@@ -975,8 +990,30 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
           <option value="mysql">MySQL</option>
           <option value="sqlite">SQLite</option>
           <option value="mssql">SQL Server</option>
+          <option value="snowflake">Snowflake</option>
+          <option value="bigquery">BigQuery</option>
         </select>
-        {form.db_type !== "sqlite" && (
+        {/* Snowflake: account/warehouse/db/schema/role + read-only user creds. */}
+        {form.db_type === "snowflake" && (
+          <>
+            <TextInput testId="conn-account-input" value={form.account} onChange={(v) => setForm({ ...form, account: v })} placeholder="Account (e.g. xy12345.us-east-1)" />
+            <TextInput testId="conn-warehouse-input" value={form.warehouse} onChange={(v) => setForm({ ...form, warehouse: v })} placeholder="Warehouse" />
+            <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder="Database name" />
+            <TextInput testId="conn-schema-input" value={form.db_schema} onChange={(v) => setForm({ ...form, db_schema: v })} placeholder="Schema (optional)" />
+            <TextInput testId="conn-role-input" value={form.role} onChange={(v) => setForm({ ...form, role: v })} placeholder="Role (read-only, optional)" />
+            <TextInput value={form.username} onChange={(v) => setForm({ ...form, username: v })} placeholder="Username (read-only role)" />
+            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder={isEdit ? "Password (leave blank to keep current)" : "Password"} />
+          </>
+        )}
+        {/* BigQuery: project/dataset + a service-account key JSON (secret). */}
+        {form.db_type === "bigquery" && (
+          <>
+            <TextInput testId="conn-project-input" value={form.project} onChange={(v) => setForm({ ...form, project: v })} placeholder="GCP project id" />
+            <TextInput testId="conn-dataset-input" value={form.dataset} onChange={(v) => setForm({ ...form, dataset: v })} placeholder="Dataset (optional)" />
+          </>
+        )}
+        {/* The four original SQL db_types: host/port/user/password. */}
+        {form.db_type !== "sqlite" && form.db_type !== "snowflake" && form.db_type !== "bigquery" && (
           <>
             <TextInput value={form.host} onChange={(v) => setForm({ ...form, host: v })} placeholder="Host" />
             <TextInput value={form.port} onChange={(v) => setForm({ ...form, port: v })} placeholder="Port" />
@@ -984,8 +1021,25 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
             <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder={isEdit ? "Password (leave blank to keep current)" : "Password"} />
           </>
         )}
-        <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
+        {form.db_type !== "snowflake" && form.db_type !== "bigquery" && (
+          <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
+        )}
       </div>
+      {form.db_type === "bigquery" && (
+        <div style={{ marginBottom: 8 }}>
+          <textarea
+            data-testid="conn-service-account-input"
+            value={form.service_account_json}
+            onChange={(e) => setForm({ ...form, service_account_json: e.target.value })}
+            placeholder={isEdit ? "Service-account key JSON (leave blank to keep current)" : "Service-account key JSON"}
+            rows={5}
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12, fontFamily: "monospace" }}
+          />
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 3 }}>
+            Encrypted at rest. Use a service account limited to BigQuery Data Viewer + Job User (read-only). See PRIVACY.md.
+          </div>
+        </div>
+      )}
       {isEdit && (
         <div style={{ marginBottom: 8 }}>
           <TextInput testId="conn-access-groups-input" value={accessGroups} onChange={setAccessGroups} placeholder="Allowed groups, comma-separated (e.g. hr, finance) — blank = every user" />

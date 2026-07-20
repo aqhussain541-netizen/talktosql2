@@ -101,6 +101,7 @@ several independent layers:
 |---|---|---|
 | User passwords | bcrypt (one-way hash, never stored or logged in plaintext) | N/A — sent once at login/signup over HTTPS (see below) |
 | Customer database credentials | Fernet-encrypted (`ENCRYPTION_KEY`), decrypted only in-memory when opening a connection | Standard driver-level TLS to the customer's own database, where that database supports it (configure this on the database side — QueryFloor doesn't downgrade or force a connection type) |
+| BigQuery service-account JSON | Fernet-encrypted (`ENCRYPTION_KEY`, same key/path as DB credentials — stored in `connections.encrypted_extra_secret`), decrypted only in-memory at connect-build time and passed to the driver as `credentials_info` — never logged, never returned in an API response (admin responses expose only a `service_account_configured: true` marker) | Driver-level TLS to Google BigQuery |
 | API keys | SHA-256 hash only — the plaintext is never stored anywhere, shown once at creation | Sent as a header value, same transport security as everything else below |
 | Session tokens (JWT) | Signed, not encrypted (standard JWT) — contains only a user id and role, no sensitive data | Sent over HTTPS |
 | All API traffic | — | **This app does not terminate TLS itself.** `deploy/nginx-textsql.conf` is provided as an HTTPS-terminating reverse proxy — TLS is a deployment configuration responsibility. Verify the actual deployed instance only accepts HTTPS before handling real customer data. |
@@ -118,6 +119,22 @@ Logs currently go to stdout (JSON) — wiring that into a centralized,
 retained log store (CloudWatch/Loki/Datadog/etc.) is a deployment-time step,
 not something this codebase does automatically. `SENTRY_DSN` is
 integration-ready for error tracking if you want that separately.
+
+## 6a. Cloud-warehouse connectors (Snowflake / BigQuery)
+
+- **BigQuery has no DB-side statement timeout QueryFloor can set**, and a
+  running BigQuery job cannot be cancelled from the app — only the 30s
+  wall-clock cutoff (`query_executor.py`) applies, which frees the API thread
+  but leaves the BQ job running server-side. **BigQuery queries are billed by
+  bytes scanned**, so a large/expensive query can incur cost even after the API
+  has stopped waiting for it. Use a least-privilege service account (BigQuery
+  Data Viewer + Job User, no Data Editor) and be aware of the billing model.
+  For this reason the read-only probe does NOT run a write test on BigQuery
+  (DML is billed and can't be rolled back) — it returns "unknown" with guidance
+  instead.
+- **Snowflake** gets a real session-level statement timeout
+  (`STATEMENT_TIMEOUT_IN_SECONDS`), same 30s clamp as the other server DBs.
+- The BigQuery service-account credential JSON is encrypted at rest — see §5.
 
 ## 7. What this document does not cover
 

@@ -45,7 +45,7 @@ from app.auth import (
     generate_api_key, hash_api_key,
 )
 from app.org_scope import get_owned_connection, get_owned_user, org_scoped, stamp_organization_id
-from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection, probe_read_only
+from app.db_connector import get_engine, get_cached_engine, engine_for_connection, invalidate_cached_engine, test_connection, probe_read_only
 from app.schema_fetcher import fetch_schema, schema_to_prompt_string
 from app.access_rules import (
     get_blocked_columns, get_blocked_tables, get_row_level_rules, apply_row_level_filters, MissingIdentityMappingError
@@ -517,14 +517,27 @@ def delete_session(session_id: int, current_user: User = Depends(get_current_use
 
 # ---------- Schemas (request/response bodies) ----------
 
+# Cloud-warehouse provider fields shared by ConnectionIn/ConnectionUpdateIn.
+# NOTE: the Snowflake schema field is named `db_schema` NOT `schema` — `schema`
+# collides with Pydantic BaseModel.schema(); it's mapped into extra_params["schema"].
 class ConnectionIn(BaseModel):
     name: str
-    db_type: str  # postgresql | mysql | sqlite | mssql
+    db_type: str  # postgresql | mysql | sqlite | mssql | snowflake | bigquery
     host: str = ""
     port: int = 0
-    database: str
+    database: str = ""
     username: str = ""
     password: str = ""
+    # Snowflake provider fields (non-secret) -> Connection.extra_params.
+    account: str | None = None
+    warehouse: str | None = None
+    role: str | None = None
+    db_schema: str | None = None
+    # BigQuery provider fields (non-secret) -> Connection.extra_params.
+    project: str | None = None
+    dataset: str | None = None
+    # BigQuery service-account JSON (SECRET) -> Connection.encrypted_extra_secret.
+    service_account_json: str | None = None
     # Privacy control — see models.py:Connection.send_result_rows_to_llm.
     send_result_rows_to_llm: bool = True
     # Only honored for a super_admin caller (see org_scope.stamp_organization_id)
@@ -537,7 +550,8 @@ class ConnectionUpdateIn(BaseModel):
     """Every field optional — only the ones supplied are changed (PATCH
     semantics). `password` is special: omitted or blank means keep the current
     encrypted password (an admin editing host/port shouldn't have to re-enter
-    credentials, and we never send the plaintext back to prefill the form)."""
+    credentials, and we never send the plaintext back to prefill the form).
+    `service_account_json` follows the same blank=keep-current rule."""
     name: str | None = None
     db_type: str | None = None
     host: str | None = None
@@ -545,6 +559,14 @@ class ConnectionUpdateIn(BaseModel):
     database: str | None = None
     username: str | None = None
     password: str | None = None
+    # Cloud-warehouse provider fields (see ConnectionIn).
+    account: str | None = None
+    warehouse: str | None = None
+    role: str | None = None
+    db_schema: str | None = None
+    project: str | None = None
+    dataset: str | None = None
+    service_account_json: str | None = None
     send_result_rows_to_llm: bool | None = None
 
 
@@ -968,8 +990,62 @@ def user_can_access_connection(db: Session, connection_id: int, user: User) -> b
     return (not grants) or (user.group in grants)
 
 
+def _serialize_connection(conn, access_groups=None) -> dict:
+    """Serialize a Connection for an admin response. SECURITY: only NON-secret
+    fields ever leave this backend — encrypted_password, encrypted_extra_secret
+    and the raw service-account JSON are NEVER included. For cloud connections,
+    the parsed (non-secret) extra_params are returned for admin display, plus a
+    boolean `service_account_configured` marker (never the secret itself)."""
+    out = {
+        "id": conn.id, "name": conn.name, "db_type": conn.db_type, "host": conn.host,
+        "port": conn.port, "database": conn.database, "username": conn.username,
+        "status": conn.status, "send_result_rows_to_llm": conn.send_result_rows_to_llm,
+        "organization_id": conn.organization_id,
+    }
+    if conn.extra_params:
+        try:
+            out["extra_params"] = json.loads(conn.extra_params)
+        except (ValueError, TypeError):
+            out["extra_params"] = None
+    if conn.db_type == "bigquery":
+        out["service_account_configured"] = bool(conn.encrypted_extra_secret)
+    if access_groups is not None:
+        out["access_groups"] = access_groups
+    return out
+
+
+def _build_cloud_extra_params(payload) -> dict:
+    """Assemble the NON-secret provider-metadata dict for a Snowflake/BigQuery
+    connection from the flat request fields. Only non-None values are stored, and
+    the request's `db_schema` maps to extra_params['schema']. Returns {} for the
+    four original db_types (nothing to store)."""
+    if payload.db_type == "snowflake":
+        params = {"account": payload.account, "warehouse": payload.warehouse,
+                  "role": payload.role, "schema": payload.db_schema}
+    elif payload.db_type == "bigquery":
+        params = {"project": payload.project, "dataset": payload.dataset}
+    else:
+        return {}
+    return {k: v for k, v in params.items() if v is not None}
+
+
 @app.post("/connections")
 def create_connection(payload: ConnectionIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    # Conditionally-required provider fields — a clean 400 (not a 404/500) when a
+    # cloud connection is missing what it needs to connect at all.
+    if payload.db_type == "snowflake" and not payload.account:
+        raise HTTPException(status_code=400, detail="Snowflake connections require an 'account'.")
+    if payload.db_type == "bigquery":
+        if not payload.project:
+            raise HTTPException(status_code=400, detail="BigQuery connections require a 'project'.")
+        if not payload.service_account_json:
+            raise HTTPException(status_code=400, detail="BigQuery connections require 'service_account_json' (the service-account key JSON).")
+
+    extra = _build_cloud_extra_params(payload)
+    # service_account_json is a SECRET — Fernet-encrypted at rest, same as the
+    # password. Never stored/returned in plaintext.
+    encrypted_extra_secret = encrypt(payload.service_account_json) if (payload.db_type == "bigquery" and payload.service_account_json) else None
+
     conn = Connection(
         name=payload.name,
         db_type=payload.db_type,
@@ -978,6 +1054,8 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
         database=payload.database,
         username=payload.username,
         encrypted_password=encrypt(payload.password),
+        extra_params=json.dumps(extra) if extra else None,
+        encrypted_extra_secret=encrypted_extra_secret,
         status="unknown",
         send_result_rows_to_llm=payload.send_result_rows_to_llm,
         organization_id=stamp_organization_id(payload.organization_id, current_user),
@@ -985,8 +1063,7 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
     db.add(conn)
     db.commit()
     db.refresh(conn)
-    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "status": conn.status,
-             "send_result_rows_to_llm": conn.send_result_rows_to_llm, "organization_id": conn.organization_id}
+    return _serialize_connection(conn)
 
 
 @app.get("/connections")
@@ -999,12 +1076,9 @@ def list_connections(current_user: User = Depends(get_current_user), db: Session
         # Non-admins only see unrestricted connections or ones granted to their group.
         if not is_admin and c.id in restricted and current_user.group not in restricted[c.id]:
             continue
-        item = {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
-                "database": c.database, "username": c.username, "status": c.status,
-                "send_result_rows_to_llm": c.send_result_rows_to_llm, "organization_id": c.organization_id}
         # Admins also get the allowed-group list so the UI can show/edit it.
-        if is_admin:
-            item["access_groups"] = sorted(restricted.get(c.id, set()))
+        item = _serialize_connection(
+            c, access_groups=sorted(restricted.get(c.id, set())) if is_admin else None)
         out.append(item)
     return out
 
@@ -1048,6 +1122,31 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
         conn.username = payload.username
     if payload.password:  # blank/omitted = keep the current encrypted password
         conn.encrypted_password = encrypt(payload.password)
+
+    # Cloud-warehouse provider metadata: merge any supplied NON-secret fields
+    # into the stored extra_params dict (leaving unsupplied ones untouched).
+    provider_fields = {
+        "account": payload.account, "warehouse": payload.warehouse, "role": payload.role,
+        "schema": payload.db_schema, "project": payload.project, "dataset": payload.dataset,
+    }
+    supplied_provider = {k: v for k, v in provider_fields.items() if v is not None}
+    provider_changed = False
+    if supplied_provider:
+        existing = {}
+        if conn.extra_params:
+            try:
+                existing = json.loads(conn.extra_params) or {}
+            except (ValueError, TypeError):
+                existing = {}
+        existing.update(supplied_provider)
+        conn.extra_params = json.dumps(existing) if existing else None
+        provider_changed = True
+    # service_account_json is a SECRET — re-encrypt ONLY if a non-blank value was
+    # supplied (blank/omitted keeps the current one, mirroring the password rule).
+    if payload.service_account_json:
+        conn.encrypted_extra_secret = encrypt(payload.service_account_json)
+        provider_changed = True
+
     if payload.send_result_rows_to_llm is not None:
         conn.send_result_rows_to_llm = payload.send_result_rows_to_llm
 
@@ -1057,6 +1156,7 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
         any(v is not None for v in (payload.db_type, payload.host, payload.port,
                                     payload.database, payload.username))
         or bool(payload.password)
+        or provider_changed
     )
     if params_changed:
         conn.status = "unknown"
@@ -1065,9 +1165,7 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
     if params_changed:
         invalidate_cached_engine(connection_id)
     db.refresh(conn)
-    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "host": conn.host,
-            "port": conn.port, "database": conn.database, "username": conn.username,
-            "status": conn.status, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
+    return _serialize_connection(conn)
 
 
 class ConnectionAccessGroupsIn(BaseModel):
@@ -1101,8 +1199,11 @@ def set_connection_access_groups(connection_id: int, payload: ConnectionAccessGr
 def test_saved_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     conn = get_owned_connection(connection_id, current_user, db)
 
+    extra_params = json.loads(conn.extra_params) if conn.extra_params else None
     ok, message = test_connection(conn.db_type, conn.host, conn.port, conn.database,
-                                   conn.username, conn.encrypted_password)
+                                   conn.username, conn.encrypted_password,
+                                   extra_params=extra_params,
+                                   encrypted_extra_secret=conn.encrypted_extra_secret)
     conn.status = "connected" if ok else "error"
     db.commit()
 
@@ -1112,8 +1213,7 @@ def test_saved_connection(connection_id: int, current_user: User = Depends(requi
     read_only = None
     if ok:
         try:
-            engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port,
-                                       conn.database, conn.username, conn.encrypted_password)
+            engine = engine_for_connection(conn)
             verdict, ro_message = probe_read_only(engine, conn.db_type)
             read_only = verdict
             message = f"{message} · {ro_message}"
@@ -1165,7 +1265,7 @@ def refresh_schema(connection_id: int, current_user: User = Depends(require_admi
     this after altering the customer's DB structure (new table/column added)
     rather than waiting for METADATA_CACHE_TTL_MINUTES to expire on its own."""
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = metadata_store.get_schema(db, connection_id, engine, force_refresh=True)
     return {"refreshed": True, "table_count": len(schema)}
 
@@ -1185,7 +1285,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
     columns are redacted from samples regardless, see schema_profiler.py).
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = metadata_store.get_schema(db, connection_id, engine)
 
     profile = profile_schema(engine, schema, include_sample_values=payload.include_sample_values)
@@ -1220,7 +1320,7 @@ def get_schema_profile(connection_id: int, current_user: User = Depends(require_
 @app.get("/connections/{connection_id}/schema")
 def get_schema(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     return fetch_schema(engine)
 
 
@@ -1244,7 +1344,7 @@ def analyze_relationships_endpoint(connection_id: int, current_user: User = Depe
     change won't wipe out an admin's prior review decisions.
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
     candidates = analyze_relationships(schema)
 
@@ -1306,7 +1406,7 @@ def generate_table_descriptions_endpoint(connection_id: int, current_user: User 
     queries until an admin confirms it.
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
 
     try:
@@ -2279,7 +2379,7 @@ def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(
     connection so it won't duplicate or override a prior manual edit/rejection.
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
 
     try:
@@ -2594,7 +2694,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 response.pop("sql", None)
             return response
 
-        engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+        engine = engine_for_connection(conn)
 
         # 2. Schema linking — Metadata Store gives us the (possibly cached) schema,
         # then we strip blocked tables before anything downstream ever sees them.

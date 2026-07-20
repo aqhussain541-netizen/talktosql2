@@ -1,0 +1,23 @@
+# OPTIONAL cloud-warehouse drivers — install ONLY if you connect a Snowflake
+# or BigQuery database. The app runs perfectly fine WITHOUT these: the drivers
+# are lazy-imported (app/db_connector.py) inside the relevant provider branch,
+# so importing the app or running the test suite never pulls them in. A cloud
+# connection used without its driver raises a clear, actionable error
+# ("... requires 'snowflake-sqlalchemy'" / "... requires 'sqlalchemy-bigquery'").
+#
+# Kept OUT of the main requirements.txt on purpose: these pull in large,
+# frequently-conflicting transitive dependency trees (pyarrow, grpc,
+# google-cloud-*, snowflake-connector-python) that would otherwise complicate
+# every deployment that doesn't use a cloud warehouse.
+#
+# Install with:  pip install -r requirements-cloud.txt
+# Versions left loose deliberately — pin them to whatever your provider/runtime
+# supports at install time.
+
+# Snowflake
+snowflake-sqlalchemy
+snowflake-connector-python
+
+# BigQuery
+sqlalchemy-bigquery
+google-cloud-bigquery

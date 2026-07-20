@@ -75,12 +75,25 @@ class Connection(Base):
     # nullable=True for the same ADD-COLUMN-only migration reason as User.organization_id.
     organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
     name = Column(String, nullable=False)          # friendly name, e.g. "hr_db"
-    db_type = Column(String, nullable=False)        # postgresql | mysql | sqlite | mssql
+    db_type = Column(String, nullable=False)        # postgresql | mysql | sqlite | mssql | snowflake | bigquery
     host = Column(String)
     port = Column(Integer)
     database = Column(String)
     username = Column(String)
     encrypted_password = Column(String)
+    # Cloud-warehouse provider metadata (Snowflake/BigQuery). NON-secret JSON
+    # string of provider fields the standard host/port/database columns can't
+    # hold — Snowflake: {account, warehouse, schema, role}; BigQuery:
+    # {project, dataset}. NULL for the four original db_types. Reused existing
+    # columns where they fit: Snowflake user/password/database map onto
+    # username/encrypted_password/database; BigQuery uses only the two columns
+    # below. Self-migrates (ADD COLUMN, nullable) — see _run_lightweight_migrations.
+    extra_params = Column(Text, nullable=True)
+    # BigQuery's service-account credential JSON, encrypted at rest with the
+    # same Fernet key as encrypted_password (app/security.py:encrypt). Decrypted
+    # in-memory only at connect-build time, never logged/serialized. NULL for
+    # every db_type except BigQuery.
+    encrypted_extra_secret = Column(String, nullable=True)
     status = Column(String, default="unknown")      # connected | error | unknown
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     # Privacy control (per-tenant — a "tenant" in this app is a connection,
