@@ -45,14 +45,14 @@ from app.auth import (
     generate_api_key, hash_api_key,
 )
 from app.org_scope import get_owned_connection, get_owned_user, org_scoped, stamp_organization_id
-from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection
+from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection, probe_read_only
 from app.schema_fetcher import fetch_schema, schema_to_prompt_string
 from app.access_rules import (
     get_blocked_columns, get_blocked_tables, get_row_level_rules, apply_row_level_filters, MissingIdentityMappingError
 )
 from app.sql_validator import (
     validate_select_only, enforce_row_limit, check_no_blocked_tables,
-    contains_aggregate, has_where_clause, SQLValidationError
+    contains_aggregate, has_where_clause, find_unknown_tables, SQLValidationError
 )
 from app.capabilities import get_capability, get_all_capabilities_for_group, get_effective_capabilities
 from app.sql_generator import generate_sql, summarize_result, LLMGenerationError, DEFAULT_SYSTEM_PROMPT
@@ -62,6 +62,7 @@ from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
 from app.input_sanitizer import validate_identifier, sanitize_free_text
 from app import sso
 from app.sso_code_store import sso_code_store
+from app.twilio_verify import verify_signature as verify_twilio_signature, reconstruct_url
 from app.llm_provider import resolve_provider_and_model
 
 try:
@@ -639,6 +640,30 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
     start_time = time.time()
     form = await request.form()
 
+    # SECURITY: prove this POST actually came from Twilio before doing anything
+    # with it. /whatsapp is necessarily unauthenticated (Twilio can't send a
+    # bearer token), so an X-Twilio-Signature check is the ONLY thing standing
+    # between the open internet and running SQL on a customer's database.
+    # Fail closed: reject if the signature is missing/wrong, or (in production)
+    # if no auth token is configured to check against at all.
+    signature = request.headers.get("X-Twilio-Signature", "")
+    form_params = {k: v for k, v in form.items()}
+    if settings.TWILIO_AUTH_TOKEN:
+        url = reconstruct_url(request)
+        if not verify_twilio_signature(settings.TWILIO_AUTH_TOKEN, signature, url, form_params):
+            logger.warning(
+                "WhatsApp webhook rejected: invalid Twilio signature",
+                extra={"event": "whatsapp_bad_signature", "url": url},
+            )
+            return Response(status_code=403, content="Invalid signature")
+    elif settings.ENV == "production":
+        logger.error(
+            "WhatsApp webhook rejected: TWILIO_AUTH_TOKEN not set (cannot verify sender in production)",
+            extra={"event": "whatsapp_no_auth_token"},
+        )
+        return Response(status_code=403, content="Webhook not configured")
+    # else: development without a token — allowed for local testing only.
+
     message_body = (form.get("Body") or form.get("body") or "").strip()
     sender = (form.get("From") or form.get("from") or "unknown").strip()
     connection_id_raw = form.get("connection_id") or request.query_params.get("connection_id")
@@ -764,11 +789,22 @@ def _resolve_whatsapp_connection(db: Session, to_number_raw: str, explicit_conne
     rejected outright rather than silently falling through to some other
     org's connection.
     """
-    if explicit_connection_id is not None:
-        return db.query(Connection).get(explicit_connection_id)
-
     normalized_to = re.sub(r"(?i)^whatsapp:", "", (to_number_raw or "").strip()).strip()
     any_routing_configured = db.query(Organization).filter(Organization.whatsapp_number.isnot(None)).first() is not None
+
+    if explicit_connection_id is not None:
+        connection = db.query(Connection).get(explicit_connection_id)
+        if connection is None:
+            return None
+        # Cross-org guard: once per-org routing is configured, an explicit
+        # connection_id can't be used to reach a connection outside the org
+        # the inbound "To" number belongs to. Preserves the legacy dev path
+        # (no org has a whatsapp_number, or no "To" supplied): explicit id wins.
+        if any_routing_configured and normalized_to:
+            org = db.query(Organization).filter(Organization.whatsapp_number == normalized_to).first()
+            if org is None or connection.organization_id != org.id:
+                return None
+        return connection
 
     if normalized_to:
         org = db.query(Organization).filter(Organization.whatsapp_number == normalized_to).first()
@@ -1069,7 +1105,22 @@ def test_saved_connection(connection_id: int, current_user: User = Depends(requi
                                    conn.username, conn.encrypted_password)
     conn.status = "connected" if ok else "error"
     db.commit()
-    return {"success": ok, "message": message}
+
+    # Safety check: warn the admin if these credentials can write to the
+    # customer's database (this app only ever needs SELECT). Best-effort and
+    # never blocks the connection — see db_connector.probe_read_only.
+    read_only = None
+    if ok:
+        try:
+            engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port,
+                                       conn.database, conn.username, conn.encrypted_password)
+            verdict, ro_message = probe_read_only(engine, conn.db_type)
+            read_only = verdict
+            message = f"{message} · {ro_message}"
+        except Exception as e:
+            logger.warning(f"Read-only probe failed (non-fatal) for connection {conn.id}: {e}")
+
+    return {"success": ok, "message": message, "read_only": read_only}
 
 
 @app.delete("/connections/{connection_id}")
@@ -1153,6 +1204,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
 
 @app.get("/connections/{connection_id}/schema-profile")
 def get_schema_profile(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)  # 404 on cross-org / missing (super_admin bypasses)
     row = db.query(SchemaProfile).get(connection_id)
     if not row:
         return {"profiled": False}
@@ -1387,6 +1439,8 @@ def update_user_role(user_id: int, payload: UpdateUserRoleIn, current_user: User
     if new_role == "super_admin" and current_user.role != "super_admin":
         raise HTTPException(403, "Only a super_admin can grant super_admin")
     user = get_owned_user(user_id, current_user, db)
+    if user.role == "super_admin" and current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can modify a super_admin")
     user.role = new_role
     db.commit()
     return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
@@ -1404,6 +1458,8 @@ def update_user_status(user_id: int, payload: UpdateUserStatusIn, current_user: 
     if user_id == current_user.id and not payload.is_active:
         raise HTTPException(400, "You cannot disable your own account")
     user = get_owned_user(user_id, current_user, db)
+    if user.role == "super_admin" and current_user.role != "super_admin":
+        raise HTTPException(403, "Only a super_admin can modify a super_admin")
     user.is_active = payload.is_active
     db.commit()
     return {"id": user.id, "name": user.name, "email": user.email, "group": user.group, "is_active": user.is_active}
@@ -1793,6 +1849,7 @@ class UserCapabilityOverrideIn(BaseModel):
 def set_capability_override(payload: UserCapabilityOverrideIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Upsert: one override row per (user, connection, table)."""
     get_owned_connection(payload.connection_id, current_user, db)
+    get_owned_user(payload.user_id, current_user, db)  # forged cross-org user_id -> 404
     existing = db.query(UserCapabilityOverride).filter(
         UserCapabilityOverride.user_id == payload.user_id,
         UserCapabilityOverride.connection_id == payload.connection_id,
@@ -1842,6 +1899,7 @@ def delete_capability_override(override_id: int, current_user: User = Depends(re
 @app.post("/identity-map")
 def add_identity_map(payload: IdentityMapIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     get_owned_connection(payload.connection_id, current_user, db)
+    get_owned_user(payload.user_id, current_user, db)  # forged cross-org user_id -> 404
     mapping = UserIdentityMap(**payload.dict())
     db.add(mapping)
     db.commit()
@@ -1869,6 +1927,7 @@ def update_identity_map(map_id: int, payload: IdentityMapIn, current_user: User 
     if not mapping:
         raise HTTPException(404, "Mapping not found")
     get_owned_connection(mapping.connection_id, current_user, db)
+    get_owned_user(payload.user_id, current_user, db)  # repointing to a cross-org user -> 404
     mapping.user_id = payload.user_id
     mapping.table_name = payload.table_name
     mapping.match_column = payload.match_column
@@ -2226,6 +2285,19 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         checked_sql = validate_select_only(sql_to_check)
         check_no_blocked_tables(checked_sql, blocked_tables)
 
+        # Anti-hallucination guard: if the LLM referenced a table that doesn't
+        # exist in the real schema, don't execute it (a bogus table usually
+        # means an invented answer, or at best a confusing raw DB error). Raise
+        # as a QueryExecutionError so it flows into the SAME one-shot SQL Repair
+        # path as a real execution mistake — repair gets the actual schema and
+        # can correct the table name instead of us returning garbage.
+        unknown = find_unknown_tables(checked_sql, full_schema.keys())
+        if unknown:
+            raise QueryExecutionError(
+                f"Query references table(s) not in the schema: {', '.join(sorted(unknown))}. "
+                f"Use only tables that exist in the provided schema."
+            )
+
         # Capability checks are per-table AND per-user (role default + any
         # individual override). A role can set a specific table's rule, OR a
         # "*" wildcard that applies to every table that doesn't have its own
@@ -2551,7 +2623,10 @@ class VoiceSettingIn(BaseModel):
 
 
 @app.patch("/settings/voice")
-def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    # Voice is an intentional platform-global cosmetic toggle (single app_settings
+    # key, read globally incl. by the unauthenticated /auth/config) — so the WRITE
+    # is restricted to the platform owner (super_admin), not per-org admins.
     row = db.query(AppSetting).get(VOICE_SETTING_KEY)
     if row:
         row.value = "true" if payload.enabled else "false"

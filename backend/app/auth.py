@@ -8,7 +8,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHea
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import get_db, User, ApiKey
+from app.models import get_db, User, ApiKey, Organization
 
 # auto_error=False on both: neither scheme raises by itself if its credential is
 # missing, so get_current_user can accept EITHER a bearer JWT OR an API key and
@@ -90,6 +90,15 @@ def get_current_user(
 
     if not user.is_active:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This account has been disabled")
+
+    # A suspended organization blocks all of its members immediately, same as a
+    # disabled user account. super_admin (platform owner) is never blocked by an
+    # org suspension; users with no organization_id are unaffected.
+    if user.organization_id is not None and user.role != "super_admin":
+        org = db.query(Organization).get(user.organization_id)
+        if org is not None and org.is_active is False:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "This organization has been suspended")
+
     return user
 
 

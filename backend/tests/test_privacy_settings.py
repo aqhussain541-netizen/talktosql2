@@ -27,7 +27,7 @@ def _make_customer_db(tmp_path, name="customer.db"):
     return str(path)
 
 
-def _fake_generate_sql(question, semantic_context, model=None, system_prompt=None):
+def _fake_generate_sql(question, semantic_context, model=None, system_prompt=None, provider=None, **kwargs):
     return {"sql": "SELECT id, name FROM widgets", "needs_clarification": False,
             "clarification_question": "", "input_tokens": 10, "output_tokens": 5, "model": "fake"}
 
@@ -110,7 +110,7 @@ def test_chat_query_calls_llm_summary_when_flag_is_on(client, admin_token, tmp_p
 
     called = {"value": False}
 
-    def fake_summarize(question, columns, rows, model=None):
+    def fake_summarize(question, columns, rows, model=None, provider=None, channel=None, **kwargs):
         called["value"] = True
         return "fake llm summary"
 
