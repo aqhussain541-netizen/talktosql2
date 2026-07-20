@@ -472,17 +472,24 @@ def _sweep_llm_call_logs():
     (a) Hard-delete any row older than LLM_TEXT_RETENTION_DAYS (30d) entirely.
 
     (b) Grace-window scrub — for rows older than settings.LLM_TEXT_GRACE_DAYS
-        (default 7d) whose parent QueryLog succeeded (status=="ok") AND was NOT
-        downvoted (feedback != "down"), null out prompt_text/response_text but
-        keep the row (counts/latency). Text is deliberately kept for
-        errored/downvoted queries (where it's the diagnostic value) until the
-        30-day hard delete.
+        (default 7d) whose parent QueryLog was a clean success (status=="ok")
+        AND was NOT downvoted (feedback != "down"), null out prompt_text/
+        response_text but keep the row (counts/latency). Text is deliberately
+        kept for any NON-successful query (status in blocked/error/
+        clarification_needed) OR any downvoted one — those are exactly where the
+        prompt/response is the diagnostic value — until the 30-day hard delete.
 
     Implementation-1 toggle behavior: when the global "capture_all_llm_calls"
     AppSetting is on, pass (b) is skipped entirely — while full-capture is
     enabled, ok/non-downvoted text is retained globally rather than scrubbed
     (up to the 30-day hard cap in (a), which always applies).
+
+    Robustness: the whole sweep is wrapped so a failure can NEVER propagate out
+    of init_db() and block app startup — a retention hiccup must never take the
+    service down. The scrub also batches its id list so it can't blow past
+    SQLite's bound-variable limit (default app DB) on a high-volume deployment.
     """
+    import logging
     db = SessionLocal()
     try:
         now = datetime.datetime.utcnow()
@@ -510,12 +517,22 @@ def _sweep_llm_call_logs():
                     .all()
                 )
             ]
-            if scrub_ids:
-                db.query(LLMCallLog).filter(LLMCallLog.id.in_(scrub_ids)).update(
+            # Batch to stay well under SQLite's 999 bound-variable cap regardless
+            # of how many rows fall in the grace window.
+            for i in range(0, len(scrub_ids), 400):
+                chunk = scrub_ids[i:i + 400]
+                db.query(LLMCallLog).filter(LLMCallLog.id.in_(chunk)).update(
                     {LLMCallLog.prompt_text: None, LLMCallLog.response_text: None},
                     synchronize_session=False,
                 )
         db.commit()
+    except Exception as e:
+        # Never let retention crash startup — log and move on.
+        logging.getLogger("textsql").warning(f"LLMCallLog retention sweep failed (non-fatal): {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
     finally:
         db.close()
 

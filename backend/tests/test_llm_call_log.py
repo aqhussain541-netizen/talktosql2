@@ -166,6 +166,52 @@ def test_capture_all_toggle_is_super_admin_only(client, super_admin_token, admin
     client.patch("/settings/capture-all-llm-calls", json={"enabled": False}, headers=_auth(super_admin_token))
 
 
+def test_audit_log_list_never_exposes_raw_text(client, super_admin_token, org_admin_a, tmp_path, monkeypatch):
+    # The light list must NEVER carry prompt/response text — that's the whole
+    # point of gating it behind the separate super_admin /llm-calls endpoint.
+    monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
+    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
+    _run_query(client, org_admin_a["token"], tmp_path)
+    items = client.get("/audit-log", headers=_auth(super_admin_token)).json()["items"]
+    assert items
+    for it in items:
+        assert "prompt_text" not in it
+        assert "response_text" not in it
+
+
+def test_capture_all_skips_scrub(client, super_admin_token):
+    # With the global toggle ON, pass-(b) scrub is skipped even for old ok rows.
+    from app.models import SessionLocal, LLMCallLog, QueryLog, AppSetting, _sweep_llm_call_logs
+    now = datetime.datetime.utcnow()
+    db = SessionLocal()
+    try:
+        row = db.query(AppSetting).get("capture_all_llm_calls")
+        if row:
+            row.value = "true"
+        else:
+            db.add(AppSetting(key="capture_all_llm_calls", value="true"))
+        uid, _, _ = create_test_user(role="member")
+        q = QueryLog(user_id=uid, question="x", status="ok", feedback=None)
+        db.add(q); db.commit(); db.refresh(q)
+        c = LLMCallLog(query_log_id=q.id, organization_id=None, call_type="sql_generation",
+                       provider="p", model="m", prompt_text="keep me", response_text="keep me",
+                       input_tokens=1, output_tokens=1, latency_ms=1,
+                       created_at=now - datetime.timedelta(days=10))  # past grace
+        db.add(c); db.commit(); db.refresh(c)
+        cid = c.id
+        _sweep_llm_call_logs()
+        db.expire_all()
+        # toggle on => not scrubbed
+        assert db.query(LLMCallLog).get(cid).prompt_text == "keep me"
+    finally:
+        # restore toggle off so other tests aren't affected
+        row = db.query(AppSetting).get("capture_all_llm_calls")
+        if row:
+            row.value = "false"
+            db.commit()
+        db.close()
+
+
 def test_stamped_org_matches_querying_user(client, org_admin_a, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
     monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
