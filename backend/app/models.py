@@ -31,6 +31,14 @@ class Organization(Base):
     # — each paying company gets its own number, used to route an inbound
     # /whatsapp webhook POST to the right org via the Twilio "To" field.
     whatsapp_number = Column(String, nullable=True, unique=True)
+    # Optional per-organization LLM override. When llm_provider AND
+    # llm_api_key_encrypted are both set, this org's /chat/query uses its own
+    # provider/model/API key (each org uses/pays for its own LLM account);
+    # when unset, the global env default (app/config.py) is used. The key is
+    # stored as Fernet ciphertext via app/security.py:encrypt() — never plaintext.
+    llm_provider = Column(String, nullable=True)   # "groq"|"openai"|"claude"|"gemini"|"openrouter"; NULL = global default
+    llm_model = Column(String, nullable=True)       # NULL = provider default model
+    llm_api_key_encrypted = Column(String, nullable=True)  # Fernet ciphertext; NULL = no org key
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 

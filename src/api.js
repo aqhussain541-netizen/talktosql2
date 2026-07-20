@@ -59,6 +59,8 @@ export const api = {
   changePassword: (data) => request("/auth/change-password", { method: "POST", body: JSON.stringify(data) }),
   getAuthConfig: () => request("/auth/config"),
   updateVoiceSetting: (enabled) => request("/settings/voice", { method: "PATCH", body: JSON.stringify({ enabled }) }),
+  getLlmConfig: () => request("/settings/llm-config"),
+  updateLlmConfig: (data) => request("/settings/llm-config", { method: "PATCH", body: JSON.stringify(data) }),
   exchangeSsoCode: (code) => request("/auth/sso/exchange", { method: "POST", body: JSON.stringify({ code }) }),
 
   // Connections

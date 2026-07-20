@@ -38,7 +38,7 @@ from app.sql_cost_estimator import estimate_risk, QueryRiskError
 from app.conversation_context import build_context_block, get_recent_successful_turns
 from app.viz_planner import plan_visualization
 from app.learning_store import get_positive_examples, get_negative_examples, export_training_data, get_stats as get_learning_stats
-from app.security import encrypt, mask
+from app.security import encrypt, decrypt, mask
 from app.auth import (
     hash_password, verify_password, create_access_token, get_current_user, require_admin,
     require_org_admin, require_super_admin,
@@ -63,7 +63,7 @@ from app.input_sanitizer import validate_identifier, sanitize_free_text
 from app import sso
 from app.sso_code_store import sso_code_store
 from app.twilio_verify import verify_signature as verify_twilio_signature, reconstruct_url
-from app.llm_provider import resolve_provider_and_model
+from app.llm_provider import resolve_provider_and_model, resolve_org_llm, _normalize_provider
 
 try:
     # python3-saml (and its native xmlsec dependency) is only needed for SAML
@@ -1526,12 +1526,86 @@ class OrganizationUpdateIn(BaseModel):
     max_users: int | None = None
     max_connections: int | None = None
     whatsapp_number: str | None = None
+    # Per-organization LLM override (same three fields as OrganizationLlmConfigIn).
+    # "Leave key unchanged" semantics rely on model_fields_set — see _apply_org_llm_config.
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+
+
+# The five providers app/llm_provider.py knows how to call. Validation normalizes
+# aliases (e.g. "anthropic"->"claude", "google"->"gemini") via _normalize_provider
+# first, then checks membership here.
+ALLOWED_LLM_PROVIDERS = {"groq", "openai", "claude", "gemini", "openrouter"}
+
+
+def _apply_org_llm_config(org: Organization, payload) -> None:
+    """Validate and apply the three optional per-org LLM-override fields
+    (llm_provider / llm_model / llm_api_key) onto `org`, in place.
+
+    Shared by PATCH /settings/llm-config (org_admin, own org only) and
+    PATCH /organizations/{id} (super_admin, any org) so both enforce identical
+    validation and "leave key unchanged" semantics.
+
+    API-key semantics (uses payload.model_fields_set to tell omitted from empty):
+      - llm_api_key OMITTED         -> stored ciphertext untouched.
+      - llm_api_key "" (or null)    -> CLEAR the whole override (provider+model+key
+                                       all -> None), so the pipeline reverts to the
+                                       platform default and no half-configured
+                                       override is ever left behind.
+      - llm_api_key non-empty       -> stored as Fernet ciphertext (encrypt()).
+    The key is NEVER echoed back and only ever stored encrypted.
+    """
+    fields_set = payload.model_fields_set
+
+    if "llm_provider" in fields_set:
+        raw_provider = payload.llm_provider
+        if raw_provider in (None, ""):
+            org.llm_provider = None
+        else:
+            if len(raw_provider) > 40:
+                raise HTTPException(400, "llm_provider is too long")
+            normalized = _normalize_provider(raw_provider)
+            if normalized not in ALLOWED_LLM_PROVIDERS:
+                raise HTTPException(400, f"Unknown LLM provider. Allowed: {', '.join(sorted(ALLOWED_LLM_PROVIDERS))}")
+            org.llm_provider = normalized
+
+    if "llm_model" in fields_set:
+        raw_model = payload.llm_model
+        if raw_model in (None, ""):
+            org.llm_model = None
+        else:
+            if len(raw_model) > 120:
+                raise HTTPException(400, "llm_model is too long")
+            org.llm_model = sanitize_free_text(raw_model) or None
+
+    if "llm_api_key" in fields_set:
+        raw_key = payload.llm_api_key
+        if raw_key in (None, ""):
+            # Explicit clear -> revert the whole override to the platform default.
+            org.llm_api_key_encrypted = None
+            org.llm_provider = None
+            org.llm_model = None
+        else:
+            if len(raw_key) > 512:
+                raise HTTPException(400, "llm_api_key is too long")
+            org.llm_api_key_encrypted = encrypt(raw_key.strip())
+
+    # No half-configured override may persist: a provider set with no stored key
+    # (neither incoming this request nor already stored) is rejected outright.
+    if org.llm_provider and not org.llm_api_key_encrypted:
+        raise HTTPException(400, "Set an API key for this provider — a provider override cannot be saved without a key.")
 
 
 def _org_out(o: Organization) -> dict:
     return {"id": o.id, "name": o.name, "slug": o.slug, "is_active": o.is_active,
             "plan": o.plan, "max_users": o.max_users, "max_connections": o.max_connections,
-            "whatsapp_number": o.whatsapp_number}
+            "whatsapp_number": o.whatsapp_number,
+            # LLM override — provider/model are safe to expose; the key itself is
+            # NEVER returned (only a boolean + masked hint). llm_api_key_encrypted
+            # (the ciphertext) must never appear here.
+            "llm_provider": o.llm_provider, "llm_model": o.llm_model,
+            "llm_api_key_set": bool(o.llm_api_key_encrypted)}
 
 
 @app.post("/organizations")
@@ -1578,6 +1652,9 @@ def update_organization(organization_id: int, payload: OrganizationUpdateIn,
         if db.query(Organization).filter(Organization.whatsapp_number == payload.whatsapp_number, Organization.id != org.id).first():
             raise HTTPException(400, "This WhatsApp number is already linked to another organization")
         org.whatsapp_number = payload.whatsapp_number
+    # Same per-org LLM-override validation/semantics super_admin gets through the
+    # dedicated /settings/llm-config route, applied here to any org by id.
+    _apply_org_llm_config(org, payload)
     db.commit()
     return _org_out(org)
 
@@ -1630,6 +1707,63 @@ def delete_organization(organization_id: int, current_user: User = Depends(requi
     db.delete(org)
     db.commit()
     return {"deleted": True}
+
+
+# ---------- Per-organization LLM configuration (org_admin, own org only) ----------
+
+class OrganizationLlmConfigIn(BaseModel):
+    """The three optional per-org LLM-override fields. All default to None so an
+    OMITTED key (not in model_fields_set) is distinguishable from an explicit
+    "" (clear) — see _apply_org_llm_config for the exact semantics."""
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+
+
+def _llm_config_out(org: Organization | None) -> dict:
+    """Client-facing view of an org's LLM config. NEVER returns the ciphertext or
+    the plaintext key — only whether one is set and a masked hint."""
+    if org is None:
+        return {"llm_provider": None, "llm_model": None, "llm_api_key_set": False, "llm_api_key_masked": None}
+    key_set = bool(org.llm_api_key_encrypted)
+    masked = None
+    if key_set:
+        # Decrypt only to render a masked hint (last 4 chars) — never the real key.
+        try:
+            masked = mask(decrypt(org.llm_api_key_encrypted))
+        except Exception:
+            masked = mask("")
+    return {"llm_provider": org.llm_provider, "llm_model": org.llm_model,
+            "llm_api_key_set": key_set, "llm_api_key_masked": masked}
+
+
+@app.get("/settings/llm-config")
+def get_llm_config(current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    """Read the caller's OWN organization's LLM override. No org id in the path —
+    structurally impossible to read another org's config (IDOR-safe by design).
+    Never returns the API key (ciphertext or plaintext)."""
+    if current_user.organization_id is None:
+        # e.g. a super_admin with no org — an all-empty config, global default in use.
+        return _llm_config_out(None)
+    org = db.query(Organization).get(current_user.organization_id)
+    return _llm_config_out(org)
+
+
+@app.patch("/settings/llm-config")
+def update_llm_config(payload: OrganizationLlmConfigIn,
+                      current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    """Write ONLY the caller's own organization's LLM override — no org id in the
+    path means an org_admin can never target another org (no IDOR surface). Same
+    validation/semantics super_admin gets via PATCH /organizations/{id}."""
+    if current_user.organization_id is None:
+        raise HTTPException(400, "Your account is not attached to an organization")
+    org = db.query(Organization).get(current_user.organization_id)
+    if not org:
+        raise HTTPException(404, "Organization not found")
+    _apply_org_llm_config(org, payload)
+    db.commit()
+    db.refresh(org)
+    return _llm_config_out(org)
 
 
 @app.get("/admin/usage-stats")
@@ -2600,9 +2734,23 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
         # 3. Ask the LLM for SQL (or a clarifying question)
         active_prompt = get_active_sql_prompt(db, current_user.organization_id)
-        provider_name, resolved_model = resolve_provider_and_model(payload.model)
+
+        # Per-organization LLM override: if the querying user's org has its own
+        # provider + API key configured, use them (the org uses/pays for its own
+        # LLM account). super_admin may have organization_id=None -> org=None ->
+        # resolve_org_llm returns all-None -> the global default path below is used.
+        org = db.query(Organization).get(current_user.organization_id) if current_user.organization_id else None
+        org_provider, org_model, org_api_key = resolve_org_llm(org)
+        if org_api_key:
+            # PRECEDENCE: an active org override WINS over payload.model — this
+            # guarantees the org's own paid account/provider is what's billed,
+            # rather than the caller steering the request onto a different model.
+            provider_name, resolved_model = resolve_provider_and_model(org_provider, org_model)
+            logger.info("Using per-organization LLM override (org_id=%s, provider=%s) — global default bypassed", current_user.organization_id, provider_name)
+        else:
+            provider_name, resolved_model = resolve_provider_and_model(payload.model)
         try:
-            generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt, call_sink=llm_calls)
+            generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt, call_sink=llm_calls, api_key=org_api_key)
         except LLMGenerationError as e:
             log.status = "error"
             log.error_message = str(e)
@@ -2784,7 +2932,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 raise HTTPException(403, f"Access denied by the database: {e}")
 
             try:
-                repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name, call_sink=llm_calls)
+                repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name, call_sink=llm_calls, api_key=org_api_key)
             except SqlRepairError:
                 repair_result = {"repaired": False, "sql": ""}
 
@@ -2812,7 +2960,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
         # 7. Summarize + cache + log
         if conn.send_result_rows_to_llm:
-            summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel, call_sink=llm_calls)
+            summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel, call_sink=llm_calls, api_key=org_api_key)
         else:
             # Privacy control (models.py:Connection.send_result_rows_to_llm, see
             # PRIVACY.md) — this connection has opted out of sending result rows to

@@ -1875,6 +1875,141 @@ function SqlPromptCard() {
   );
 }
 
+function LlmConfigCard() {
+  // Per-organization LLM override. When a provider + API key are set, this org's
+  // chat queries use its OWN LLM account (the key is stored encrypted on the
+  // backend and NEVER returned here — we only ever see a "set" flag + masked hint).
+  const PROVIDERS = [
+    { value: "", label: "Platform default (global)" },
+    { value: "groq", label: "Groq" },
+    { value: "openai", label: "OpenAI" },
+    { value: "claude", label: "Claude" },
+    { value: "gemini", label: "Gemini" },
+    { value: "openrouter", label: "OpenRouter" },
+  ];
+  const [provider, setProvider] = useState("");
+  const [model, setModel] = useState("");
+  const [apiKey, setApiKey] = useState("");            // blank = leave stored key unchanged
+  const [keySet, setKeySet] = useState(false);
+  const [keyMasked, setKeyMasked] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [note, setNote] = useState(null);
+  const [loaded, setLoaded] = useState(false);
+
+  const load = async () => {
+    try {
+      const res = await api.getLlmConfig();
+      setProvider(res.llm_provider || "");
+      setModel(res.llm_model || "");
+      setKeySet(!!res.llm_api_key_set);
+      setKeyMasked(res.llm_api_key_masked || null);
+      setApiKey("");
+      setLoaded(true);
+    } catch { /* not an org_admin, or backend doesn't have it yet — ignore */ }
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const save = async () => {
+    setSaving(true);
+    setNote(null);
+    try {
+      // Only send llm_api_key when the admin actually typed something — omitting
+      // it means "keep the current stored key" (backend uses model_fields_set).
+      const payload = { llm_provider: provider || "", llm_model: model || "" };
+      if (apiKey !== "") payload.llm_api_key = apiKey;
+      await api.updateLlmConfig(payload);
+      await load();
+      setNote("Saved.");
+    } catch (e) {
+      setNote(e?.message || "Could not save — check the provider and key.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const clearOverride = async () => {
+    if (!confirm("Clear this organization's LLM key and fall back to the platform default?")) return;
+    setSaving(true);
+    setNote(null);
+    try {
+      // Explicit empty string clears the whole override on the backend.
+      await api.updateLlmConfig({ llm_api_key: "" });
+      await load();
+      setNote("Reverted to the platform default.");
+    } catch (e) {
+      setNote(e?.message || "Could not clear the override.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const inputStyle = { width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 };
+
+  return (
+    <SectionCard
+      title="LLM Provider"
+      icon={<Cpu size={14} color={palette.amber} />}
+      action={
+        <div style={{ display: "flex", gap: 6 }}>
+          {keySet && <PillButton onClick={clearOverride} disabled={saving}>Use platform default</PillButton>}
+          <PillButton tone="amber" onClick={save} disabled={saving}><span data-testid="llm-config-save">{saving ? "Saving..." : "Save"}</span></PillButton>
+        </div>
+      }
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Set your organization's own LLM provider, model and API key — your chat queries then use (and bill to) your own account.
+        Leave everything blank to use the platform default.
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>Provider</div>
+          <select
+            data-testid="llm-config-provider"
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+            style={inputStyle}
+          >
+            {PROVIDERS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+          </select>
+        </div>
+
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>Model (optional)</div>
+          <input
+            data-testid="llm-config-model"
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            placeholder="Leave blank for the provider's default model"
+            style={inputStyle}
+          />
+        </div>
+
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>
+            API key {keySet && <span style={{ color: palette.teal, textTransform: "none", letterSpacing: 0 }}>· key is set{keyMasked ? ` (${keyMasked})` : ""}</span>}
+          </div>
+          <input
+            data-testid="llm-config-api-key"
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={keySet ? "•••••••• (leave blank to keep the current key)" : "Paste your provider API key"}
+            style={inputStyle}
+          />
+        </div>
+      </div>
+
+      <div style={{ marginTop: 10, fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
+        <Lock size={10} /> Leave the key blank to keep the current one; clear it (via "Use platform default") to fall back to the platform default. The key is stored encrypted and never shown again.
+      </div>
+      {note && <div data-testid="llm-config-note" style={{ marginTop: 8, fontSize: 11, color: palette.teal }}>{note}</div>}
+      {loaded ? null : null}
+    </SectionCard>
+  );
+}
+
 function BusinessGlossaryCard({ activeConnectionId, schema }) {
   const [terms, setTerms] = useState([]);
   const [editingId, setEditingId] = useState(null);
@@ -2966,6 +3101,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
             <Lock size={10} /> API keys are set via .env for now — key management UI is a Phase 2 item.
           </div>
         </SectionCard>
+
+        <LlmConfigCard />
 
         <SqlPromptCard />
 

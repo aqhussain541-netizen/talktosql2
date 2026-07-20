@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from typing import Any
 
@@ -10,6 +11,39 @@ from app.config import settings
 
 class LLMProviderError(Exception):
     pass
+
+
+# Defense-in-depth: strip anything key-shaped out of a provider error string
+# before it can propagate to the client (a 502 body) or the audit log
+# (QueryLog.error_message / LLMCallLog.response_text). The per-org API key must
+# never survive in an error message even if a provider echoes it back in a URL,
+# header dump, or JSON body. Belt-and-suspenders alongside sending every key in
+# a header rather than a URL query string.
+# Prefix patterns: keep group 1 (the harmless prefix like "key=" or
+# "Authorization: Bearer "), replace the secret value that follows.
+_SECRET_PREFIX_PATTERNS = [
+    re.compile(r"(?i)(key=)[^&\s\"']+"),                                  # ...?key=SECRET
+    re.compile(r"(?i)(x-goog-api-key['\"]?\s*[:=]\s*['\"]?)[^\s,'\"}]+"),
+    re.compile(r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?(?:bearer\s+)?)[^\s,'\"}]+"),
+    re.compile(r"(?i)(x-api-key['\"]?\s*[:=]\s*['\"]?)[^\s,'\"}]+"),
+]
+# Whole-match patterns: the entire match IS the secret — replace all of it.
+_SECRET_WHOLE_PATTERNS = [
+    re.compile(r"sk-[A-Za-z0-9_\-]{6,}"),    # OpenAI / OpenRouter-style keys
+    re.compile(r"AIza[A-Za-z0-9_\-]{10,}"),  # Google API keys
+    re.compile(r"gsk_[A-Za-z0-9_\-]{6,}"),   # Groq keys
+]
+
+
+def _redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    redacted = text
+    for pattern in _SECRET_PREFIX_PATTERNS:
+        redacted = pattern.sub(r"\1[REDACTED]", redacted)
+    for pattern in _SECRET_WHOLE_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
 
 
 def _normalize_provider(provider: str | None) -> str:
@@ -113,9 +147,15 @@ def _provider_response_to_text(provider_name: str, payload: Any) -> str:
     return str(payload)
 
 
-def _generate_once(provider_name: str, *, messages: list[dict], model: str, temperature: float, max_tokens: int, response_format: dict | None = None) -> dict[str, Any]:
+def _generate_once(provider_name: str, *, messages: list[dict], model: str, temperature: float, max_tokens: int, response_format: dict | None = None, api_key: str | None = None) -> dict[str, Any]:
+    # api_key: when provided (a per-organization LLM override, see resolve_org_llm),
+    # it is used instead of the global env key for this provider. When falsy, the
+    # behavior is byte-for-byte identical to the global-key-only path — each
+    # provider branch falls back to _require_api_key(provider_name). The key is
+    # only ever passed as a function argument / request header, never placed into
+    # `messages`, so it can never reach prompt_text logging.
     if provider_name == "groq":
-        client = Groq(api_key=_require_api_key(provider_name), base_url=settings.GROQ_BASE_URL or None)
+        client = Groq(api_key=api_key or _require_api_key(provider_name), base_url=settings.GROQ_BASE_URL or None)
         kwargs = {
             "model": model,
             "messages": messages,
@@ -137,7 +177,7 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
         }
 
     if provider_name == "openai":
-        key = _require_api_key(provider_name)
+        key = api_key or _require_api_key(provider_name)
         payload = {
             "model": model,
             "messages": messages,
@@ -166,7 +206,7 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
         }
 
     if provider_name == "claude":
-        key = _require_api_key(provider_name)
+        key = api_key or _require_api_key(provider_name)
         system_message = next((m for m in messages if m.get("role") == "system"), None)
         user_messages = [m for m in messages if m.get("role") != "system"]
         payload = {
@@ -197,7 +237,7 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
         }
 
     if provider_name == "gemini":
-        key = _require_api_key(provider_name)
+        key = api_key or _require_api_key(provider_name)
         parts = []
         for message in messages:
             if message.get("role") == "system":
@@ -205,8 +245,13 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
             else:
                 parts.append({"text": f"{message.get('role', 'user').title()}: {message.get('content', '')}"})
         payload = {"contents": [{"parts": parts}]}
+        # Send the key in a header, NOT the URL query string — httpx embeds the
+        # full URL in HTTPStatusError messages, so a "?key=..." would leak the
+        # (possibly per-org) key into error strings that reach the client and
+        # the audit log. The Gemini API accepts x-goog-api-key as an equivalent.
         response = httpx.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
             json=payload,
             timeout=60,
         )
@@ -220,7 +265,7 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
         }
 
     if provider_name == "openrouter":
-        key = _require_api_key(provider_name)
+        key = api_key or _require_api_key(provider_name)
         payload = {
             "model": model,
             "messages": messages,
@@ -251,12 +296,18 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
     raise LLMProviderError(f"Unsupported provider '{provider_name}'.")
 
 
-def generate_completion(*, messages: list[dict], provider: str | None = None, model: str | None = None, temperature: float = 0, max_tokens: int = 600, response_format: dict | None = None) -> dict[str, Any]:
+def generate_completion(*, messages: list[dict], provider: str | None = None, model: str | None = None, temperature: float = 0, max_tokens: int = 600, response_format: dict | None = None, api_key: str | None = None) -> dict[str, Any]:
     primary_provider, _ = resolve_provider_and_model(provider, model)
     providers_to_try = [primary_provider]
-    fallback_provider = _normalize_provider(settings.LLM_FALLBACK_PROVIDER)
-    if fallback_provider and fallback_provider not in providers_to_try:
-        providers_to_try.append(fallback_provider)
+    # Fallback suppression: when an explicit api_key is supplied (a per-org LLM
+    # override is active), we must NEVER attempt the platform's global
+    # LLM_FALLBACK_PROVIDER — an org's query must not silently fall back onto
+    # the platform's own key/provider. Only the global-key path (api_key is
+    # None) keeps today's cross-provider fallback behavior exactly.
+    if not api_key:
+        fallback_provider = _normalize_provider(settings.LLM_FALLBACK_PROVIDER)
+        if fallback_provider and fallback_provider not in providers_to_try:
+            providers_to_try.append(fallback_provider)
 
     primary_error: Exception | None = None
     start = time.perf_counter()
@@ -270,6 +321,7 @@ def generate_completion(*, messages: list[dict], provider: str | None = None, mo
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format=response_format,
+                api_key=api_key,
             )
             result["latency_ms"] = int((time.perf_counter() - start) * 1000)
             return result
@@ -278,4 +330,32 @@ def generate_completion(*, messages: list[dict], provider: str | None = None, mo
                 primary_error = exc
     if primary_error is None:
         raise LLMProviderError("LLM request failed without an error message.")
-    raise LLMProviderError(str(primary_error))
+    raise LLMProviderError(_redact_secrets(str(primary_error)))
+
+
+def resolve_org_llm(org) -> tuple[str | None, str | None, str | None]:
+    """Resolve a per-organization LLM override into (provider, model, api_key).
+
+    Returns the org's own provider/model/decrypted-API-key ONLY when the org
+    has BOTH llm_provider AND llm_api_key_encrypted set — a half-configured
+    override (provider but no key, or vice versa) never activates and falls
+    through to the global default (returns all-None). The decrypt happens
+    inside this helper so the plaintext key never lands in a variable the
+    caller might log; the caller passes it straight through as a function
+    argument to generate_completion(..., api_key=...).
+    """
+    if org is not None and getattr(org, "llm_provider", None) and getattr(org, "llm_api_key_encrypted", None):
+        from app import security
+        try:
+            return org.llm_provider, org.llm_model, security.decrypt(org.llm_api_key_encrypted)
+        except Exception:
+            # Ciphertext undecryptable (e.g. ENCRYPTION_KEY rotated) — fall back
+            # to the global default rather than 500-ing every query for this org.
+            # The exception is swallowed deliberately: it can only reference the
+            # ciphertext, never the plaintext key, but we don't propagate it.
+            import logging
+            logging.getLogger("app.llm_provider").warning(
+                "org llm key undecryptable; falling back to global provider",
+                extra={"event": "org_llm_key_decrypt_failed"},
+            )
+    return None, None, None
