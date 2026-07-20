@@ -48,20 +48,27 @@ def plan_visualization(columns: list[str], rows: list[list], max_categories_for_
     - anything else (too many rows/columns,
       no clean category+measure shape)           -> "table"  (the safe default)
 
-    Returns {"type": ..., "x": col|None, "y": col|None, "reason": str} — x/y
-    name which columns to plot for chart types; None/None for "table".
+    Returns {"type": ..., "x": col|None, "y": col|None, "x_index": ..., "y_index": ..., "reason": str}
+    — x/y name which columns to plot for chart types (None for "table"); x_index/y_index
+    give the positional column index/indices so the frontend can address columns
+    unambiguously even when two columns share a name.
     """
     if not rows or not columns:
-        return {"type": "table", "x": None, "y": None, "reason": "No rows to visualize."}
+        return {"type": "table", "x": None, "y": None, "x_index": None, "y_index": None, "reason": "No rows to visualize."}
 
     n_rows = len(rows)
     n_cols = len(columns)
 
     if n_rows == 1:
         if n_cols == 1:
-            return {"type": "kpi", "x": None, "y": columns[0], "reason": "Single value — headline number."}
-        return {"type": "kpi_group", "x": None, "y": columns, "reason": "Single row, multiple values — a few headline numbers."}
+            return {"type": "kpi", "x": None, "y": columns[0], "x_index": None, "y_index": 0, "reason": "Single value — headline number."}
+        return {"type": "kpi_group", "x": None, "y": columns, "x_index": None, "y_index": list(range(n_cols)), "reason": "Single row, multiple values — a few headline numbers."}
 
+    # Index columns positionally (not by name) so duplicate column names still
+    # resolve to unambiguous positions for both classification and x/y indexing.
+    col_indices = {}
+    for i, col in enumerate(columns):
+        col_indices.setdefault(col, i)
     col_values = {col: [row[i] for row in rows] for i, col in enumerate(columns)}
     col_kinds = {col: _column_kind(vals) for col, vals in col_values.items()}
 
@@ -70,13 +77,23 @@ def plan_visualization(columns: list[str], rows: list[list], max_categories_for_
     categorical_cols = [c for c, k in col_kinds.items() if k == "categorical"]
 
     if len(date_cols) == 1 and len(numeric_cols) == 1 and n_cols == 2:
-        return {"type": "line", "x": date_cols[0], "y": numeric_cols[0], "reason": "Date column + one numeric column — trend over time."}
+        x, y = date_cols[0], numeric_cols[0]
+        return {"type": "line", "x": x, "y": y, "x_index": col_indices[x], "y_index": col_indices[y], "reason": "Date column + one numeric column — trend over time."}
 
     if len(categorical_cols) == 1 and len(numeric_cols) == 1 and n_cols == 2:
-        n_categories = len(set(col_values[categorical_cols[0]]))
+        x, y = categorical_cols[0], numeric_cols[0]
+        x_index, y_index = col_indices[x], col_indices[y]
+        n_categories = len(set(col_values[x]))
         if n_categories <= 6:
-            return {"type": "pie", "x": categorical_cols[0], "y": numeric_cols[0], "reason": "Few categories with one measure — good fit for a share-of-whole view."}
+            # Pie can't represent negatives or non-numeric values — downgrade to
+            # a bar chart if any y value fails that (the numeric classification
+            # above only samples the first 20 rows).
+            y_vals = col_values[y]
+            pie_ok = all(_is_numeric(v) and v >= 0 for v in y_vals)
+            if pie_ok:
+                return {"type": "pie", "x": x, "y": y, "x_index": x_index, "y_index": y_index, "reason": "Few categories with one measure — good fit for a share-of-whole view."}
+            return {"type": "bar", "x": x, "y": y, "x_index": x_index, "y_index": y_index, "reason": "One category column + one measure (with negative/non-numeric values) — comparison across categories."}
         if n_categories <= max_categories_for_chart:
-            return {"type": "bar", "x": categorical_cols[0], "y": numeric_cols[0], "reason": "One category column + one measure — comparison across categories."}
+            return {"type": "bar", "x": x, "y": y, "x_index": x_index, "y_index": y_index, "reason": "One category column + one measure — comparison across categories."}
 
-    return {"type": "table", "x": None, "y": None, "reason": "Shape doesn't cleanly fit a single chart — showing as a table."}
+    return {"type": "table", "x": None, "y": None, "x_index": None, "y_index": None, "reason": "Shape doesn't cleanly fit a single chart — showing as a table."}

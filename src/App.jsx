@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -170,6 +170,132 @@ function KpiCard({ label, value }) {
   );
 }
 
+// --- Chart primitives (dependency-free, theme-aware SVG) ---------------------
+// All three take parallel `labels`/`values` arrays, coerce values with Number(),
+// guard NaN, and render nothing for empty/degenerate input. They use a viewBox
+// with width:100% so they scale responsively.
+
+const CHART_SLICE_COLORS = [palette.amber, palette.teal, "#E8C07D", "#7FCBA9", "#C98A3D", "#3A8E6A"];
+
+function _truncateLabel(v, max = 10) {
+  const s = v == null ? "" : String(v);
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+function BarChartSvg({ labels, values }) {
+  const nums = values.map((v) => Number(v));
+  const pts = labels.map((l, i) => ({ label: l, value: nums[i] })).filter((p) => !Number.isNaN(p.value));
+  if (pts.length === 0) return null;
+
+  const W = 640, H = 260, padL = 8, padR = 8, padTop = 16, padBottom = 34;
+  const plotW = W - padL - padR, plotH = H - padTop - padBottom;
+  const maxV = Math.max(0, ...pts.map((p) => p.value));
+  const minV = Math.min(0, ...pts.map((p) => p.value));
+  const range = maxV - minV || 1;
+  const zeroY = padTop + (maxV / range) * plotH;
+  const bandW = plotW / pts.length;
+  const barW = Math.max(2, bandW * 0.6);
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }} preserveAspectRatio="xMidYMid meet">
+      <line x1={padL} y1={zeroY} x2={W - padR} y2={zeroY} stroke={palette.border} strokeWidth="1" />
+      {pts.map((p, i) => {
+        const cx = padL + bandW * i + bandW / 2;
+        const h = (Math.abs(p.value) / range) * plotH;
+        const y = p.value >= 0 ? zeroY - h : zeroY;
+        return (
+          <g key={i}>
+            <rect x={cx - barW / 2} y={y} width={barW} height={Math.max(0, h)} fill={palette.amber} rx="2" />
+            <text x={cx} y={H - padBottom + 14} textAnchor="middle" fontSize="11" fill={palette.textSecondary}>{_truncateLabel(p.label)}</text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function LineChartSvg({ labels, values }) {
+  const nums = values.map((v) => Number(v));
+  let pts = labels.map((l, i) => ({ label: l, value: nums[i] })).filter((p) => !Number.isNaN(p.value));
+  if (pts.length === 0) return null;
+  // Sort defensively by x. Prefer Date parsing when it succeeds for every point,
+  // otherwise leave the natural order untouched.
+  const parsed = pts.map((p) => Date.parse(p.label));
+  if (parsed.every((t) => !Number.isNaN(t))) {
+    pts = pts.map((p, i) => ({ ...p, _t: parsed[i] })).sort((a, b) => a._t - b._t);
+  }
+
+  const W = 640, H = 260, padL = 8, padR = 8, padTop = 16, padBottom = 34;
+  const plotW = W - padL - padR, plotH = H - padTop - padBottom;
+  const maxV = Math.max(...pts.map((p) => p.value));
+  const minV = Math.min(...pts.map((p) => p.value));
+  const range = maxV - minV || 1;
+  const xAt = (i) => (pts.length === 1 ? padL + plotW / 2 : padL + (plotW * i) / (pts.length - 1));
+  const yAt = (v) => padTop + (1 - (v - minV) / range) * plotH;
+  const gridN = 4;
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }} preserveAspectRatio="xMidYMid meet">
+      {Array.from({ length: gridN + 1 }).map((_, g) => {
+        const y = padTop + (plotH * g) / gridN;
+        return <line key={g} x1={padL} y1={y} x2={W - padR} y2={y} stroke={palette.border} strokeWidth="0.5" opacity="0.5" />;
+      })}
+      <polyline fill="none" stroke={palette.amber} strokeWidth="2" points={pts.map((p, i) => `${xAt(i)},${yAt(p.value)}`).join(" ")} />
+      {pts.map((p, i) => (
+        <g key={i}>
+          <circle cx={xAt(i)} cy={yAt(p.value)} r="3" fill={palette.amber} />
+          <text x={xAt(i)} y={H - padBottom + 14} textAnchor="middle" fontSize="11" fill={palette.textSecondary}>{_truncateLabel(p.label)}</text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+function PieChartSvg({ labels, values }) {
+  const nums = values.map((v) => Number(v));
+  const pts = labels.map((l, i) => ({ label: l, value: nums[i] })).filter((p) => !Number.isNaN(p.value) && p.value > 0);
+  const total = pts.reduce((s, p) => s + p.value, 0);
+  if (pts.length === 0 || total <= 0) return null;
+
+  const size = 220, r = 100, cx = size / 2, cy = size / 2;
+  let angle = -Math.PI / 2; // start at top
+  const slices = pts.map((p, i) => {
+    const frac = p.value / total;
+    const start = angle;
+    const end = angle + frac * 2 * Math.PI;
+    angle = end;
+    const x1 = cx + r * Math.cos(start), y1 = cy + r * Math.sin(start);
+    const x2 = cx + r * Math.cos(end), y2 = cy + r * Math.sin(end);
+    const largeArc = end - start > Math.PI ? 1 : 0;
+    // A single full-circle slice can't be drawn as an arc (start==end) — draw a plain circle.
+    const d = pts.length === 1
+      ? null
+      : `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z`;
+    return { ...p, d, color: CHART_SLICE_COLORS[i % CHART_SLICE_COLORS.length], frac };
+  });
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 18, flexWrap: "wrap" }}>
+      <svg viewBox={`0 0 ${size} ${size}`} style={{ width: 200, maxWidth: "100%", height: "auto" }}>
+        {slices.length === 1 ? (
+          <circle cx={cx} cy={cy} r={r} fill={slices[0].color} />
+        ) : (
+          slices.map((s, i) => <path key={i} d={s.d} fill={s.color} stroke={palette.bg} strokeWidth="1" />)
+        )}
+      </svg>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {slices.map((s, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: palette.textPrimary }}>
+            <span style={{ width: 12, height: 12, borderRadius: 2, background: s.color, flexShrink: 0 }} />
+            <span style={{ color: palette.textSecondary }}>{_truncateLabel(s.label, 18)}</span>
+            <span>{Math.round(s.frac * 100)}%</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ResultTable({ columns, rows, visualization }) {
   const vizType = visualization?.type;
 
@@ -189,13 +315,23 @@ function ResultTable({ columns, rows, visualization }) {
     );
   }
 
-  return <ResultTableView columns={columns} rows={rows} defaultView={["bar", "line", "pie"].includes(vizType) ? "chart" : "table"} />;
+  return <ResultTableView columns={columns} rows={rows} visualization={visualization} />;
 }
 
-function ResultTableView({ columns, rows, defaultView }) {
-  const [view, setView] = useState(defaultView || "table");
-  const numericCol = columns.findIndex((_, i) => rows.every((r) => typeof r[i] === "number"));
-  const max = numericCol >= 0 ? Math.max(...rows.map((r) => r[numericCol])) : 0;
+function ResultTableView({ columns, rows, visualization }) {
+  const chartType = visualization?.type;
+  const xIdx = visualization?.x_index;
+  const yIdx = visualization?.y_index;
+
+  const labels = (xIdx != null && yIdx != null) ? rows.map((r) => r[xIdx]) : [];
+  const values = (xIdx != null && yIdx != null) ? rows.map((r) => Number(r[yIdx])) : [];
+  const hasChartData = values.length > 0 && values.some((v) => !Number.isNaN(v));
+  const chartable = ["bar", "line", "pie"].includes(chartType) && xIdx != null && yIdx != null && hasChartData;
+
+  const [view, setView] = useState(chartable ? "chart" : "table");
+  const effectiveView = chartable ? view : "table";
+
+  const ToggleIcon = chartType === "line" ? LineChart : chartType === "pie" ? PieChart : BarChart3;
 
   const exportCsv = () => {
     const csv = [columns.join(","), ...rows.map((r) => r.join(","))].join("\n");
@@ -211,19 +347,21 @@ function ResultTableView({ columns, rows, defaultView }) {
     <div style={{ marginTop: 10, border: `1px solid ${palette.border}`, borderRadius: 8, overflow: "hidden" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", background: palette.surfaceAlt, borderBottom: `1px solid ${palette.border}` }}>
         <div style={{ display: "flex", gap: 4 }}>
-          <button onClick={() => setView("table")} style={{ background: view === "table" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
-            <TableIcon size={13} color={palette.textPrimary} />
-          </button>
-          {numericCol >= 0 && (
-            <button onClick={() => setView("chart")} style={{ background: view === "chart" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
-              <BarChart3 size={13} color={palette.textPrimary} />
-            </button>
+          {chartable && (
+            <>
+              <button data-testid="table-toggle" onClick={() => setView("table")} style={{ background: effectiveView === "table" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
+                <TableIcon size={13} color={palette.textPrimary} />
+              </button>
+              <button data-testid="chart-toggle" onClick={() => setView("chart")} style={{ background: effectiveView === "chart" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
+                <ToggleIcon size={13} color={palette.textPrimary} />
+              </button>
+            </>
           )}
         </div>
         <Download size={13} color={palette.textSecondary} style={{ cursor: "pointer" }} onClick={exportCsv} />
       </div>
 
-      {view === "table" ? (
+      {effectiveView === "table" ? (
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
             <thead>
@@ -249,16 +387,14 @@ function ResultTableView({ columns, rows, defaultView }) {
           </table>
         </div>
       ) : (
-        <div style={{ padding: "16px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
-          {rows.map((r, i) => (
-            <div key={i} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ width: 130, fontSize: 11.5, color: palette.textSecondary, flexShrink: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{r[0]}</div>
-              <div style={{ flex: 1, background: palette.surfaceAlt, borderRadius: 4, height: 14 }}>
-                <div style={{ width: `${(r[numericCol] / max) * 100}%`, background: palette.amber, height: 14, borderRadius: 4 }} />
-              </div>
-              <div style={{ fontSize: 11.5, color: palette.textPrimary, width: 70, textAlign: "right" }}>{r[numericCol]}</div>
-            </div>
-          ))}
+        <div data-testid="result-chart" style={{ padding: "16px 14px" }}>
+          {chartType === "line" ? (
+            <LineChartSvg labels={labels} values={values} />
+          ) : chartType === "pie" ? (
+            <PieChartSvg labels={labels} values={values} />
+          ) : (
+            <BarChartSvg labels={labels} values={values} />
+          )}
         </div>
       )}
     </div>
