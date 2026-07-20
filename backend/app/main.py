@@ -25,7 +25,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, org_scoped_key
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, org_scoped_key
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -2084,6 +2084,43 @@ def _looks_like_permission_error(error_message: str) -> bool:
     return any(pattern in lowered for pattern in PERMISSION_ERROR_PATTERNS)
 
 
+def _persist_llm_calls(db: Session, log: QueryLog, llm_calls: list, current_user: User) -> None:
+    """
+    Persist one LLMCallLog row per LLM call captured during a /chat/query
+    request. Called from chat_query's finally block, so it MUST be defensive —
+    it can never raise and mask the real response/error.
+
+    organization_id is STAMPED from the authenticated user, never taken from
+    request input — same tenant-isolation model as every other org-scoped write.
+    All lightweight fields (call_type/provider/model/tokens/latency) are always
+    populated; under Implementation 1, prompt_text/response_text are written as
+    captured here and only scrubbed later by _sweep_llm_call_logs per retention
+    policy. No-op when nothing was captured or the parent QueryLog was never
+    committed (no id yet — every terminal branch commits `log`, so normally it
+    has one).
+    """
+    if not llm_calls or log is None or log.id is None:
+        return
+    try:
+        for meta in llm_calls:
+            db.add(LLMCallLog(
+                query_log_id=log.id,
+                organization_id=current_user.organization_id,
+                call_type=meta.get("call_type", "unknown"),
+                provider=meta.get("provider"),
+                model=meta.get("model"),
+                prompt_text=meta.get("prompt_text"),
+                response_text=meta.get("response_text"),
+                input_tokens=meta.get("input_tokens", 0) or 0,
+                output_tokens=meta.get("output_tokens", 0) or 0,
+                latency_ms=meta.get("latency_ms", 0) or 0,
+            ))
+        db.commit()
+    except Exception as e:
+        logger.warning(f"Failed to persist LLM call logs (non-fatal): {e}")
+        db.rollback()
+
+
 @app.post("/chat/query")
 def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
@@ -2112,365 +2149,373 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         db.commit()
 
     log = QueryLog(session_id=payload.session_id, user_id=current_user.id, question=payload.question)
+    # Per-LLM-call capture sink (super_admin observability, see LLMCallLog /
+    # _persist_llm_calls). generate_sql/summarize_result/repair_sql append one
+    # meta dict per LLM call; the finally below persists them regardless of how
+    # this request exits (success, block, error, or exception).
+    llm_calls: list = []
 
-    # 1. Cache check first — avoids an LLM call entirely on a repeat question
-    cached = get_cached(db, conn.id, current_user.id, payload.question)
-    if cached:
+    try:
+        # 1. Cache check first — avoids an LLM call entirely on a repeat question
+        cached = get_cached(db, conn.id, current_user.id, payload.question)
+        if cached:
+            log.status = "ok"
+            log.generated_sql = cached["sql"]
+            log.row_count = len(cached["rows"])
+            db.add(log)
+            db.commit()
+            db.refresh(log)
+            response = {**cached, "from_cache": True, "query_log_id": log.id, "visualization": plan_visualization(cached["columns"], cached["rows"])}
+            if current_user.role not in {"org_admin", "super_admin"}:
+                response.pop("sql", None)
+            return response
+
+        engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+
+        # 2. Schema linking — Metadata Store gives us the (possibly cached) schema,
+        # then we strip blocked tables before anything downstream ever sees them.
+        full_schema = metadata_store.get_schema(db, conn.id, engine)
+        table_row_counts = metadata_store.get_row_counts(db, conn.id, engine)
+        blocked_tables = get_blocked_tables(db, conn.id, user_group)
+        if blocked_tables:
+            full_schema = {t: meta for t, meta in full_schema.items() if t not in blocked_tables}
+        blocked_columns = get_blocked_columns(db, conn.id, user_group)
+
+        # 2a. Pull ALL confirmed glossary terms and table descriptions for this
+        # connection up front (not just ones matching this question) — the Schema
+        # Retriever below needs the full set to score EVERY table's relevance
+        # correctly, including tables the question doesn't name explicitly but whose
+        # confirmed description/glossary terms make them relevant (e.g. "revenue" ->
+        # a table described as "tracks revenue" even though the word never appears
+        # in a column name).
+        glossary_terms = [gt for gt in list_terms(db, conn.id) if gt.status == "confirmed"]
+        glossary_terms_by_table: dict[str, list[str]] = {}
+        for gt in glossary_terms:
+            entry = gt.term + (f" {gt.synonyms}" if gt.synonyms else "")
+            glossary_terms_by_table.setdefault(gt.table_name, []).append(entry)
+
+        all_confirmed_descriptions = db.query(TableDescription).filter(
+            TableDescription.connection_id == conn.id,
+            TableDescription.status == "confirmed",
+        ).all()
+        description_by_table = {d.table_name: d.description for d in all_confirmed_descriptions}
+
+        # 2b. Business glossary — resolve domain terms (e.g. "TPA", "claim status") in
+        # THIS question specifically, so the LLM gets an explicit mapping even where
+        # retrieval alone might be ambiguous.
+        matched_terms = match_glossary_terms(payload.question, glossary_terms)
+        glossary_text = glossary_to_prompt_string(matched_terms)
+        glossary_tables = [t for t in matched_table_names(matched_terms) if t in full_schema]
+
+        # 2c. Schema Retriever (RAG stage) — TF-IDF ranking over table name + columns
+        # + confirmed description + confirmed glossary terms. This is what makes the
+        # system viable on large schemas: only the top-scoring tables get sent to the
+        # LLM, not the entire schema (which stops being an option at real enterprise
+        # scale — thousands of tables just won't fit in a prompt, cost or context-wise).
+        relevant_tables = retrieve_relevant_tables(
+            payload.question, full_schema,
+            table_descriptions=description_by_table,
+            glossary_terms_by_table=glossary_terms_by_table,
+            max_tables=8,
+        )
+        for t in glossary_tables:
+            if t not in relevant_tables:
+                relevant_tables.append(t)
+
+        # 2c. Confirmed inferred relationships — joins the Relationship Analyzer found by
+        # naming convention where the client DB has no declared FK constraint, and an
+        # admin has explicitly reviewed and confirmed. Only "confirmed" rows are ever
+        # used here — "suggested"/"rejected" never reach the LLM. Pull in the joined
+        # table on the other side too, so the LLM actually sees both tables' columns.
+        confirmed_rels = db.query(InferredRelationship).filter(
+            InferredRelationship.connection_id == conn.id,
+            InferredRelationship.status == "confirmed",
+        ).all()
+        relationship_lines = []
+        for r in confirmed_rels:
+            if r.from_table not in full_schema or r.to_table not in full_schema:
+                continue  # table since blocked for this role, or renamed/dropped since analysis
+            if r.from_table in relevant_tables or r.to_table in relevant_tables:
+                relationship_lines.append(f"  RELATIONSHIP: {r.from_table}.{r.from_column} -> {r.to_table}.{r.to_column}")
+                for t in (r.from_table, r.to_table):
+                    if t not in relevant_tables:
+                        relevant_tables.append(t)
+
+        schema_text = schema_to_prompt_string(full_schema, relevant_tables, blocked_columns)
+
+        # 2d. Table-level business-purpose descriptions (Semantic Layer) — reuse the
+        # full confirmed set already fetched in step 2a, filtered to just the tables
+        # actually being sent this round.
+        table_description_lines = [f"- {t}: {description_by_table[t]}" for t in relevant_tables if t in description_by_table]
+
+        # Schema Profiler hint — for tables flagged as lookup/reference tables that
+        # don't already have a confirmed business description, tell the LLM anyway;
+        # knowing "this is a small reference/lookup table" helps it reason about
+        # joins and filtering even without a human-written description yet.
+        profile_row = db.query(SchemaProfile).get(conn.id)
+        if profile_row:
+            lookup_tables = set(lookup_table_names(json.loads(profile_row.profile_json)))
+            for t in relevant_tables:
+                if t in lookup_tables and t not in description_by_table:
+                    table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
+
+        semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines)
+
+        # Conversation Context — lets a follow-up like "sirf Riyadh wale" resolve
+        # against the previous question/SQL in this session. Only prior SUCCESSFUL
+        # turns are used (get_recent_successful_turns filters status="ok") — a
+        # blocked/errored prior attempt shouldn't shape how a new question is read.
+        recent_turns = get_recent_successful_turns(db, payload.session_id, limit=3)
+        context_block = build_context_block(recent_turns)
+        if context_block:
+            semantic_context = f"{context_block}\n\n{semantic_context}"
+
+        # 3. Ask the LLM for SQL (or a clarifying question)
+        active_prompt = get_active_sql_prompt(db, current_user.organization_id)
+        provider_name, resolved_model = resolve_provider_and_model(payload.model)
+        try:
+            generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt, call_sink=llm_calls)
+        except LLMGenerationError as e:
+            log.status = "error"
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(502, f"AI service error: {e}")
+
+        log.model_used = generation["model"]
+        log.input_tokens = generation["input_tokens"]
+        log.output_tokens = generation["output_tokens"]
+
+        if generation["needs_clarification"]:
+            log.status = "clarification_needed"
+            db.add(log)
+            db.commit()
+
+            # Auto-draft a glossary candidate for the admin to review — closes the
+            # loop so a recurring "the LLM couldn't map this word" case doesn't
+            # require an admin to notice it happened AND hand-author the fix from
+            # scratch. Still lands as status="suggested" — never auto-confirmed,
+            # never used in a real query until reviewed, same as every other
+            # AI-assisted suggestion in this system. Best-effort: any failure here
+            # must never break the clarification response itself.
+            try:
+                candidate = suggest_term_from_unresolved_question(payload.question, full_schema)
+                if candidate:
+                    already_exists = db.query(BusinessGlossaryTerm).filter(
+                        BusinessGlossaryTerm.connection_id == conn.id,
+                        BusinessGlossaryTerm.term == candidate["term"],
+                        BusinessGlossaryTerm.table_name == candidate["table_name"],
+                    ).first()
+                    if not already_exists:
+                        db.add(BusinessGlossaryTerm(connection_id=conn.id, status="suggested", **candidate))
+                        db.commit()
+            except Exception as e:
+                logger.warning(f"Auto glossary suggestion from clarification failed (non-fatal): {e}")
+
+            return {"needs_clarification": True, "clarification_question": generation["clarification_question"]}
+
+        # 4. Validate — SELECT-only, no chaining, no destructive keywords, no blocked tables
+        row_rules = get_row_level_rules(db, conn.id, user_group)
+        own_row_tables = {r.table_name.lower() for r in row_rules}
+
+        def _validate_and_authorize(sql_to_check: str) -> str:
+            """
+            The full safety+authorization gate — SELECT-only, no blocked tables,
+            capability/row-limit checks, LIMIT enforcement. Factored out so BOTH the
+            original LLM-generated SQL and any SQL Repair attempt go through the
+            EXACT same checks — repair never gets a shortcut around security.
+            """
+            checked_sql = validate_select_only(sql_to_check)
+            check_no_blocked_tables(checked_sql, blocked_tables)
+
+            # Anti-hallucination guard: if the LLM referenced a table that doesn't
+            # exist in the real schema, don't execute it (a bogus table usually
+            # means an invented answer, or at best a confusing raw DB error). Raise
+            # as a QueryExecutionError so it flows into the SAME one-shot SQL Repair
+            # path as a real execution mistake — repair gets the actual schema and
+            # can correct the table name instead of us returning garbage.
+            unknown = find_unknown_tables(checked_sql, full_schema.keys())
+            if unknown:
+                raise QueryExecutionError(
+                    f"Query references table(s) not in the schema: {', '.join(sorted(unknown))}. "
+                    f"Use only tables that exist in the provided schema."
+                )
+
+            # Capability checks are per-table AND per-user (role default + any
+            # individual override). A role can set a specific table's rule, OR a
+            # "*" wildcard that applies to every table that doesn't have its own
+            # specific rule — specific-table rules always win over the wildcard.
+            effective_caps = get_effective_capabilities(db, conn.id, current_user)
+            wildcard_cap = effective_caps.get("*")
+            effective_max_rows = settings.MAX_ROWS
+
+            for table_name in full_schema.keys():
+                if not re.search(rf"\b{re.escape(table_name)}\b", checked_sql, re.IGNORECASE):
+                    continue
+                cap = effective_caps.get(table_name, wildcard_cap)
+                if not cap:
+                    continue  # no rule configured at all for this table -> unrestricted
+
+                # If this table already has an "own row only" rule, row-level filtering
+                # (step 5 below) guarantees the result is scoped to just this user's own
+                # data no matter how the question was phrased — so a query with no WHERE
+                # clause (e.g. "my total salary", which the LLM correctly leaves unfiltered
+                # per instructions) isn't actually a bulk-list or cross-person aggregate risk,
+                # and shouldn't be rejected by those checks.
+                skip_query_shape_checks = table_name.lower() in own_row_tables
+
+                if not skip_query_shape_checks:
+                    if not cap["can_view_reports"] and contains_aggregate(checked_sql):
+                        raise SQLValidationError(
+                            f"Report/summary-style queries (totals, averages, counts) aren't available "
+                            f"for your account on '{table_name}'. Ask about a specific record instead."
+                        )
+                    if not cap["can_bulk_list"] and not has_where_clause(checked_sql):
+                        raise SQLValidationError(
+                            f"Listing all records from '{table_name}' isn't available for your account. "
+                            f"Ask about a specific person/record by name or ID instead."
+                        )
+                # Most restrictive max_rows wins if multiple tables/rules apply to one query.
+                if cap.get("max_rows") is not None:
+                    effective_max_rows = min(effective_max_rows, cap["max_rows"])
+
+            return enforce_row_limit(checked_sql, effective_max_rows)
+
+        def _authorize_filter_execute(sql_text: str):
+            """
+            Full pipeline from raw SQL to executed result: safety/authorization
+            checks, row-level ownership filtering, then execution. Reused for both
+            the original LLM output and (if needed) a single SQL Repair attempt —
+            a repaired query gets no shortcuts, it goes through every gate again.
+            """
+            checked_sql = _validate_and_authorize(sql_text)
+            relevant_row_rules = [r for r in row_rules if re.search(rf"\b{re.escape(r.table_name)}\b", checked_sql, re.IGNORECASE)]
+            checked_sql = apply_row_level_filters(checked_sql, relevant_row_rules, db, current_user.id, conn.id)
+            # Defense-in-depth: apply_row_level_filters rewrites/wraps the SQL by
+            # string-interpolating admin-supplied Identity Mapping values into it
+            # — re-run the SELECT-only gate on the FINAL text rather than trusting
+            # that the rewrite could never introduce anything the LLM's original
+            # output wouldn't have passed.
+            checked_sql = validate_select_only(checked_sql)
+
+            # SQL Cost Estimator — checked AFTER row-level filtering, since a rule
+            # that injects an ownership WHERE clause genuinely does reduce a
+            # would-be full-table-scan to a single-row lookup; checking the
+            # pre-filter SQL would produce a false "missing WHERE" alarm in that case.
+            risk = estimate_risk(checked_sql, list(full_schema.keys()), table_row_counts)
+            if risk["risk"] == "high":
+                raise QueryRiskError("; ".join(risk["warnings"]) + " Please refine your request (add filters or a smaller date range).")
+
+            result = execute_query(engine, checked_sql)
+            return checked_sql, result
+
+        try:
+            safe_sql, result = _authorize_filter_execute(generation["sql"])
+        except SQLValidationError as e:
+            log.status = "blocked"
+            log.generated_sql = generation["sql"]
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(400, f"Query blocked for safety: {e}")
+        except MissingIdentityMappingError as e:
+            log.status = "blocked"
+            log.generated_sql = generation["sql"]
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(403, str(e))
+        except QueryRiskError as e:
+            # SQL Cost Estimator flagged this as too risky to run (missing WHERE on
+            # a huge table, cartesian join risk) — this is a pre-execution warning,
+            # NOT an execution failure, so SQL Repair never sees this at all.
+            log.status = "blocked"
+            log.generated_sql = generation["sql"]
+            log.error_message = str(e)
+            db.add(log)
+            db.commit()
+            raise HTTPException(400, str(e))
+        except QueryExecutionError as e:
+            # 6b. SQL Repair — this is a genuine execution-time mistake (e.g. a typo'd
+            # column name), NOT a security block, so ONE guided repair attempt is safe:
+            # the repaired SQL still goes through the exact same _authorize_filter_execute
+            # gate above before anything runs. If repair fails or produces SQL that
+            # itself gets blocked, we give up and surface the ORIGINAL error — a repair
+            # attempt should never mask a real problem behind a more confusing one.
+            #
+            # EXCEPTION: a genuine DB-level permission error (the read-only role itself
+            # lacks access to some table/view) must NEVER trigger repair — no SQL rewrite
+            # fixes a permissions problem, and retrying would be pointless at best and
+            # look like an access-restriction workaround attempt at worst.
+            if _looks_like_permission_error(str(e)):
+                log.status = "error"
+                log.generated_sql = generation["sql"]
+                log.error_message = str(e)
+                db.add(log)
+                db.commit()
+                raise HTTPException(403, f"Access denied by the database: {e}")
+
+            try:
+                repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name, call_sink=llm_calls)
+            except SqlRepairError:
+                repair_result = {"repaired": False, "sql": ""}
+
+            if not repair_result.get("repaired") or not repair_result.get("sql"):
+                log.status = "error"
+                log.generated_sql = generation["sql"]
+                log.error_message = str(e)
+                db.add(log)
+                db.commit()
+                raise HTTPException(400, f"Query execution failed: {e}")
+
+            try:
+                safe_sql, result = _authorize_filter_execute(repair_result["sql"])
+                log.error_message = f"Auto-repaired: {repair_result.get('reason', '')}"
+            except (SQLValidationError, MissingIdentityMappingError, QueryExecutionError, QueryRiskError):
+                # Repair's fix didn't actually work either — surface the ORIGINAL
+                # execution error to the user, not the repair attempt's own failure,
+                # since the original error is what actually describes the real problem.
+                log.status = "error"
+                log.generated_sql = generation["sql"]
+                log.error_message = str(e)
+                db.add(log)
+                db.commit()
+                raise HTTPException(400, f"Query execution failed: {e}")
+
+        # 7. Summarize + cache + log
+        if conn.send_result_rows_to_llm:
+            summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel, call_sink=llm_calls)
+        else:
+            # Privacy control (models.py:Connection.send_result_rows_to_llm, see
+            # PRIVACY.md) — this connection has opted out of sending result rows to
+            # the LLM provider. summarize_result() is skipped entirely (it's the
+            # only thing that would transmit them), and `summary` is left None —
+            # the frontend computes a summary client-side from the already-returned
+            # columns/rows instead (see src/App.jsx's `send()`).
+            summary = None
+        viz = plan_visualization(result["columns"], result["rows"])
+        set_cache(db, conn.id, current_user.id, payload.question, safe_sql, result["columns"], result["rows"], summary)
+
         log.status = "ok"
-        log.generated_sql = cached["sql"]
-        log.row_count = len(cached["rows"])
+        log.generated_sql = safe_sql
+        log.row_count = result["row_count"]
         db.add(log)
         db.commit()
         db.refresh(log)
-        response = {**cached, "from_cache": True, "query_log_id": log.id, "visualization": plan_visualization(cached["columns"], cached["rows"])}
-        if current_user.role not in {"org_admin", "super_admin"}:
-            response.pop("sql", None)
-        return response
 
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
-
-    # 2. Schema linking — Metadata Store gives us the (possibly cached) schema,
-    # then we strip blocked tables before anything downstream ever sees them.
-    full_schema = metadata_store.get_schema(db, conn.id, engine)
-    table_row_counts = metadata_store.get_row_counts(db, conn.id, engine)
-    blocked_tables = get_blocked_tables(db, conn.id, user_group)
-    if blocked_tables:
-        full_schema = {t: meta for t, meta in full_schema.items() if t not in blocked_tables}
-    blocked_columns = get_blocked_columns(db, conn.id, user_group)
-
-    # 2a. Pull ALL confirmed glossary terms and table descriptions for this
-    # connection up front (not just ones matching this question) — the Schema
-    # Retriever below needs the full set to score EVERY table's relevance
-    # correctly, including tables the question doesn't name explicitly but whose
-    # confirmed description/glossary terms make them relevant (e.g. "revenue" ->
-    # a table described as "tracks revenue" even though the word never appears
-    # in a column name).
-    glossary_terms = [gt for gt in list_terms(db, conn.id) if gt.status == "confirmed"]
-    glossary_terms_by_table: dict[str, list[str]] = {}
-    for gt in glossary_terms:
-        entry = gt.term + (f" {gt.synonyms}" if gt.synonyms else "")
-        glossary_terms_by_table.setdefault(gt.table_name, []).append(entry)
-
-    all_confirmed_descriptions = db.query(TableDescription).filter(
-        TableDescription.connection_id == conn.id,
-        TableDescription.status == "confirmed",
-    ).all()
-    description_by_table = {d.table_name: d.description for d in all_confirmed_descriptions}
-
-    # 2b. Business glossary — resolve domain terms (e.g. "TPA", "claim status") in
-    # THIS question specifically, so the LLM gets an explicit mapping even where
-    # retrieval alone might be ambiguous.
-    matched_terms = match_glossary_terms(payload.question, glossary_terms)
-    glossary_text = glossary_to_prompt_string(matched_terms)
-    glossary_tables = [t for t in matched_table_names(matched_terms) if t in full_schema]
-
-    # 2c. Schema Retriever (RAG stage) — TF-IDF ranking over table name + columns
-    # + confirmed description + confirmed glossary terms. This is what makes the
-    # system viable on large schemas: only the top-scoring tables get sent to the
-    # LLM, not the entire schema (which stops being an option at real enterprise
-    # scale — thousands of tables just won't fit in a prompt, cost or context-wise).
-    relevant_tables = retrieve_relevant_tables(
-        payload.question, full_schema,
-        table_descriptions=description_by_table,
-        glossary_terms_by_table=glossary_terms_by_table,
-        max_tables=8,
-    )
-    for t in glossary_tables:
-        if t not in relevant_tables:
-            relevant_tables.append(t)
-
-    # 2c. Confirmed inferred relationships — joins the Relationship Analyzer found by
-    # naming convention where the client DB has no declared FK constraint, and an
-    # admin has explicitly reviewed and confirmed. Only "confirmed" rows are ever
-    # used here — "suggested"/"rejected" never reach the LLM. Pull in the joined
-    # table on the other side too, so the LLM actually sees both tables' columns.
-    confirmed_rels = db.query(InferredRelationship).filter(
-        InferredRelationship.connection_id == conn.id,
-        InferredRelationship.status == "confirmed",
-    ).all()
-    relationship_lines = []
-    for r in confirmed_rels:
-        if r.from_table not in full_schema or r.to_table not in full_schema:
-            continue  # table since blocked for this role, or renamed/dropped since analysis
-        if r.from_table in relevant_tables or r.to_table in relevant_tables:
-            relationship_lines.append(f"  RELATIONSHIP: {r.from_table}.{r.from_column} -> {r.to_table}.{r.to_column}")
-            for t in (r.from_table, r.to_table):
-                if t not in relevant_tables:
-                    relevant_tables.append(t)
-
-    schema_text = schema_to_prompt_string(full_schema, relevant_tables, blocked_columns)
-
-    # 2d. Table-level business-purpose descriptions (Semantic Layer) — reuse the
-    # full confirmed set already fetched in step 2a, filtered to just the tables
-    # actually being sent this round.
-    table_description_lines = [f"- {t}: {description_by_table[t]}" for t in relevant_tables if t in description_by_table]
-
-    # Schema Profiler hint — for tables flagged as lookup/reference tables that
-    # don't already have a confirmed business description, tell the LLM anyway;
-    # knowing "this is a small reference/lookup table" helps it reason about
-    # joins and filtering even without a human-written description yet.
-    profile_row = db.query(SchemaProfile).get(conn.id)
-    if profile_row:
-        lookup_tables = set(lookup_table_names(json.loads(profile_row.profile_json)))
-        for t in relevant_tables:
-            if t in lookup_tables and t not in description_by_table:
-                table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
-
-    semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines)
-
-    # Conversation Context — lets a follow-up like "sirf Riyadh wale" resolve
-    # against the previous question/SQL in this session. Only prior SUCCESSFUL
-    # turns are used (get_recent_successful_turns filters status="ok") — a
-    # blocked/errored prior attempt shouldn't shape how a new question is read.
-    recent_turns = get_recent_successful_turns(db, payload.session_id, limit=3)
-    context_block = build_context_block(recent_turns)
-    if context_block:
-        semantic_context = f"{context_block}\n\n{semantic_context}"
-
-    # 3. Ask the LLM for SQL (or a clarifying question)
-    active_prompt = get_active_sql_prompt(db, current_user.organization_id)
-    provider_name, resolved_model = resolve_provider_and_model(payload.model)
-    try:
-        generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt)
-    except LLMGenerationError as e:
-        log.status = "error"
-        log.error_message = str(e)
-        db.add(log)
-        db.commit()
-        raise HTTPException(502, f"AI service error: {e}")
-
-    log.model_used = generation["model"]
-    log.input_tokens = generation["input_tokens"]
-    log.output_tokens = generation["output_tokens"]
-
-    if generation["needs_clarification"]:
-        log.status = "clarification_needed"
-        db.add(log)
-        db.commit()
-
-        # Auto-draft a glossary candidate for the admin to review — closes the
-        # loop so a recurring "the LLM couldn't map this word" case doesn't
-        # require an admin to notice it happened AND hand-author the fix from
-        # scratch. Still lands as status="suggested" — never auto-confirmed,
-        # never used in a real query until reviewed, same as every other
-        # AI-assisted suggestion in this system. Best-effort: any failure here
-        # must never break the clarification response itself.
-        try:
-            candidate = suggest_term_from_unresolved_question(payload.question, full_schema)
-            if candidate:
-                already_exists = db.query(BusinessGlossaryTerm).filter(
-                    BusinessGlossaryTerm.connection_id == conn.id,
-                    BusinessGlossaryTerm.term == candidate["term"],
-                    BusinessGlossaryTerm.table_name == candidate["table_name"],
-                ).first()
-                if not already_exists:
-                    db.add(BusinessGlossaryTerm(connection_id=conn.id, status="suggested", **candidate))
-                    db.commit()
-        except Exception as e:
-            logger.warning(f"Auto glossary suggestion from clarification failed (non-fatal): {e}")
-
-        return {"needs_clarification": True, "clarification_question": generation["clarification_question"]}
-
-    # 4. Validate — SELECT-only, no chaining, no destructive keywords, no blocked tables
-    row_rules = get_row_level_rules(db, conn.id, user_group)
-    own_row_tables = {r.table_name.lower() for r in row_rules}
-
-    def _validate_and_authorize(sql_to_check: str) -> str:
-        """
-        The full safety+authorization gate — SELECT-only, no blocked tables,
-        capability/row-limit checks, LIMIT enforcement. Factored out so BOTH the
-        original LLM-generated SQL and any SQL Repair attempt go through the
-        EXACT same checks — repair never gets a shortcut around security.
-        """
-        checked_sql = validate_select_only(sql_to_check)
-        check_no_blocked_tables(checked_sql, blocked_tables)
-
-        # Anti-hallucination guard: if the LLM referenced a table that doesn't
-        # exist in the real schema, don't execute it (a bogus table usually
-        # means an invented answer, or at best a confusing raw DB error). Raise
-        # as a QueryExecutionError so it flows into the SAME one-shot SQL Repair
-        # path as a real execution mistake — repair gets the actual schema and
-        # can correct the table name instead of us returning garbage.
-        unknown = find_unknown_tables(checked_sql, full_schema.keys())
-        if unknown:
-            raise QueryExecutionError(
-                f"Query references table(s) not in the schema: {', '.join(sorted(unknown))}. "
-                f"Use only tables that exist in the provided schema."
-            )
-
-        # Capability checks are per-table AND per-user (role default + any
-        # individual override). A role can set a specific table's rule, OR a
-        # "*" wildcard that applies to every table that doesn't have its own
-        # specific rule — specific-table rules always win over the wildcard.
-        effective_caps = get_effective_capabilities(db, conn.id, current_user)
-        wildcard_cap = effective_caps.get("*")
-        effective_max_rows = settings.MAX_ROWS
-
-        for table_name in full_schema.keys():
-            if not re.search(rf"\b{re.escape(table_name)}\b", checked_sql, re.IGNORECASE):
-                continue
-            cap = effective_caps.get(table_name, wildcard_cap)
-            if not cap:
-                continue  # no rule configured at all for this table -> unrestricted
-
-            # If this table already has an "own row only" rule, row-level filtering
-            # (step 5 below) guarantees the result is scoped to just this user's own
-            # data no matter how the question was phrased — so a query with no WHERE
-            # clause (e.g. "my total salary", which the LLM correctly leaves unfiltered
-            # per instructions) isn't actually a bulk-list or cross-person aggregate risk,
-            # and shouldn't be rejected by those checks.
-            skip_query_shape_checks = table_name.lower() in own_row_tables
-
-            if not skip_query_shape_checks:
-                if not cap["can_view_reports"] and contains_aggregate(checked_sql):
-                    raise SQLValidationError(
-                        f"Report/summary-style queries (totals, averages, counts) aren't available "
-                        f"for your account on '{table_name}'. Ask about a specific record instead."
-                    )
-                if not cap["can_bulk_list"] and not has_where_clause(checked_sql):
-                    raise SQLValidationError(
-                        f"Listing all records from '{table_name}' isn't available for your account. "
-                        f"Ask about a specific person/record by name or ID instead."
-                    )
-            # Most restrictive max_rows wins if multiple tables/rules apply to one query.
-            if cap.get("max_rows") is not None:
-                effective_max_rows = min(effective_max_rows, cap["max_rows"])
-
-        return enforce_row_limit(checked_sql, effective_max_rows)
-
-    def _authorize_filter_execute(sql_text: str):
-        """
-        Full pipeline from raw SQL to executed result: safety/authorization
-        checks, row-level ownership filtering, then execution. Reused for both
-        the original LLM output and (if needed) a single SQL Repair attempt —
-        a repaired query gets no shortcuts, it goes through every gate again.
-        """
-        checked_sql = _validate_and_authorize(sql_text)
-        relevant_row_rules = [r for r in row_rules if re.search(rf"\b{re.escape(r.table_name)}\b", checked_sql, re.IGNORECASE)]
-        checked_sql = apply_row_level_filters(checked_sql, relevant_row_rules, db, current_user.id, conn.id)
-        # Defense-in-depth: apply_row_level_filters rewrites/wraps the SQL by
-        # string-interpolating admin-supplied Identity Mapping values into it
-        # — re-run the SELECT-only gate on the FINAL text rather than trusting
-        # that the rewrite could never introduce anything the LLM's original
-        # output wouldn't have passed.
-        checked_sql = validate_select_only(checked_sql)
-
-        # SQL Cost Estimator — checked AFTER row-level filtering, since a rule
-        # that injects an ownership WHERE clause genuinely does reduce a
-        # would-be full-table-scan to a single-row lookup; checking the
-        # pre-filter SQL would produce a false "missing WHERE" alarm in that case.
-        risk = estimate_risk(checked_sql, list(full_schema.keys()), table_row_counts)
-        if risk["risk"] == "high":
-            raise QueryRiskError("; ".join(risk["warnings"]) + " Please refine your request (add filters or a smaller date range).")
-
-        result = execute_query(engine, checked_sql)
-        return checked_sql, result
-
-    try:
-        safe_sql, result = _authorize_filter_execute(generation["sql"])
-    except SQLValidationError as e:
-        log.status = "blocked"
-        log.generated_sql = generation["sql"]
-        log.error_message = str(e)
-        db.add(log)
-        db.commit()
-        raise HTTPException(400, f"Query blocked for safety: {e}")
-    except MissingIdentityMappingError as e:
-        log.status = "blocked"
-        log.generated_sql = generation["sql"]
-        log.error_message = str(e)
-        db.add(log)
-        db.commit()
-        raise HTTPException(403, str(e))
-    except QueryRiskError as e:
-        # SQL Cost Estimator flagged this as too risky to run (missing WHERE on
-        # a huge table, cartesian join risk) — this is a pre-execution warning,
-        # NOT an execution failure, so SQL Repair never sees this at all.
-        log.status = "blocked"
-        log.generated_sql = generation["sql"]
-        log.error_message = str(e)
-        db.add(log)
-        db.commit()
-        raise HTTPException(400, str(e))
-    except QueryExecutionError as e:
-        # 6b. SQL Repair — this is a genuine execution-time mistake (e.g. a typo'd
-        # column name), NOT a security block, so ONE guided repair attempt is safe:
-        # the repaired SQL still goes through the exact same _authorize_filter_execute
-        # gate above before anything runs. If repair fails or produces SQL that
-        # itself gets blocked, we give up and surface the ORIGINAL error — a repair
-        # attempt should never mask a real problem behind a more confusing one.
-        #
-        # EXCEPTION: a genuine DB-level permission error (the read-only role itself
-        # lacks access to some table/view) must NEVER trigger repair — no SQL rewrite
-        # fixes a permissions problem, and retrying would be pointless at best and
-        # look like an access-restriction workaround attempt at worst.
-        if _looks_like_permission_error(str(e)):
-            log.status = "error"
-            log.generated_sql = generation["sql"]
-            log.error_message = str(e)
-            db.add(log)
-            db.commit()
-            raise HTTPException(403, f"Access denied by the database: {e}")
-
-        try:
-            repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name)
-        except SqlRepairError:
-            repair_result = {"repaired": False, "sql": ""}
-
-        if not repair_result.get("repaired") or not repair_result.get("sql"):
-            log.status = "error"
-            log.generated_sql = generation["sql"]
-            log.error_message = str(e)
-            db.add(log)
-            db.commit()
-            raise HTTPException(400, f"Query execution failed: {e}")
-
-        try:
-            safe_sql, result = _authorize_filter_execute(repair_result["sql"])
-            log.error_message = f"Auto-repaired: {repair_result.get('reason', '')}"
-        except (SQLValidationError, MissingIdentityMappingError, QueryExecutionError, QueryRiskError):
-            # Repair's fix didn't actually work either — surface the ORIGINAL
-            # execution error to the user, not the repair attempt's own failure,
-            # since the original error is what actually describes the real problem.
-            log.status = "error"
-            log.generated_sql = generation["sql"]
-            log.error_message = str(e)
-            db.add(log)
-            db.commit()
-            raise HTTPException(400, f"Query execution failed: {e}")
-
-    # 7. Summarize + cache + log
-    if conn.send_result_rows_to_llm:
-        summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel)
-    else:
-        # Privacy control (models.py:Connection.send_result_rows_to_llm, see
-        # PRIVACY.md) — this connection has opted out of sending result rows to
-        # the LLM provider. summarize_result() is skipped entirely (it's the
-        # only thing that would transmit them), and `summary` is left None —
-        # the frontend computes a summary client-side from the already-returned
-        # columns/rows instead (see src/App.jsx's `send()`).
-        summary = None
-    viz = plan_visualization(result["columns"], result["rows"])
-    set_cache(db, conn.id, current_user.id, payload.question, safe_sql, result["columns"], result["rows"], summary)
-
-    log.status = "ok"
-    log.generated_sql = safe_sql
-    log.row_count = result["row_count"]
-    db.add(log)
-    db.commit()
-    db.refresh(log)
-
-    return {
-        "needs_clarification": False,
-        "sql": safe_sql if current_user.role in {"org_admin", "super_admin"} else None,
-        "columns": result["columns"],
-        "rows": result["rows"],
-        "row_count": result["row_count"],
-        "summary": summary,
-        "from_cache": False,
-        "query_log_id": log.id,
-        "visualization": viz,
-    }
+        return {
+            "needs_clarification": False,
+            "sql": safe_sql if current_user.role in {"org_admin", "super_admin"} else None,
+            "columns": result["columns"],
+            "rows": result["rows"],
+            "row_count": result["row_count"],
+            "summary": summary,
+            "from_cache": False,
+            "query_log_id": log.id,
+            "visualization": viz,
+        }
+    finally:
+        _persist_llm_calls(db, log, llm_calls, current_user)
 
 
 class FeedbackIn(BaseModel):
@@ -2693,18 +2738,140 @@ def clear_cache_endpoint(connection_id: int | None = None, current_user: User = 
     return {"cleared": True}
 
 
+CAPTURE_ALL_LLM_CALLS_KEY = "capture_all_llm_calls"
+
+
+def get_capture_all_llm_calls(db: Session) -> bool:
+    """Global (platform-wide) toggle: when on, per-LLM-call text is retained
+    globally rather than scrubbed after the grace window (see
+    _sweep_llm_call_logs). Plain AppSetting key — NOT org-scoped — since it's a
+    platform-owner decision, read/written only by super_admin."""
+    row = db.query(AppSetting).get(CAPTURE_ALL_LLM_CALLS_KEY)
+    return row is not None and row.value == "true"
+
+
+class CaptureAllLlmCallsIn(BaseModel):
+    enabled: bool
+
+
+@app.get("/settings/capture-all-llm-calls")
+def get_capture_all_llm_calls_setting(current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    return {"enabled": get_capture_all_llm_calls(db)}
+
+
+@app.patch("/settings/capture-all-llm-calls")
+def update_capture_all_llm_calls_setting(payload: CaptureAllLlmCallsIn, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    value = "true" if payload.enabled else "false"
+    row = db.query(AppSetting).get(CAPTURE_ALL_LLM_CALLS_KEY)
+    if row:
+        row.value = value
+    else:
+        db.add(AppSetting(key=CAPTURE_ALL_LLM_CALLS_KEY, value=value))
+    db.commit()
+    return {"enabled": payload.enabled}
+
+
 @app.get("/audit-log")
-def audit_log(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+def audit_log(
+    organization_id: int | None = None,
+    page: int = 1,
+    page_size: int = 100,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """
+    Audit trail of every logged /chat/query. Kept intentionally LIGHT — no raw
+    LLM prompt/response text here (that's super_admin-only, via
+    /audit-log/{id}/llm-calls).
+
+    Org scoping:
+    - super_admin: sees all orgs by default; pass organization_id to narrow to
+      one org's users.
+    - org_admin: always scoped to their own organization; the organization_id
+      param is IGNORED (can never widen or cross-org).
+    """
+    from sqlalchemy import func as sa_func
+
+    if page < 1:
+        raise HTTPException(422, "page must be >= 1")
+    if page_size < 1 or page_size > 500:
+        raise HTTPException(422, "page_size must be between 1 and 500")
+
     logs_query = db.query(QueryLog).order_by(QueryLog.created_at.desc())
-    if current_user.role != "super_admin":
+    if current_user.role == "super_admin":
+        if organization_id is not None:
+            org_user_ids = [u.id for u in db.query(User.id).filter(User.organization_id == organization_id).all()]
+            logs_query = logs_query.filter(QueryLog.user_id.in_(org_user_ids))
+    else:
+        # org_admin — always own org, param ignored (tenant isolation).
         org_user_ids = [u.id for u in db.query(User.id).filter(User.organization_id == current_user.organization_id).all()]
         logs_query = logs_query.filter(QueryLog.user_id.in_(org_user_ids))
-    logs = logs_query.limit(100).all()
-    return [
-        {"user_id": l.user_id, "question": l.question, "status": l.status,
-         "row_count": l.row_count, "created_at": l.created_at.isoformat(),
-         "sql": l.generated_sql, "model_used": l.model_used,
-         "input_tokens": l.input_tokens, "output_tokens": l.output_tokens,
-         "error_message": l.error_message}
-        for l in logs
-    ]
+
+    total_items = logs_query.count()
+    logs = logs_query.offset((page - 1) * page_size).limit(page_size).all()
+
+    log_ids = [l.id for l in logs]
+    call_counts: dict[int, int] = {}
+    if log_ids:
+        for lid, cnt in (
+            db.query(LLMCallLog.query_log_id, sa_func.count(LLMCallLog.id))
+            .filter(LLMCallLog.query_log_id.in_(log_ids))
+            .group_by(LLMCallLog.query_log_id)
+            .all()
+        ):
+            call_counts[lid] = cnt
+
+    return {
+        "items": [
+            {"query_log_id": l.id, "user_id": l.user_id, "question": l.question, "status": l.status,
+             "row_count": l.row_count, "created_at": l.created_at.isoformat(),
+             "sql": l.generated_sql, "model_used": l.model_used,
+             "input_tokens": l.input_tokens, "output_tokens": l.output_tokens,
+             "error_message": l.error_message,
+             "llm_call_count": call_counts.get(l.id, 0)}
+            for l in logs
+        ],
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total_items": total_items,
+            "total_pages": (total_items + page_size - 1) // page_size if total_items else 0,
+        },
+    }
+
+
+@app.get("/audit-log/{query_log_id}/llm-calls")
+def audit_log_llm_calls(query_log_id: int, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    """
+    super_admin-ONLY: the raw per-LLM-call capture for one query — actual
+    prompt/response text plus token counts and latency. org_admins and members
+    get 403 (require_super_admin); this is the only endpoint that exposes the
+    raw prompt/response text at all. prompt_text may contain schema and, for the
+    summary call, sample result rows — see PRIVACY.md.
+    """
+    log = db.query(QueryLog).get(query_log_id)
+    if not log:
+        raise HTTPException(404, "Query not found")
+    calls = (
+        db.query(LLMCallLog)
+        .filter(LLMCallLog.query_log_id == query_log_id)
+        .order_by(LLMCallLog.created_at.asc(), LLMCallLog.id.asc())
+        .all()
+    )
+    return {
+        "count": len(calls),
+        "calls": [
+            {
+                "call_type": c.call_type,
+                "provider": c.provider,
+                "model": c.model,
+                "prompt_text": c.prompt_text,
+                "response_text": c.response_text,
+                "input_tokens": c.input_tokens,
+                "output_tokens": c.output_tokens,
+                "latency_ms": c.latency_ms,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+            }
+            for c in calls
+        ],
+    }

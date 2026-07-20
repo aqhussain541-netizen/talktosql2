@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Any
 
 import httpx
@@ -258,10 +259,11 @@ def generate_completion(*, messages: list[dict], provider: str | None = None, mo
         providers_to_try.append(fallback_provider)
 
     primary_error: Exception | None = None
+    start = time.perf_counter()
     for provider_name in providers_to_try:
         try:
             _, provider_model = resolve_provider_and_model(provider_name, model)
-            return _generate_once(
+            result = _generate_once(
                 provider_name,
                 messages=messages,
                 model=provider_model,
@@ -269,6 +271,8 @@ def generate_completion(*, messages: list[dict], provider: str | None = None, mo
                 max_tokens=max_tokens,
                 response_format=response_format,
             )
+            result["latency_ms"] = int((time.perf_counter() - start) * 1000)
+            return result
         except Exception as exc:
             if primary_error is None:
                 primary_error = exc

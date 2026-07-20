@@ -141,7 +141,7 @@ class LLMGenerationError(Exception):
     pass
 
 
-def generate_sql(question: str, semantic_context: str, model: str = None, provider: str = None, system_prompt: str = None) -> dict:
+def generate_sql(question: str, semantic_context: str, model: str = None, provider: str = None, system_prompt: str = None, call_sink: list | None = None) -> dict:
     """
     Calls the LLM to turn a natural-language question into SQL.
     Returns: {"sql": str, "needs_clarification": bool, "clarification_question": str}
@@ -150,6 +150,12 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
     system_prompt: if provided (e.g. loaded from the app_settings DB table by the
     caller), overrides DEFAULT_SYSTEM_PROMPT. This is what lets an admin edit the
     prompt from the UI without a code change/redeploy.
+
+    call_sink: optional list — when provided, exactly one metadata dict describing
+    this LLM call (call_type/provider/model/prompt_text/response_text/tokens/
+    latency_ms) is appended to it, including on failure (with zeroed counts and
+    the error as response_text) so downstream call-counting stays accurate. The
+    return value is unchanged whether or not it's provided.
 
     semantic_context: the fully-assembled Semantic Layer block for this question —
     glossary + table purposes + schema + relationships, already filtered to the
@@ -173,10 +179,35 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
     except LLMProviderError as e:
         # Covers auth errors (bad key), rate limits, timeouts, invalid model name, etc.
         # Without this, any of these would crash the request unhandled.
+        if call_sink is not None:
+            call_sink.append({
+                "call_type": "sql_generation",
+                "provider": provider,
+                "model": model,
+                "prompt_text": json.dumps(messages),
+                "response_text": f"LLM request failed: {e}",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "latency_ms": 0,
+            })
         raise LLMGenerationError(f"LLM request failed: {e}")
 
     raw = response["content"]
     usage = response.get("usage") or {}
+    input_tokens = usage.get("prompt_tokens", usage.get("input_tokens", 0))
+    output_tokens = usage.get("completion_tokens", usage.get("output_tokens", 0))
+
+    if call_sink is not None:
+        call_sink.append({
+            "call_type": "sql_generation",
+            "provider": response.get("provider") or provider,
+            "model": response.get("model") or model,
+            "prompt_text": json.dumps(messages),
+            "response_text": raw,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "latency_ms": response.get("latency_ms", 0),
+        })
 
     try:
         parsed = json.loads(raw)
@@ -188,14 +219,14 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
         "sql": parsed.get("sql", "").strip(),
         "needs_clarification": parsed.get("needs_clarification", False),
         "clarification_question": parsed.get("clarification_question", ""),
-        "input_tokens": usage.get("prompt_tokens", usage.get("input_tokens", 0)),
-        "output_tokens": usage.get("completion_tokens", usage.get("output_tokens", 0)),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "model": response.get("model") or model,
         "provider": response.get("provider"),
     }
 
 
-def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None, channel: str = "web") -> str:
+def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None, channel: str = "web", call_sink: list | None = None) -> str:
     """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer.
 
     `channel` distinguishes the two callers: "whatsapp" (plain text is the
@@ -225,8 +256,31 @@ Do not repeat the raw table. No SQL, no markdown."""
             temperature=0.3,
             max_tokens=120,
         )
+        if call_sink is not None:
+            usage = response.get("usage") or {}
+            call_sink.append({
+                "call_type": "summary",
+                "provider": response.get("provider") or provider,
+                "model": response.get("model") or model,
+                "prompt_text": prompt,
+                "response_text": response["content"],
+                "input_tokens": usage.get("prompt_tokens", usage.get("input_tokens", 0)),
+                "output_tokens": usage.get("completion_tokens", usage.get("output_tokens", 0)),
+                "latency_ms": response.get("latency_ms", 0),
+            })
         return response["content"].strip()
     except LLMProviderError:
         # Non-fatal: the query already succeeded and the raw results are still
         # returned to the user, so a summary failure shouldn't fail the whole request.
+        if call_sink is not None:
+            call_sink.append({
+                "call_type": "summary",
+                "provider": provider,
+                "model": model,
+                "prompt_text": prompt,
+                "response_text": f"{len(rows)} row(s) returned.",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "latency_ms": 0,
+            })
         return f"{len(rows)} row(s) returned."

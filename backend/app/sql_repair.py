@@ -21,7 +21,7 @@ class SqlRepairError(Exception):
     pass
 
 
-def repair_sql(question: str, failed_sql: str, error_message: str, semantic_context: str, model: str = None, provider: str = None) -> dict:
+def repair_sql(question: str, failed_sql: str, error_message: str, semantic_context: str, model: str = None, provider: str = None, call_sink: list | None = None) -> dict:
     """
     Attempts ONE repair pass when a validated, security-approved SQL statement
     still fails at actual execution against the customer's DB (e.g. "no such
@@ -52,12 +52,14 @@ DATABASE ERROR:
 {error_message}
 """
 
+    messages = [
+        {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
     try:
         response = generate_completion(
-            messages=[
-                {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
+            messages=messages,
             provider=provider,
             model=model,
             temperature=0,
@@ -66,7 +68,31 @@ DATABASE ERROR:
         )
         raw = response["content"]
     except LLMProviderError as e:
+        if call_sink is not None:
+            call_sink.append({
+                "call_type": "repair",
+                "provider": provider,
+                "model": model,
+                "prompt_text": json.dumps(messages),
+                "response_text": f"LLM call failed during repair: {e}",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "latency_ms": 0,
+            })
         raise SqlRepairError(f"LLM call failed during repair: {e}")
+
+    if call_sink is not None:
+        usage = response.get("usage") or {}
+        call_sink.append({
+            "call_type": "repair",
+            "provider": response.get("provider") or provider,
+            "model": response.get("model") or model,
+            "prompt_text": json.dumps(messages),
+            "response_text": raw,
+            "input_tokens": usage.get("prompt_tokens", usage.get("input_tokens", 0)),
+            "output_tokens": usage.get("completion_tokens", usage.get("output_tokens", 0)),
+            "latency_ms": response.get("latency_ms", 0),
+        })
 
     try:
         parsed = json.loads(raw)
