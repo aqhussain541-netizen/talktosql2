@@ -2234,6 +2234,10 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
   const [identityMaps, setIdentityMaps] = useState([]);
   const [users, setUsers] = useState([]);
   const [auditLog, setAuditLog] = useState([]);
+  const [auditOrgFilter, setAuditOrgFilter] = useState("");
+  const [captureAll, setCaptureAll] = useState(false);
+  const [expandedAudit, setExpandedAudit] = useState({});
+  const [llmCallsById, setLlmCallsById] = useState({});
   const [testResults, setTestResults] = useState({});
 
   const loadRules = async () => {
@@ -2258,7 +2262,36 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     setIdentityMaps(await api.listIdentityMaps(activeConnectionId));
   };
   const loadUsers = async () => setUsers(await api.listUsers());
-  const loadAuditLog = async () => setAuditLog(await api.getAuditLog());
+  const loadAuditLog = async () => {
+    const orgId = isSuperAdminUser(currentUser) && auditOrgFilter ? Number(auditOrgFilter) : undefined;
+    const res = await api.getAuditLog(orgId);
+    // /audit-log now returns { items, pagination }; tolerate an older array shape.
+    setAuditLog(Array.isArray(res) ? res : res.items || []);
+  };
+  const loadCaptureAll = async () => {
+    if (!isSuperAdminUser(currentUser)) return;
+    try {
+      const res = await api.getCaptureAllLlmCalls();
+      setCaptureAll(!!res.enabled);
+    } catch { /* not a super_admin — ignore */ }
+  };
+  const toggleCaptureAll = async () => {
+    const next = !captureAll;
+    await api.setCaptureAllLlmCalls(next);
+    setCaptureAll(next);
+  };
+  const toggleAuditExpand = async (queryLogId) => {
+    const isOpen = !!expandedAudit[queryLogId];
+    setExpandedAudit((m) => ({ ...m, [queryLogId]: !isOpen }));
+    if (!isOpen && queryLogId != null && !llmCallsById[queryLogId]) {
+      try {
+        const res = await api.getLlmCalls(queryLogId);
+        setLlmCallsById((m) => ({ ...m, [queryLogId]: res.calls || [] }));
+      } catch (err) {
+        setLlmCallsById((m) => ({ ...m, [queryLogId]: [] }));
+      }
+    }
+  };
   const loadOrganizations = async () => {
     if (!isSuperAdminUser(currentUser)) return;
     try {
@@ -2273,7 +2306,14 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     loadAuditLog();
     loadWhatsAppMappings();
     loadOrganizations();
+    loadCaptureAll();
   }, [activeConnectionId]);
+
+  // Reload the audit log when the super_admin changes the org filter.
+  useEffect(() => {
+    loadAuditLog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auditOrgFilter]);
 
   const testConn = async (id) => {
     const res = await api.testConnection(id);
@@ -2591,9 +2631,27 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         </SectionCard>
 
         <SectionCard title="Audit Log" icon={<FileClock size={14} color={palette.amber} />}>
+          {isSuperAdminUser(currentUser) && (
+            <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10, flexWrap: "wrap" }}>
+              <select
+                value={auditOrgFilter}
+                onChange={(e) => setAuditOrgFilter(e.target.value)}
+                style={{ fontSize: 11, padding: "4px 8px", background: palette.inputBg, color: palette.textPrimary, border: `1px solid ${palette.border}`, borderRadius: 6 }}
+              >
+                <option value="">All organizations</option>
+                {organizations.map((o) => (
+                  <option key={o.id} value={o.id}>{o.name}</option>
+                ))}
+              </select>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: palette.textSecondary }}>
+                <input type="checkbox" checked={captureAll} onChange={toggleCaptureAll} />
+                Capture all LLM prompts/responses (retain past grace window)
+              </label>
+            </div>
+          )}
           {auditLog.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No queries logged yet.</div>}
           {auditLog.map((l, i) => (
-            <div key={i} style={{ padding: "8px 0", borderBottom: `1px solid ${palette.border}`, fontSize: 12 }}>
+            <div key={l.query_log_id ?? i} style={{ padding: "8px 0", borderBottom: `1px solid ${palette.border}`, fontSize: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
                 <span style={{ color: palette.textPrimary }}>user #{l.user_id}</span>
                 <span style={{ color: palette.textSecondary, flex: 1, margin: "0 12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{l.question}</span>
@@ -2607,6 +2665,40 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
               </div>
               {l.sql && <div style={{ marginTop: 3, fontSize: 10.5, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace", whiteSpace: "pre-wrap" }}>{l.sql}</div>}
               {l.error_message && <div style={{ marginTop: 3, fontSize: 10.5, color: palette.danger }}>{l.error_message}</div>}
+              {isSuperAdminUser(currentUser) && l.query_log_id != null && (
+                <div style={{ marginTop: 5 }}>
+                  <button
+                    onClick={() => toggleAuditExpand(l.query_log_id)}
+                    style={{ fontSize: 10.5, color: palette.amber, background: "none", border: "none", cursor: "pointer", padding: 0 }}
+                  >
+                    {expandedAudit[l.query_log_id] ? "▾ Hide" : "▸ Show"} LLM calls ({l.llm_call_count ?? 0})
+                  </button>
+                  {expandedAudit[l.query_log_id] && (
+                    <div style={{ marginTop: 5, paddingLeft: 8, borderLeft: `2px solid ${palette.border}` }}>
+                      {(llmCallsById[l.query_log_id] || []).length === 0 && (
+                        <div style={{ fontSize: 10.5, color: palette.textSecondary }}>No LLM calls captured.</div>
+                      )}
+                      {(llmCallsById[l.query_log_id] || []).map((c, ci) => (
+                        <div key={ci} style={{ marginBottom: 8, fontSize: 10.5, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace" }}>
+                          <div style={{ color: palette.textPrimary }}>
+                            {c.call_type} · {c.model || "?"} · in {c.input_tokens ?? 0} / out {c.output_tokens ?? 0} tok · {c.latency_ms ?? 0} ms
+                          </div>
+                          {c.prompt_text && (
+                            <div style={{ marginTop: 2, whiteSpace: "pre-wrap", maxHeight: 160, overflow: "auto" }}>
+                              <span style={{ color: palette.amber }}>prompt:</span> {c.prompt_text}
+                            </div>
+                          )}
+                          {c.response_text && (
+                            <div style={{ marginTop: 2, whiteSpace: "pre-wrap", maxHeight: 160, overflow: "auto" }}>
+                              <span style={{ color: palette.teal }}>response:</span> {c.response_text}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ))}
         </SectionCard>

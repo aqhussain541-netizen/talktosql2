@@ -123,7 +123,19 @@ export const api = {
   exportLearningData: (connectionId) => request(`/learning-store/export${connectionId ? `?connection_id=${connectionId}` : ""}`),
 
   // Admin
-  getAuditLog: () => request("/audit-log"),
+  getAuditLog: (organizationId, page, pageSize) => {
+    const params = new URLSearchParams();
+    if (organizationId != null) params.set("organization_id", organizationId);
+    if (page != null) params.set("page", page);
+    if (pageSize != null) params.set("page_size", pageSize);
+    const qs = params.toString();
+    return request(`/audit-log${qs ? `?${qs}` : ""}`);
+  },
+  // super_admin-only: raw per-LLM-call capture (prompts/responses) for one query
+  getLlmCalls: (queryLogId) => request(`/audit-log/${queryLogId}/llm-calls`),
+  getCaptureAllLlmCalls: () => request("/settings/capture-all-llm-calls"),
+  setCaptureAllLlmCalls: (enabled) =>
+    request("/settings/capture-all-llm-calls", { method: "PATCH", body: JSON.stringify({ enabled }) }),
   getWhatsAppMappings: () => request("/admin/whatsapp-mappings"),
   createWhatsAppMapping: (data) => request("/admin/whatsapp-mappings", { method: "POST", body: JSON.stringify(data) }),
   deleteWhatsAppMapping: (sender) => request(`/admin/whatsapp-mappings/${encodeURIComponent(sender)}`, { method: "DELETE" }),

@@ -164,6 +164,43 @@ class QueryLog(Base):
     corrected_sql = Column(Text, nullable=True)        # only present when feedback == "down" and user supplied a fix
 
 
+class LLMCallLog(Base):
+    """
+    One row per individual LLM API call made while answering a /chat/query
+    request — SQL generation, result summary, and any one-shot SQL repair are
+    each a separate call and each get their own row here, all linked to the same
+    parent QueryLog via query_log_id. Captures the raw prompt/response text plus
+    token counts and latency, for super_admin-only observability/debugging of
+    what the model was actually shown and said.
+
+    Tenant isolation: organization_id is STAMPED from the querying user at
+    write time (main._persist_llm_calls), never taken from request input — same
+    model as every other org-scoped table. Only a super_admin can read these
+    rows back (main.audit_log_llm_calls); org_admins cannot.
+
+    Retention (see _sweep_llm_call_logs): the whole row is hard-deleted after
+    30 days; prompt_text/response_text are scrubbed to NULL earlier (after
+    LLM_TEXT_GRACE_DAYS) for rows whose parent query succeeded and wasn't
+    downvoted — text is kept longer only where it's diagnostically useful
+    (errored/downvoted), or globally while the capture-all toggle is on.
+    prompt_text can contain schema and (for the summary call) sample result
+    rows — see PRIVACY.md.
+    """
+    __tablename__ = "llm_call_logs"
+    id = Column(Integer, primary_key=True)
+    query_log_id = Column(Integer, ForeignKey("queries.id"), index=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), index=True)
+    call_type = Column(String)   # "sql_generation" | "summary" | "repair"
+    provider = Column(String, nullable=True)
+    model = Column(String, nullable=True)
+    prompt_text = Column(Text, nullable=True)
+    response_text = Column(Text, nullable=True)
+    input_tokens = Column(Integer, default=0)
+    output_tokens = Column(Integer, default=0)
+    latency_ms = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class AppSetting(Base):
     """
     Generic key-value store for admin-editable runtime settings — e.g. the
@@ -423,10 +460,88 @@ def _backfill_default_organization():
         db.close()
 
 
+LLM_TEXT_RETENTION_DAYS = 30
+
+
+def _sweep_llm_call_logs():
+    """
+    Retention/scrub sweep for LLMCallLog, mirroring cache_manager.py's
+    cutoff+delete pattern. Runs on startup (from init_db) and is safe to call
+    directly (tests do). Two passes:
+
+    (a) Hard-delete any row older than LLM_TEXT_RETENTION_DAYS (30d) entirely.
+
+    (b) Grace-window scrub — for rows older than settings.LLM_TEXT_GRACE_DAYS
+        (default 7d) whose parent QueryLog was a clean success (status=="ok")
+        AND was NOT downvoted (feedback != "down"), null out prompt_text/
+        response_text but keep the row (counts/latency). Text is deliberately
+        kept for any NON-successful query (status in blocked/error/
+        clarification_needed) OR any downvoted one — those are exactly where the
+        prompt/response is the diagnostic value — until the 30-day hard delete.
+
+    Implementation-1 toggle behavior: when the global "capture_all_llm_calls"
+    AppSetting is on, pass (b) is skipped entirely — while full-capture is
+    enabled, ok/non-downvoted text is retained globally rather than scrubbed
+    (up to the 30-day hard cap in (a), which always applies).
+
+    Robustness: the whole sweep is wrapped so a failure can NEVER propagate out
+    of init_db() and block app startup — a retention hiccup must never take the
+    service down. The scrub also batches its id list so it can't blow past
+    SQLite's bound-variable limit (default app DB) on a high-volume deployment.
+    """
+    import logging
+    db = SessionLocal()
+    try:
+        now = datetime.datetime.utcnow()
+
+        hard_cutoff = now - datetime.timedelta(days=LLM_TEXT_RETENTION_DAYS)
+        db.query(LLMCallLog).filter(LLMCallLog.created_at < hard_cutoff).delete(
+            synchronize_session=False
+        )
+
+        capture_all_row = db.query(AppSetting).get("capture_all_llm_calls")
+        capture_all = capture_all_row is not None and capture_all_row.value == "true"
+
+        if not capture_all:
+            grace_cutoff = now - datetime.timedelta(days=settings.LLM_TEXT_GRACE_DAYS)
+            scrub_ids = [
+                row_id
+                for (row_id,) in (
+                    db.query(LLMCallLog.id)
+                    .join(QueryLog, LLMCallLog.query_log_id == QueryLog.id)
+                    .filter(
+                        LLMCallLog.created_at < grace_cutoff,
+                        QueryLog.status == "ok",
+                        (QueryLog.feedback.is_(None)) | (QueryLog.feedback != "down"),
+                    )
+                    .all()
+                )
+            ]
+            # Batch to stay well under SQLite's 999 bound-variable cap regardless
+            # of how many rows fall in the grace window.
+            for i in range(0, len(scrub_ids), 400):
+                chunk = scrub_ids[i:i + 400]
+                db.query(LLMCallLog).filter(LLMCallLog.id.in_(chunk)).update(
+                    {LLMCallLog.prompt_text: None, LLMCallLog.response_text: None},
+                    synchronize_session=False,
+                )
+        db.commit()
+    except Exception as e:
+        # Never let retention crash startup — log and move on.
+        logging.getLogger("textsql").warning(f"LLMCallLog retention sweep failed (non-fatal): {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     _run_lightweight_migrations()
     _backfill_default_organization()
+    _sweep_llm_call_logs()
 
 
 def get_db():

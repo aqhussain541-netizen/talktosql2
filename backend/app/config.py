@@ -64,6 +64,13 @@ class Settings:
     QUERY_TIMEOUT_SECONDS: int = min(int(os.getenv("QUERY_TIMEOUT_SECONDS", "10")), 30)
     CACHE_TTL_MINUTES: int = int(os.getenv("CACHE_TTL_MINUTES", "30"))
 
+    # Per-LLM-call capture (see models.LLMCallLog): raw prompt/response text for
+    # each LLM call is retained only for this many days after capture on a
+    # successful, non-downvoted query, then scrubbed to NULL by the startup
+    # sweep (_sweep_llm_call_logs) — the row itself (counts/latency) is kept.
+    # Errored/downvoted rows keep their text until the 30-day hard-delete.
+    LLM_TEXT_GRACE_DAYS: int = int(os.getenv("LLM_TEXT_GRACE_DAYS", "7"))
+
     # Hard cap on tokens the SQL-generation call can produce. A generated SELECT
     # (plus JSON wrapper) should never legitimately need more than this; caps
     # runaway cost/latency on large schemas or malformed LLM output.
