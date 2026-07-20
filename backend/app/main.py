@@ -25,7 +25,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, org_scoped_key
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, Dashboard, DashboardTile, org_scoped_key
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -1769,6 +1769,167 @@ def revoke_api_key(key_id: int, current_user: User = Depends(get_current_user), 
     key.revoked = True
     db.commit()
     return {"revoked": True}
+
+
+# ---------- Dashboards (private, per-user saved result tiles — charts Phase 2) ----------
+
+class DashboardIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class DashboardTileIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    columns: list
+    rows: list
+    visualization: dict | None = None
+
+
+# Ceiling on the serialized size of a single tile's snapshot, independent of the
+# row-count bound — guards against a small number of very wide/nested rows.
+_MAX_TILE_BYTES = 2_000_000
+
+
+def _get_owned_dashboard(dashboard_id: int, current_user: User, db: Session) -> Dashboard:
+    """
+    The single isolation choke point for the Dashboards feature: a dashboard is
+    only ever reachable by the user who owns it. Filters by BOTH id and
+    user_id at the query level (never fetch-then-check), so a cross-user OR
+    cross-org id returns 404 — the same IDOR posture as get_owned_connection /
+    the chat-session checks in test_idor.py. Kept local to main.py deliberately
+    (per the feature plan) rather than added to org_scope.py, since it's a
+    per-user filter, not the org-scope pattern.
+    """
+    dash = db.query(Dashboard).filter(
+        Dashboard.id == dashboard_id, Dashboard.user_id == current_user.id
+    ).first()
+    if not dash:
+        raise HTTPException(404, "Dashboard not found")
+    return dash
+
+
+@app.post("/dashboards")
+def create_dashboard(payload: DashboardIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a private dashboard owned by the current user. organization_id is
+    STAMPED from current_user — any org in the request body is ignored."""
+    name = sanitize_free_text(payload.name)[:200]
+    if not name:
+        raise HTTPException(422, "Dashboard name cannot be empty")
+    dash = Dashboard(
+        user_id=current_user.id,
+        organization_id=current_user.organization_id,
+        name=name,
+    )
+    db.add(dash)
+    db.commit()
+    db.refresh(dash)
+    return {"id": dash.id, "name": dash.name, "created_at": dash.created_at.isoformat(), "tile_count": 0}
+
+
+@app.get("/dashboards")
+def list_dashboards(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List the current user's own dashboards (newest first) with tile counts."""
+    dashboards = db.query(Dashboard).filter(
+        Dashboard.user_id == current_user.id
+    ).order_by(Dashboard.created_at.desc(), Dashboard.id.desc()).all()
+    result = []
+    for d in dashboards:
+        tile_count = db.query(DashboardTile).filter(DashboardTile.dashboard_id == d.id).count()
+        result.append({
+            "id": d.id, "name": d.name,
+            "created_at": d.created_at.isoformat(), "tile_count": tile_count,
+        })
+    return result
+
+
+@app.get("/dashboards/{dashboard_id}")
+def get_dashboard(dashboard_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    tiles = db.query(DashboardTile).filter(
+        DashboardTile.dashboard_id == dash.id
+    ).order_by(DashboardTile.created_at.asc(), DashboardTile.id.asc()).all()
+    return {
+        "id": dash.id,
+        "name": dash.name,
+        "created_at": dash.created_at.isoformat(),
+        "tiles": [
+            {
+                "id": t.id,
+                "title": t.title,
+                "columns": json.loads(t.columns_json),
+                "rows": json.loads(t.rows_json),
+                "visualization": json.loads(t.visualization_json) if t.visualization_json else None,
+                "created_at": t.created_at.isoformat(),
+            }
+            for t in tiles
+        ],
+    }
+
+
+@app.delete("/dashboards/{dashboard_id}")
+def delete_dashboard(dashboard_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete the current user's dashboard and its tiles. Tiles are deleted
+    BEFORE the parent (FK cascade order — the delete_connection lesson: a
+    real FK-enforcing DB rejects deleting a parent with children still pointing
+    at it), in a single commit."""
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    db.query(DashboardTile).filter(DashboardTile.dashboard_id == dash.id).delete(synchronize_session=False)
+    db.delete(dash)
+    db.commit()
+    return {"deleted": True}
+
+
+@app.post("/dashboards/{dashboard_id}/tiles")
+def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Freeze a result snapshot (columns/rows/visualization) as a tile on a
+    dashboard the current user owns. Ownership of the parent authorizes the
+    write; the payload is bounded to protect the app DB."""
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    title = sanitize_free_text(payload.title)[:300]
+    if not title:
+        raise HTTPException(422, "Tile title cannot be empty")
+    if len(payload.rows) > settings.MAX_ROWS:
+        raise HTTPException(400, f"Too many rows to save ({len(payload.rows)} > {settings.MAX_ROWS})")
+    columns_json = json.dumps(payload.columns)
+    rows_json = json.dumps(payload.rows)
+    visualization_json = json.dumps(payload.visualization) if payload.visualization is not None else None
+    total_bytes = len(columns_json) + len(rows_json) + (len(visualization_json) if visualization_json else 0)
+    if total_bytes > _MAX_TILE_BYTES:
+        raise HTTPException(400, "Tile snapshot is too large to save")
+    tile = DashboardTile(
+        dashboard_id=dash.id,
+        title=title,
+        columns_json=columns_json,
+        rows_json=rows_json,
+        visualization_json=visualization_json,
+    )
+    db.add(tile)
+    db.commit()
+    db.refresh(tile)
+    return {
+        "id": tile.id,
+        "title": tile.title,
+        "columns": payload.columns,
+        "rows": payload.rows,
+        "visualization": payload.visualization,
+        "created_at": tile.created_at.isoformat(),
+    }
+
+
+@app.delete("/dashboards/{dashboard_id}/tiles/{tile_id}")
+def delete_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a tile. _get_owned_dashboard authorizes access to the parent, then
+    the tile is matched by BOTH its id AND dashboard_id — so a tile that belongs
+    to a different dashboard (even one the caller also owns) returns 404 rather
+    than being deleted via the wrong parent's path."""
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    tile = db.query(DashboardTile).filter(
+        DashboardTile.id == tile_id, DashboardTile.dashboard_id == dash.id
+    ).first()
+    if not tile:
+        raise HTTPException(404, "Tile not found")
+    db.delete(tile)
+    db.commit()
+    return {"deleted": True}
 
 
 class CapabilityIn(BaseModel):

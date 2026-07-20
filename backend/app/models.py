@@ -376,6 +376,57 @@ class ConnectionAccess(Base):
     group = Column(String, nullable=False)   # role label, e.g. "hr", "finance"
 
 
+class Dashboard(Base):
+    """
+    A private, per-user collection of saved result "tiles" (charts/tables) — the
+    Dashboards feature (charts Phase 2). Dashboards are PRIVATE to the owning
+    user: every read and write filters by user_id at the query level (see
+    main._get_owned_dashboard), so another user — even inside the same org — gets
+    a 404, never someone else's board (the same IDOR posture as chat sessions and
+    get_owned_connection).
+
+    Tenant isolation: organization_id is STAMPED from the owning user at write
+    time (from current_user, never taken from request input) — same model as
+    LLMCallLog and every other org-scoped table. It's a defense-in-depth stamp;
+    the primary isolation choke point is the strict user_id filter above.
+
+    Privacy (rows at rest): a dashboard's tiles freeze a SNAPSHOT of the result
+    columns/rows at save time (see DashboardTile.rows_json) — actual customer
+    result data stored at rest, same data class as LLMCallLog's captured summary
+    rows. Readable only by the owning user; no retention sweep yet. See PRIVACY.md.
+    """
+    __tablename__ = "dashboards"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    # nullable=True for the same ADD-COLUMN-only migration reason as
+    # User.organization_id; always stamped from current_user at write time.
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
+    name = Column(String, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class DashboardTile(Base):
+    """
+    One saved tile on a Dashboard — a frozen SNAPSHOT of a query result
+    (columns + rows + optional visualization spec), captured as JSON text at save
+    time so the tile keeps rendering the same thing even if the underlying data
+    later changes. Scoped transitively via dashboard_id: it's only ever reachable
+    through a Dashboard the current user owns, so there's no separate user_id
+    here — authorization happens on the parent (see main._get_owned_dashboard).
+
+    Privacy: rows_json holds actual result rows at rest — see the Dashboard
+    docstring and PRIVACY.md.
+    """
+    __tablename__ = "dashboard_tiles"
+    id = Column(Integer, primary_key=True)
+    dashboard_id = Column(Integer, ForeignKey("dashboards.id"), index=True)
+    title = Column(String, nullable=False)
+    columns_json = Column(Text, nullable=False)
+    rows_json = Column(Text, nullable=False)
+    visualization_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 def _run_lightweight_migrations():
     """
     Base.metadata.create_all() only creates tables that don't exist yet — it never

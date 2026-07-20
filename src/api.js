@@ -172,6 +172,15 @@ export const api = {
     request(`/connections/${connectionId}/profile-schema`, { method: "POST", body: JSON.stringify({ include_sample_values: includeSampleValues }) }),
   getSchemaProfile: (connectionId) => request(`/connections/${connectionId}/schema-profile`),
 
+  // Dashboards (private, per-user saved result tiles — charts Phase 2)
+  listDashboards: () => request("/dashboards"),
+  createDashboard: (name) => request("/dashboards", { method: "POST", body: JSON.stringify({ name }) }),
+  getDashboard: (id) => request(`/dashboards/${id}`),
+  deleteDashboard: (id) => request(`/dashboards/${id}`, { method: "DELETE" }),
+  addTile: (dashboardId, { title, columns, rows, visualization }) =>
+    request(`/dashboards/${dashboardId}/tiles`, { method: "POST", body: JSON.stringify({ title, columns, rows, visualization }) }),
+  deleteTile: (dashboardId, tileId) => request(`/dashboards/${dashboardId}/tiles/${tileId}`, { method: "DELETE" }),
+
   // Organizations (super_admin only) — multi-tenant company management
   listOrganizations: () => request("/organizations"),
   createOrganization: (data) => request("/organizations", { method: "POST", body: JSON.stringify(data) }),

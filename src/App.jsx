@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -457,6 +457,111 @@ function FeedbackButtons({ queryLogId }) {
   );
 }
 
+function SaveToDashboard({ msg }) {
+  const [open, setOpen] = useState(false);
+  const [dashboards, setDashboards] = useState([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [newName, setNewName] = useState("");
+  const [title, setTitle] = useState((msg.text || "Saved result").slice(0, 120));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [savedNote, setSavedNote] = useState("");
+
+  async function openPopover() {
+    setError("");
+    setSavedNote("");
+    setOpen(true);
+    try {
+      const list = await api.listDashboards();
+      setDashboards(list);
+      if (list.length > 0) setSelectedId(String(list[0].id));
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function save() {
+    setError("");
+    setSaving(true);
+    try {
+      let dashboardId = selectedId ? Number(selectedId) : null;
+      if (!dashboardId) {
+        if (!newName.trim()) {
+          setError("Pick a dashboard or enter a name.");
+          setSaving(false);
+          return;
+        }
+        const created = await api.createDashboard(newName.trim());
+        dashboardId = created.id;
+      }
+      await api.addTile(dashboardId, {
+        title: title.trim() || "Saved result",
+        columns: msg.columns,
+        rows: msg.rows,
+        visualization: msg.visualization || null,
+      });
+      setSavedNote("Saved to dashboard.");
+      setOpen(false);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div style={{ display: "inline-block", position: "relative", marginLeft: 12 }}>
+      <span
+        data-testid="save-to-dashboard-button"
+        onClick={openPopover}
+        style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, color: palette.textSecondary, cursor: "pointer" }}
+      >
+        <LayoutDashboard size={12} /> Save to dashboard
+      </span>
+      {savedNote && <span style={{ marginLeft: 8, fontSize: 10.5, color: palette.teal }}>{savedNote}</span>}
+      {open && (
+        <div style={{ position: "absolute", zIndex: 50, top: 20, left: 0, width: 260, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, boxShadow: "0 6px 24px rgba(0,0,0,0.5)" }}>
+          <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 4 }}>Tile title</div>
+          <input
+            data-testid="save-to-dashboard-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12, marginBottom: 10 }}
+          />
+          {dashboards.length > 0 && (
+            <>
+              <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 4 }}>Add to dashboard</div>
+              <select
+                data-testid="save-to-dashboard-select"
+                value={selectedId}
+                onChange={(e) => setSelectedId(e.target.value)}
+                style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12, marginBottom: 8 }}
+              >
+                {dashboards.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                <option value="">+ New dashboard…</option>
+              </select>
+            </>
+          )}
+          {(!selectedId || dashboards.length === 0) && (
+            <input
+              data-testid="save-to-dashboard-newname"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="New dashboard name"
+              style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12, marginBottom: 8 }}
+            />
+          )}
+          {error && <div style={{ fontSize: 10.5, color: palette.danger, marginBottom: 8 }}>{error}</div>}
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button onClick={() => setOpen(false)} style={{ background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 10px", color: palette.textSecondary, fontSize: 11.5, cursor: "pointer" }}>Cancel</button>
+            <button data-testid="save-to-dashboard-confirm" disabled={saving} onClick={save} style={{ background: palette.amber, border: "none", borderRadius: 6, padding: "5px 10px", color: palette.bg, fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}>{saving ? "Saving…" : "Save"}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ChatMessage({ msg, showSql }) {
   if (msg.role === "user") {
     return (
@@ -503,6 +608,7 @@ function ChatMessage({ msg, showSql }) {
             <Download size={12} /> Download CSV
           </div>
         )}
+        {msg.columns && msg.rows && <SaveToDashboard msg={msg} />}
         <FeedbackButtons queryLogId={msg.queryLogId} />
       </div>
     </div>
@@ -757,9 +863,9 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
   );
 }
 
-function RailButton({ icon, label, active, onClick }) {
+function RailButton({ icon, label, active, onClick, testid }) {
   return (
-    <div data-testid={`nav-${label.toLowerCase()}`} onClick={onClick} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "10px 6px", cursor: "pointer", color: active ? palette.amber : palette.textSecondary, borderLeft: active ? `2px solid ${palette.amber}` : "2px solid transparent", background: active ? palette.surfaceAlt : "transparent" }}>
+    <div data-testid={testid || `nav-${label.toLowerCase()}`} onClick={onClick} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "10px 6px", cursor: "pointer", color: active ? palette.amber : palette.textSecondary, borderLeft: active ? `2px solid ${palette.amber}` : "2px solid transparent", background: active ? palette.surfaceAlt : "transparent" }}>
       {icon}
       <span style={{ fontSize: 9, letterSpacing: 0.3 }}>{label}</span>
     </div>
@@ -771,6 +877,7 @@ function NavRail({ view, setView, isAdmin }) {
     <div style={{ width: 56, background: palette.bg, borderRight: `1px solid ${palette.border}`, flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "center", paddingTop: 14, gap: 2 }}>
       <div style={{ marginBottom: 14 }}><Database size={18} color={palette.amber} /></div>
       <RailButton icon={<MessageSquare size={17} />} label="Chat" active={view === "chat"} onClick={() => setView("chat")} />
+      <RailButton icon={<LayoutDashboard size={17} />} label="Boards" testid="nav-dashboards" active={view === "dashboards"} onClick={() => setView("dashboards")} />
       {isAdmin && <RailButton icon={<SlidersHorizontal size={17} />} label="Admin" active={view === "admin"} onClick={() => setView("admin")} />}
     </div>
   );
@@ -2842,6 +2949,162 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
   );
 }
 
+function DashboardsView({ isMobile }) {
+  const [dashboards, setDashboards] = useState([]);
+  const [openId, setOpenId] = useState(null);
+  const [newName, setNewName] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    setLoading(true);
+    try {
+      setDashboards(await api.listDashboards());
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { refresh(); }, []);
+
+  async function create() {
+    if (!newName.trim()) return;
+    try {
+      await api.createDashboard(newName.trim());
+      setNewName("");
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function remove(id) {
+    try {
+      await api.deleteDashboard(id);
+      if (openId === id) setOpenId(null);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  if (openId != null) {
+    return <DashboardDetail dashboardId={openId} onBack={() => { setOpenId(null); refresh(); }} isMobile={isMobile} />;
+  }
+
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px 14px" : "20px 24px" }}>
+      <div style={{ maxWidth: 1000, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, color: palette.textPrimary, fontWeight: 600, marginBottom: 16 }}>
+          <LayoutDashboard size={18} color={palette.amber} /> Dashboards
+        </div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 18 }}>
+          <input
+            data-testid="new-dashboard-name"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && create()}
+            placeholder="New dashboard name"
+            style={{ flex: 1, maxWidth: 320, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, padding: "8px 12px", color: palette.textPrimary, fontSize: 13, outline: "none" }}
+          />
+          <button data-testid="create-dashboard-button" onClick={create} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: palette.amber, border: "none", borderRadius: 8, padding: "8px 14px", color: palette.bg, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>
+            <Plus size={14} /> Create
+          </button>
+        </div>
+        {error && <div style={{ color: palette.danger, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+        {loading ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>Loading…</div>
+        ) : dashboards.length === 0 ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>No dashboards yet. Create one above, then use “Save to dashboard” on any query result.</div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 12 }}>
+            {dashboards.map((d) => (
+              <div key={d.id} data-testid="dashboard-card" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <div onClick={() => setOpenId(d.id)} style={{ cursor: "pointer", flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, color: palette.textPrimary, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.name}</div>
+                    <div style={{ fontSize: 11, color: palette.textSecondary, marginTop: 4 }}>{d.tile_count} tile{d.tile_count === 1 ? "" : "s"}</div>
+                  </div>
+                  <button data-testid="delete-dashboard-button" onClick={() => remove(d.id)} title="Delete dashboard" style={{ background: "transparent", border: "none", padding: 2, cursor: "pointer", flexShrink: 0 }}>
+                    <Trash2 size={14} color={palette.textSecondary} />
+                  </button>
+                </div>
+                <button onClick={() => setOpenId(d.id)} style={{ marginTop: 12, background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 10px", color: palette.amber, fontSize: 11.5, cursor: "pointer" }}>Open</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function DashboardDetail({ dashboardId, onBack, isMobile }) {
+  const [dashboard, setDashboard] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    setLoading(true);
+    try {
+      setDashboard(await api.getDashboard(dashboardId));
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { refresh(); }, [dashboardId]);
+
+  async function removeTile(tileId) {
+    try {
+      await api.deleteTile(dashboardId, tileId);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px 14px" : "20px 24px" }}>
+      <div style={{ maxWidth: 1200, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+          <button onClick={onBack} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 10px", color: palette.textSecondary, fontSize: 12, cursor: "pointer" }}>
+            <ChevronRight size={13} style={{ transform: "rotate(180deg)" }} /> Back
+          </button>
+          <div style={{ fontSize: 15, color: palette.textPrimary, fontWeight: 600 }}>{dashboard?.name || "Dashboard"}</div>
+        </div>
+        {error && <div style={{ color: palette.danger, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+        {loading ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>Loading…</div>
+        ) : dashboard && dashboard.tiles.length === 0 ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>No tiles yet. Use “Save to dashboard” on a query result in Chat.</div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 16 }}>
+            {dashboard && dashboard.tiles.map((t) => (
+              <div key={t.id} data-testid="dashboard-tile" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 6 }}>
+                  <div style={{ fontSize: 13, color: palette.textPrimary, fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{t.title}</div>
+                  <button data-testid="delete-tile-button" onClick={() => removeTile(t.id)} title="Remove tile" style={{ background: "transparent", border: "none", padding: 2, cursor: "pointer", flexShrink: 0 }}>
+                    <Trash2 size={13} color={palette.textSecondary} />
+                  </button>
+                </div>
+                <ResultTable columns={t.columns} rows={t.rows} visualization={t.visualization} />
+                <div style={{ fontSize: 10, color: palette.textSecondary, marginTop: 8 }}>saved {new Date(t.created_at).toLocaleDateString()}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState(getStoredUser());
   const [model, setModel] = useState(models[0]);
@@ -3085,6 +3348,8 @@ export default function App() {
               </div>
             </div>
           </>
+        ) : view === "dashboards" ? (
+          <DashboardsView isMobile={isMobile} />
         ) : isOrgAdminUser(user) ? (
           <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} currentUser={user} />
         ) : (

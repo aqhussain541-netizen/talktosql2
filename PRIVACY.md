@@ -83,6 +83,17 @@ several independent layers:
 - **Credential isolation** — each connection's database credentials are
   encrypted independently (§5) and only decrypted in-memory for that specific
   connection's own queries.
+- **Dashboard tiles** — the Dashboards feature saves a *snapshot* of a query
+  result (columns + rows + visualization JSON) as a tile at save time
+  (`dashboards`/`dashboard_tiles` tables). This stores actual result rows **at
+  rest** — the same row-data-at-rest class as `LLMCallLog`'s captured summary
+  rows. Dashboards are **private per-user**: every read and write filters by
+  `user_id` at the query level, so cross-user *and* cross-org access both
+  return 404 (same IDOR posture as chat history above), and the
+  `organization_id` on a dashboard is stamped from the owning user, never
+  trusted from request input. There is **no automatic retention/scrub sweep for
+  dashboard tiles yet** — a tile keeps its snapshotted rows until the owning
+  user deletes the tile or its dashboard.
 
 ## 5. Encryption
 
