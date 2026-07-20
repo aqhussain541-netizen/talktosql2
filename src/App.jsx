@@ -2046,6 +2046,172 @@ function BusinessGlossaryCard({ activeConnectionId, schema }) {
   );
 }
 
+function BusinessMetricsCard({ activeConnectionId, schema }) {
+  const [metrics, setMetrics] = useState([]);
+  const [editingId, setEditingId] = useState(null);
+  const [name, setName] = useState("");
+  const [synonyms, setSynonyms] = useState("");
+  const [sqlExpression, setSqlExpression] = useState("");
+  const [selectedTable, setSelectedTable] = useState("");
+  const [description, setDescription] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const tableNames = schema ? Object.keys(schema) : [];
+
+  const load = async () => {
+    if (!activeConnectionId) return setMetrics([]);
+    setMetrics(await api.listMetrics(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  const resetForm = () => {
+    setEditingId(null); setName(""); setSynonyms(""); setSqlExpression(""); setSelectedTable(""); setDescription("");
+  };
+
+  const save = async () => {
+    if (!name.trim() || !sqlExpression.trim() || !activeConnectionId) return;
+    setSaving(true);
+    try {
+      const payload = {
+        connection_id: activeConnectionId, name: name.trim(),
+        synonyms: synonyms.trim() || null, sql_expression: sqlExpression.trim(),
+        table_name: selectedTable || null, description: description.trim() || null,
+      };
+      if (editingId) await api.updateMetric(editingId, payload);
+      else await api.addMetric(payload);
+      resetForm();
+      load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const review = async (id, status) => {
+    await api.reviewMetric(id, status);
+    load();
+  };
+
+  const suggested = metrics.filter((m) => m.status === "suggested");
+  const confirmed = metrics.filter((m) => m.status !== "suggested" && m.status !== "rejected");
+  const rejected = metrics.filter((m) => m.status === "rejected");
+
+  const MetricRow = ({ m, showReview }) => (
+    <div data-testid="metric-row" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+      <div>
+        <div style={{ fontSize: 12.5, color: palette.textPrimary }}>
+          {m.name} {m.synonyms && <span style={{ color: palette.textSecondary, fontSize: 11 }}>({m.synonyms})</span>}
+        </div>
+        <div style={{ fontSize: 11, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace" }}>
+          {m.sql_expression}
+        </div>
+        <div style={{ fontSize: 11, color: palette.textSecondary }}>
+          {m.table_name ? `→ ${m.table_name}` : "→ (no single table)"} {m.description && `· ${m.description}`}
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+        {showReview ? (
+          <>
+            <PillButton tone="teal" onClick={() => review(m.id, "confirmed")}>Confirm</PillButton>
+            <PillButton tone="danger" onClick={() => review(m.id, "rejected")}>Reject</PillButton>
+          </>
+        ) : (
+          <>
+            <PillButton onClick={() => {
+              setEditingId(m.id); setName(m.name); setSynonyms(m.synonyms || "");
+              setSqlExpression(m.sql_expression); setSelectedTable(m.table_name || ""); setDescription(m.description || "");
+            }}><Pencil size={11} /></PillButton>
+            <PillButton tone="danger" onClick={async () => { await api.deleteMetric(m.id); load(); }}><Trash2 size={11} /></PillButton>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <SectionCard
+      title="Business Metrics"
+      icon={<BarChart3 size={14} color={palette.amber} />}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Define canonical KPIs once — like "total revenue" = SUM(orders.total_amount). When a question
+        references a metric, its exact formula is given to the LLM so it uses the agreed definition
+        instead of guessing. The formula is only a prompt hint — the generated SQL is still validated
+        and runs read-only, exactly like every other query.
+      </div>
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+
+      {activeConnectionId && (
+        <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <input
+              data-testid="metric-name-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder='Metric name (e.g. "total revenue")'
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+            <input
+              data-testid="metric-synonyms-input"
+              value={synonyms}
+              onChange={(e) => setSynonyms(e.target.value)}
+              placeholder="Synonyms, comma-separated (optional)"
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+          </div>
+          <input
+            data-testid="metric-sql-input"
+            value={sqlExpression}
+            onChange={(e) => setSqlExpression(e.target.value)}
+            placeholder="SQL formula (e.g. SUM(orders.total_amount))"
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: 10, fontFamily: "'JetBrains Mono', monospace" }}
+          />
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <select data-testid="metric-table-select" value={selectedTable} onChange={(e) => setSelectedTable(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              <option value="">★ No single anchor table (multi-join)</option>
+              {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+            <input
+              data-testid="metric-description-input"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Business-meaning note (optional)"
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <PillButton tone="amber" onClick={save} disabled={saving}><span data-testid="metric-save-button">{saving ? "Saving..." : editingId ? "Update metric" : "Add metric"}</span></PillButton>
+            {editingId && <PillButton onClick={resetForm}>Cancel</PillButton>}
+          </div>
+        </div>
+      )}
+
+      {suggested.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.amber, fontWeight: 600, margin: "8px 0 4px" }}>Review pending ({suggested.length})</div>
+          {suggested.map((m) => <MetricRow key={m.id} m={m} showReview />)}
+        </>
+      )}
+
+      {confirmed.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.teal, fontWeight: 600, margin: "12px 0 4px" }}>Active ({confirmed.length})</div>
+          {confirmed.map((m) => <MetricRow key={m.id} m={m} showReview={false} />)}
+        </>
+      )}
+
+      {rejected.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.textSecondary, fontWeight: 600, margin: "12px 0 4px" }}>Rejected ({rejected.length})</div>
+          {rejected.map((m) => <MetricRow key={m.id} m={m} showReview={false} />)}
+        </>
+      )}
+
+      {metrics.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>No metrics yet — add one above.</div>}
+    </SectionCard>
+  );
+}
+
 function RelationshipAnalyzerCard({ activeConnectionId }) {
   const [rels, setRels] = useState([]);
   const [analyzing, setAnalyzing] = useState(false);
@@ -2865,6 +3031,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         <RelationshipAnalyzerCard activeConnectionId={activeConnectionId} />
 
         <BusinessGlossaryCard activeConnectionId={activeConnectionId} schema={activeSchema} />
+
+        <BusinessMetricsCard activeConnectionId={activeConnectionId} schema={activeSchema} />
 
         <UserOverridesCard activeConnectionId={activeConnectionId} users={users} schema={activeSchema} />
 

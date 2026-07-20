@@ -156,6 +156,13 @@ export const api = {
   generateGlossary: (connectionId) => request(`/connections/${connectionId}/generate-glossary`, { method: "POST" }),
   reviewGlossaryTerm: (id, status) => request(`/glossary/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }),
 
+  // Business metrics / KPI layer (canonical name -> SQL formula, per connection)
+  listMetrics: (connectionId) => request(`/metrics/${connectionId}`),
+  addMetric: (data) => request("/metrics", { method: "POST", body: JSON.stringify(data) }),
+  updateMetric: (id, data) => request(`/metrics/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  reviewMetric: (id, status) => request(`/metrics/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }),
+  deleteMetric: (id) => request(`/metrics/${id}`, { method: "DELETE" }),
+
   // Relationship analyzer (naming-convention join detection, admin-reviewed)
   analyzeRelationships: (connectionId) => request(`/connections/${connectionId}/analyze-relationships`, { method: "POST" }),
   listRelationships: (connectionId) => request(`/connections/${connectionId}/relationships`),

@@ -249,6 +249,36 @@ class BusinessGlossaryTerm(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class BusinessMetric(Base):
+    """
+    A canonical business metric / KPI: a named aggregate the admin has defined
+    once (e.g. "total revenue" -> SUM(orders.total_amount)) so the LLM uses the
+    ONE agreed formula instead of guessing a fresh aggregate every time — the
+    same problem the glossary solves for vocabulary, this solves for measures.
+
+    The sql_expression is PROMPT-ONLY text: it's injected into the LLM context
+    so the model reuses the canonical definition, it is NEVER executed on its
+    own. The final generated SQL still passes through sql_validator.py + the
+    read-only executor exactly like any other query — this table can't widen the
+    query surface.
+
+    status: "confirmed" (manually added via the admin UI, or reviewed — the only
+    status ever injected into a real prompt) | "suggested" (unreviewed) |
+    "rejected". Default "confirmed" because a metric is manually authored by an
+    admin, so it's trusted immediately, same as a manually-added glossary term.
+    """
+    __tablename__ = "business_metrics"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))  # sole isolation anchor (transitive via get_owned_connection)
+    name = Column(String, nullable=False)               # canonical name, e.g. "total revenue"
+    synonyms = Column(String, nullable=True)            # comma-separated alt phrasings
+    sql_expression = Column(Text, nullable=False)       # the canonical formula (prompt-only, never executed)
+    table_name = Column(String, nullable=True)          # primary table anchor; nullable so multi-join metrics are allowed
+    description = Column(Text, nullable=True)           # short business-meaning note shown to the LLM
+    status = Column(String, default="confirmed")        # confirmed | suggested | rejected
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class InferredRelationship(Base):
     """
     Table-to-table join relationships the Relationship Analyzer detected by naming

@@ -74,21 +74,29 @@ def generate_table_descriptions(schema: dict, model: str = None, provider: str =
 
 
 def build_semantic_context(schema_text: str, relationship_lines: list[str],
-                            glossary_text: str, table_description_lines: list[str]) -> str:
+                            glossary_text: str, table_description_lines: list[str],
+                            metric_lines: list[str] = None) -> str:
     """
     The Semantic Layer proper: combines everything the LLM needs to understand
     the data model — not just column names, but what tables mean (descriptions),
-    how they connect (relationships), and domain vocabulary (glossary) — into one
-    ordered block. Order matters: glossary and table meaning come BEFORE raw
-    schema so the LLM resolves ambiguous business language before it starts
-    reasoning about columns, and relationships come right after the schema so
-    join paths are adjacent to the tables they connect.
+    how they connect (relationships), domain vocabulary (glossary), and the
+    canonical formulas for named business metrics/KPIs — into one ordered block.
+    Order matters: glossary, table meaning, and metric definitions come BEFORE
+    the raw schema so the LLM resolves ambiguous business language and reuses the
+    agreed aggregate formula before it starts reasoning about columns, and
+    relationships come right after the schema so join paths are adjacent to the
+    tables they connect.
     """
     sections = []
     if glossary_text:
         sections.append(glossary_text)
     if table_description_lines:
         sections.append("TABLE PURPOSES:\n" + "\n".join(table_description_lines))
+    if metric_lines:
+        sections.append(
+            "BUSINESS METRICS (canonical formulas — use these exact definitions instead of writing your own aggregate):\n"
+            + "\n".join(metric_lines)
+        )
     sections.append("DATABASE SCHEMA:\n" + schema_text)
     if relationship_lines:
         sections.append("KNOWN RELATIONSHIPS (not declared as DB constraints, admin-confirmed):\n" + "\n".join(relationship_lines))

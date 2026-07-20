@@ -25,7 +25,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, Dashboard, DashboardTile, org_scoped_key
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, BusinessMetric, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, Dashboard, DashboardTile, org_scoped_key
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -1145,6 +1145,7 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
     db.query(RoleCapability).filter(RoleCapability.connection_id == connection_id).delete(synchronize_session=False)
     db.query(UserCapabilityOverride).filter(UserCapabilityOverride.connection_id == connection_id).delete(synchronize_session=False)
     db.query(BusinessGlossaryTerm).filter(BusinessGlossaryTerm.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(BusinessMetric).filter(BusinessMetric.connection_id == connection_id).delete(synchronize_session=False)
     db.query(InferredRelationship).filter(InferredRelationship.connection_id == connection_id).delete(synchronize_session=False)
     db.query(TableDescription).filter(TableDescription.connection_id == connection_id).delete(synchronize_session=False)
     db.query(SchemaProfile).filter(SchemaProfile.connection_id == connection_id).delete(synchronize_session=False)
@@ -2225,6 +2226,134 @@ def delete_glossary_term(term_id: int, current_user: User = Depends(require_admi
     return {"deleted": True}
 
 
+# ---------- Business Metrics / KPI layer ----------
+# Admins define canonical business metrics (name + SQL formula). When a user's
+# question references one, the confirmed formula is injected into the LLM prompt
+# so the model reuses the agreed definition instead of guessing an aggregate.
+# IMPORTANT: sql_expression is PROMPT-ONLY text — it is never executed on its
+# own. The final LLM-generated SQL still passes through sql_validator.py + the
+# read-only executor exactly like any other query.
+
+class MetricIn(BaseModel):
+    connection_id: int
+    name: str
+    synonyms: str | None = None
+    sql_expression: str
+    table_name: str | None = None
+    description: str | None = None
+
+    @field_validator("table_name")
+    @classmethod
+    def _valid_table_name(cls, v):
+        if v is None or v == "":
+            return None
+        # table_name is the metric's anchor table; it can be surfaced in the
+        # blocked-table guard, so keep it to a safe identifier charset.
+        return validate_identifier(v, "table_name")
+
+
+class MetricReviewIn(BaseModel):
+    status: str  # "confirmed" | "rejected" | "suggested"
+
+
+def _metric_out(m: BusinessMetric) -> dict:
+    return {
+        "id": m.id, "connection_id": m.connection_id, "name": m.name,
+        "synonyms": m.synonyms, "sql_expression": m.sql_expression,
+        "table_name": m.table_name, "description": m.description,
+        "status": m.status,
+    }
+
+
+def _clean_metric_fields(name, synonyms, sql_expression, description):
+    """Sanitize + length-bound the free-text metric fields (name, synonyms,
+    sql_expression, description). Raises HTTPException(400) on empty required
+    fields or over-cap length. sql_expression is prompt-only text, never
+    executed — sanitize_free_text only strips control chars, it does NOT (and
+    must not) parse SQL; sql_validator.py is what gates the generated query."""
+    name = sanitize_free_text(name or "")
+    sql_expression = sanitize_free_text(sql_expression or "")
+    synonyms = sanitize_free_text(synonyms) if synonyms else None
+    description = sanitize_free_text(description) if description else None
+    if not name or not sql_expression:
+        raise HTTPException(400, "name and sql_expression are both required.")
+    if len(name) > 200:
+        raise HTTPException(400, "name must be 200 characters or fewer.")
+    if len(sql_expression) > 2000:
+        raise HTTPException(400, "sql_expression must be 2000 characters or fewer.")
+    if synonyms is not None and len(synonyms) > 2000:
+        raise HTTPException(400, "synonyms must be 2000 characters or fewer.")
+    if description is not None and len(description) > 2000:
+        raise HTTPException(400, "description must be 2000 characters or fewer.")
+    return name, synonyms, sql_expression, description
+
+
+@app.post("/metrics")
+def add_metric(payload: MetricIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(payload.connection_id, current_user, db)
+    name, synonyms, sql_expression, description = _clean_metric_fields(
+        payload.name, payload.synonyms, payload.sql_expression, payload.description)
+    m = BusinessMetric(
+        connection_id=payload.connection_id, name=name, synonyms=synonyms,
+        sql_expression=sql_expression, table_name=payload.table_name,
+        description=description,
+        status="confirmed",  # manually authored via the admin UI = trusted immediately
+    )
+    db.add(m)
+    db.commit()
+    return _metric_out(m)
+
+
+@app.get("/metrics/{connection_id}")
+def list_metrics(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
+    rows = db.query(BusinessMetric).filter(
+        BusinessMetric.connection_id == connection_id
+    ).order_by(BusinessMetric.status, BusinessMetric.name).all()
+    return [_metric_out(m) for m in rows]
+
+
+@app.patch("/metrics/{metric_id}")
+def update_metric(metric_id: int, payload: MetricIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    m = db.query(BusinessMetric).get(metric_id)
+    if not m:
+        raise HTTPException(404, "Metric not found")
+    get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership: never trust a bare metric_id
+    name, synonyms, sql_expression, description = _clean_metric_fields(
+        payload.name, payload.synonyms, payload.sql_expression, payload.description)
+    m.name = name
+    m.synonyms = synonyms
+    m.sql_expression = sql_expression
+    m.table_name = payload.table_name
+    m.description = description
+    db.commit()
+    return _metric_out(m)
+
+
+@app.patch("/metrics/{metric_id}/review")
+def review_metric(metric_id: int, payload: MetricReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if payload.status not in ("confirmed", "rejected", "suggested"):
+        raise HTTPException(400, "status must be confirmed, rejected, or suggested")
+    m = db.query(BusinessMetric).get(metric_id)
+    if not m:
+        raise HTTPException(404, "Metric not found")
+    get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
+    m.status = payload.status
+    db.commit()
+    return _metric_out(m)
+
+
+@app.delete("/metrics/{metric_id}")
+def delete_metric(metric_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    m = db.query(BusinessMetric).get(metric_id)
+    if not m:
+        raise HTTPException(404, "Metric not found")
+    get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
+    db.delete(m)
+    db.commit()
+    return {"deleted": True}
+
+
 # ---------- Chat / core text-to-SQL flow ----------
 
 PERMISSION_ERROR_PATTERNS = (
@@ -2420,7 +2549,45 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 if t in lookup_tables and t not in description_by_table:
                     table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
 
-        semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines)
+        # 2e. Business Metrics (KPI layer) — canonical aggregate formulas an admin
+        # has confirmed. Only "confirmed" rows reach the LLM (suggested/rejected
+        # never do), mirroring the relationships/glossary discipline. The formula
+        # is prompt-only text; the generated SQL is still gated by sql_validator.py.
+        confirmed_metrics = db.query(BusinessMetric).filter(
+            BusinessMetric.connection_id == conn.id,
+            BusinessMetric.status == "confirmed",
+        ).all()
+        # Flatten the group's blocked columns/tables so a metric FORMULA can't
+        # silently re-introduce something column/row-level security hid. Column
+        # security here is enforced by prompt-omission (the column is stripped
+        # from the schema text), so a metric line like "payroll: SUM(salary)"
+        # would otherwise hand the LLM a blocked column back — and there is no
+        # downstream column re-check on the generated SQL. We word-boundary match
+        # the formula against both blocked column names and blocked table names.
+        blocked_col_names = {c.lower() for cols in blocked_columns.values() for c in cols}
+        blocked_table_names = {t.lower() for t in blocked_tables} if blocked_tables else set()
+        blocked_terms = blocked_col_names | blocked_table_names
+        metric_lines = []
+        for m in confirmed_metrics:
+            # Blocked-table guard (mirror relationship_lines): if the metric is
+            # anchored to a table this role can't see (already stripped from
+            # full_schema above), don't leak its formula. Case-insensitive to
+            # match how access rules resolve table names. Metrics with no
+            # table_name (multi-join / schema-wide) fall through to the formula
+            # scan below.
+            if m.table_name and m.table_name.lower() not in {k.lower() for k in full_schema}:
+                continue
+            # Formula-content guard: skip any metric whose SQL expression names a
+            # column or table blocked for this group, regardless of table_name.
+            expr = m.sql_expression or ""
+            if any(re.search(rf"\b{re.escape(term)}\b", expr, re.IGNORECASE) for term in blocked_terms):
+                continue
+            line = f"- {m.name}" + (f" ({m.synonyms})" if m.synonyms else "") + f": {m.sql_expression}"
+            if m.description:
+                line += f" — {m.description}"
+            metric_lines.append(line)
+
+        semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines, metric_lines=metric_lines)
 
         # Conversation Context — lets a follow-up like "sirf Riyadh wale" resolve
         # against the previous question/SQL in this session. Only prior SUCCESSFUL
