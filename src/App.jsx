@@ -110,7 +110,7 @@ function VoiceButton({ onTranscript, disabled }) {
       data-testid="voice-button"
       size={16}
       color={listening ? palette.danger : palette.textSecondary}
-      title={listening ? "Sun raha hoon... (band karne ke liye tap karo)" : "Bol kar sawal pucho"}
+      title={listening ? "Listening... (tap to stop)" : "Ask by voice"}
       onClick={toggle}
       style={{ position: "absolute", right: 40, top: 12, cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.4 : 1 }}
     />
@@ -408,7 +408,7 @@ function Sidebar({ schema, connectionName, sessions, activeSessionId, onSelectSe
 
       <div style={{ padding: "0 12px", flex: isAdmin ? "0 0 auto" : 1, maxHeight: isAdmin ? "35%" : "none", overflowY: "auto" }}>
         <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 6, letterSpacing: 0.4 }}>RECENT</div>
-        {sessions.length === 0 && <div style={{ fontSize: 11, color: palette.textSecondary }}>Koi purani chat nahi hai.</div>}
+        {sessions.length === 0 && <div style={{ fontSize: 11, color: palette.textSecondary }}>No past chats yet.</div>}
         {sessions.map((s) => (
           <div
             key={s.id}
@@ -747,7 +747,7 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
         <div style={{ marginBottom: 8 }}>
           <TextInput testId="conn-access-groups-input" value={accessGroups} onChange={setAccessGroups} placeholder="Allowed groups, comma-separated (e.g. hr, finance) — blank = every user" />
           <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 3 }}>
-            Sirf ye roles is connection ko dekh/query kar payenge. Khali chhoda to sabko dikhega. Admin ko hamesha dikhta hai.
+            Only these roles can see and query this connection. Leave empty to allow everyone. Admins always see it.
           </div>
         </div>
       )}
@@ -803,7 +803,7 @@ function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin, organizations, isSup
       <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
         <div style={{ fontSize: 12, color: palette.teal, marginBottom: 6 }}>User created: {created.email}</div>
         <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 8 }}>
-          Password diya gaya woh unhe do — yahan wapas nahi dikhega. Wo login karke apna account use kar sakte hain.
+          Share this password with them — it won't be shown here again. They can log in and use their account.
         </div>
         <PillButton onClick={onCancel}>Close</PillButton>
       </div>
@@ -828,7 +828,7 @@ function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin, organizations, isSup
         )}
       </div>
       {isSuperAdmin && !organizations.length && (
-        <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>Pehle "Organizations" section se ek organization banao — usse pehle yahan user create nahi ho sakta.</div>
+        <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>First create an organization in the "Organizations" section — you can't add a user before that.</div>
       )}
       {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
@@ -877,7 +877,7 @@ function AddOrganizationForm({ onSaved, onCancel }) {
   if (createdOrg && !createdAdmin) {
     return (
       <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
-        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 8 }}>Organization "{createdOrg.name}" created — ab iska pehla org_admin banao.</div>
+        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 8 }}>Organization "{createdOrg.name}" created — now create its first org_admin.</div>
         <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
           <TextInput value={adminForm.name} onChange={(v) => setAdminForm({ ...adminForm, name: v })} placeholder="Admin name" />
           <TextInput value={adminForm.email} onChange={(v) => setAdminForm({ ...adminForm, email: v })} placeholder="Admin email" />
@@ -937,15 +937,15 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
   const save = async () => {
     setError(null);
     if (!form.table_name) {
-      setError("Table select karo.");
+      setError("Select a table.");
       return;
     }
     if (!form.applies_to_group.trim()) {
-      setError("Role daalo (jaise 'Accountant', 'hr') — kisi user ka naam nahi, ROLE ka naam.");
+      setError("Enter a role (like 'Accountant', 'hr') — a role name, not a user's name.");
       return;
     }
     if (form.rule_type === "block" && blockScope === "column" && !form.column_name.trim()) {
-      setError("Column naam daalo, ya 'Poori table block karo' select karo.");
+      setError("Enter a column name, or choose 'Block the whole table'.");
       return;
     }
     setSaving(true);
@@ -986,21 +986,21 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
           <div style={{ display: "flex", gap: 14, marginBottom: blockScope === "column" ? 8 : 0 }}>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
               <input type="radio" checked={blockScope === "table"} onChange={() => setBlockScope("table")} />
-              Poori table block karo
+              Block the whole table
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
               <input type="radio" checked={blockScope === "column"} onChange={() => setBlockScope("column")} />
-              Sirf column(s) block karo
+              Block only column(s)
             </label>
           </div>
           {blockScope === "table" && (
             <div style={{ fontSize: 11, color: palette.textSecondary }}>
-              Is role ke liye "{form.table_name || "yeh"}" table poori tarah gayab ho jayegi — na data, na is bare mein koi jawab.
+              For this role, the "{form.table_name || "this"}" table is fully hidden — no data, and no answers about it.
             </div>
           )}
           {blockScope === "column" && (
             <select value={form.column_name} onChange={(e) => setForm({ ...form, column_name: e.target.value })} style={{ width: "100%", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
-              <option value="">Column select karo</option>
+              <option value="">Select a column</option>
               {schema?.[form.table_name]?.columns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
             </select>
           )}
@@ -1009,7 +1009,7 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
 
       <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
         <div>
-          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4 }}>Role (naam nahi — jaise "Accountant", "hr")</div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4 }}>Role (not a name — like "Accountant", "hr")</div>
           <input
             list="known-groups"
             value={form.applies_to_group}
@@ -1049,7 +1049,7 @@ function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, 
 
   const save = async () => {
     if (!form.table_name || !form.match_column) {
-      setError("Table aur column dono select karo.");
+      setError("Select both a table and a column.");
       return;
     }
     setSaving(true);
@@ -1079,7 +1079,7 @@ function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, 
           {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
         </select>
         <select value={form.match_column} onChange={(e) => setForm({ ...form, match_column: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
-          <option value="">Match column select karo</option>
+          <option value="">Select a match column</option>
           {columnsForTable.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
         </select>
         <TextInput value={form.match_value} onChange={(v) => setForm({ ...form, match_value: v })} placeholder="Match value (e.g. fatima@company.sa)" />
@@ -1155,7 +1155,7 @@ function LoginScreen({ onAuthed, notice }) {
           queryfloor
         </div>
         <div style={{ fontSize: 12, color: palette.textSecondary, marginBottom: 20 }}>
-          {mode === "signup" ? "Naya account banao" : "Apne account mein login karo"}
+          {mode === "signup" ? "Create a new account" : "Log in to your account"}
         </div>
 
         {notice && <div data-testid="session-notice" style={{ color: palette.amber, fontSize: 11.5, marginBottom: 10 }}>{notice}</div>}
@@ -1229,9 +1229,9 @@ function LoginScreen({ onAuthed, notice }) {
         {signupAvailable && (
           <div style={{ fontSize: 11.5, color: palette.textSecondary, textAlign: "center" }}>
             {mode === "login" ? (
-              <>Naya user ho? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up karo</span></>
+              <>New here? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up</span></>
             ) : (
-              <>Pehle se account hai? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in karo</span></>
+              <>Already have an account? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in</span></>
             )}
           </div>
         )}
@@ -1372,7 +1372,7 @@ function RoleCapabilitiesCard({ activeConnectionId, knownGroups, schema }) {
     <SectionCard title="Role Capabilities" icon={<SlidersHorizontal size={14} color={palette.amber} />}>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
-        Har role ke liye, har table ke liye alag se set karo — "insurance" role claims table pe reports chala sake, lekin employees table pe salary sirf specific lookup se hi (bulk list ya total nahi).
+        Set this per role and per table — e.g. the "insurance" role can run reports on the claims table, but on employees it can only look up a specific salary (no bulk list or totals).
       </div>
 
       {activeConnectionId && (
@@ -1385,7 +1385,7 @@ function RoleCapabilitiesCard({ activeConnectionId, knownGroups, schema }) {
                 style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: knownGroups.includes(selectedGroup) ? 0 : 6 }}
               >
                 {knownGroups.map((g) => <option key={g} value={g}>{g}</option>)}
-                <option value="__new__">+ Naya role type karo</option>
+                <option value="__new__">+ Type a new role</option>
               </select>
               {!knownGroups.includes(selectedGroup) && (
                 <input
@@ -1520,7 +1520,7 @@ function UserOverridesCard({ activeConnectionId, users, schema }) {
   return (
     <SectionCard title="User Overrides" icon={<Pencil size={14} color={palette.amber} />}>
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
-        Ek specific user ke liye role ke default se hatke exception do — baaki sab role ke rules se hi chalega, sirf jo yahan set karo wahi override hoga.
+        Give one user an exception from their role's defaults — everything else follows the role's rules; only what you set here is overridden.
       </div>
 
       {activeConnectionId && (
@@ -1587,7 +1587,7 @@ function SqlPromptCard() {
   };
 
   const reset = async () => {
-    if (!confirm("Reset karke default prompt pe wapas jaana hai? Aapke changes gum ho jaayenge.")) return;
+    if (!confirm("Reset to the default prompt? Your changes will be lost.")) return;
     setSaving(true);
     try {
       await api.resetSqlPrompt();
@@ -1609,8 +1609,8 @@ function SqlPromptCard() {
       }
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        Yeh woh system prompt hai jo LLM ko har query pe schema ke saath bheja jaata hai — yahan se edit karo,
-        code change ya restart ki zaroorat nahi. {isDefault ? "Abhi default prompt use ho raha hai." : `Custom prompt active hai${updatedAt ? ` · last saved ${new Date(updatedAt).toLocaleString()}` : ""}.`}
+        This is the system prompt sent to the AI with the schema on every query — edit it here,
+        no code change or restart needed. {isDefault ? "The default prompt is in use." : `A custom prompt is active${updatedAt ? ` · last saved ${new Date(updatedAt).toLocaleString()}` : ""}.`}
       </div>
       {loaded && (
         <textarea
@@ -1626,7 +1626,7 @@ function SqlPromptCard() {
         />
       )}
       <div style={{ marginTop: 8, fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
-        <AlertCircle size={10} /> Prompt ko galat edit karne se SQL generation break ho sakta hai — save karne se pehle test query zaroor chala lena.
+        <AlertCircle size={10} /> A bad edit to the prompt can break SQL generation — always run a test query before saving.
       </div>
     </SectionCard>
   );
@@ -1733,9 +1733,9 @@ function BusinessGlossaryCard({ activeConnectionId, schema }) {
       action={<PillButton tone="amber" onClick={generate} disabled={!activeConnectionId || generating}>{generating ? "Generating..." : "Auto-suggest terms"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
-        Domain terms ko real table/column se map karo — jaise "TPA" ya "claim status". Manually add karo,
-        ya "Auto-suggest terms" se LLM se schema ke unclear/abbreviated column names ke liye suggestions
-        generate karwao — woh bhi pehle yahan review ke liye aate hain, seedha live nahi hote.
+        Map business terms to real tables/columns — like "TPA" or "claim status". Add them manually,
+        or use "Auto-suggest terms" to get AI suggestions for unclear or abbreviated column names —
+        those also come here for review first, they never go live directly.
       </div>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       {lastGenResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastGenResult.new_suggestions} naye suggestions mile ({lastGenResult.total_candidates_found} total is baar).</div>}
@@ -1798,7 +1798,7 @@ function BusinessGlossaryCard({ activeConnectionId, schema }) {
         </>
       )}
 
-      {terms.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi glossary term nahi hai — upar se add karo ya auto-suggest karwao.</div>}
+      {terms.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>No glossary terms yet — add one above or use auto-suggest.</div>}
     </SectionCard>
   );
 }
@@ -1863,9 +1863,9 @@ function RelationshipAnalyzerCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={runAnalyze} disabled={!activeConnectionId || analyzing}>{analyzing ? "Analyzing..." : "Analyze schema"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        Schema mein columns ke naam se joins detect karta hai jaha FK constraint declared nahi hai
-        (bahut common hota hai real-world DBs mein). Sirf tumhare "Confirm" karne ke baad hi
-        yeh relationship LLM ko bheji jaati hai — bina review ke koi bhi guess query mein use nahi hoti.
+        Detects joins from column names where no foreign-key constraint is declared
+        (very common in real-world databases). A relationship is only sent to the AI after you
+        "Confirm" it — no unreviewed guess is ever used in a query.
       </div>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       {lastResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastResult.new_suggestions} naye suggestions mile ({lastResult.total_candidates_found} total candidates is baar).</div>}
@@ -1892,7 +1892,7 @@ function RelationshipAnalyzerCard({ activeConnectionId }) {
       )}
 
       {activeConnectionId && rels.length === 0 && (
-        <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi relationship analyze nahi hui — "Analyze schema" pe click karo.</div>
+        <div style={{ fontSize: 12, color: palette.textSecondary }}>No relationships analyzed yet — click "Analyze schema".</div>
       )}
     </SectionCard>
   );
@@ -1971,9 +1971,8 @@ function SemanticLayerCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={generate} disabled={!activeConnectionId || generating}>{generating ? "Generating..." : "Generate table purposes"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        Har table ka ek short business-purpose description — LLM ko sirf column names se nahi,
-        yeh bhi pata chalta hai ki table asal mein represent kya karti hai. Sirf "Confirm" kiye
-        descriptions hi query-time prompt mein jaate hain.
+        A short business-purpose description for each table — so the AI knows what a table actually
+        represents, not just its column names. Only "Confirm"ed descriptions are used at query time.
       </div>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       {lastResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastResult.new_suggestions} naye tables mile ({lastResult.total_candidates_found} total is baar).</div>}
@@ -1997,7 +1996,7 @@ function SemanticLayerCard({ activeConnectionId }) {
         </>
       )}
       {activeConnectionId && descriptions.length === 0 && (
-        <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi description nahi hai — "Generate table purposes" pe click karo.</div>
+        <div style={{ fontSize: 12, color: palette.textSecondary }}>No descriptions yet — click "Generate table purposes".</div>
       )}
     </SectionCard>
   );
@@ -2037,16 +2036,16 @@ function SchemaProfilerCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={runProfile} disabled={!activeConnectionId || profiling}>{profiling ? "Profiling..." : "Profile schema"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 8 }}>
-        Har table ka ek bounded sample padhta hai (poora table scan nahi) — null%, distinct values,
-        aur lookup/reference tables detect karta hai. Yeh full accuracy nahi, ek estimate hai.
+        Reads a small sample of each table (not a full scan) — null %, distinct values,
+        and detects lookup/reference tables. This is an estimate, not exact.
       </div>
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: palette.textSecondary, marginBottom: 10, cursor: "pointer" }}>
         <input type="checkbox" checked={includeSamples} onChange={(e) => setIncludeSamples(e.target.checked)} />
-        Include sample values (sensitive-looking columns jaise password/salary/SSN kabhi include nahi hote, chahe yeh on ho)
+        Include sample values (sensitive-looking columns like password/salary/SSN are never included, even if this is on)
       </label>
 
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
-      {!profile && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi profile nahi hai — "Profile schema" pe click karo.</div>}
+      {!profile && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>No profile yet — click "Profile schema".</div>}
 
       {profile && (
         <>
@@ -2120,8 +2119,8 @@ function LearningStoreCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={exportData}><Download size={11} /> Export</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        User feedback (👍/👎) yahan consolidate hota hai — 👎 wale corrections future mein prompt/glossary
-        improve karne ke kaam aayenge. Kuch bhi automatically apply nahi hota, sirf review ke liye hai.
+        User feedback (👍/👎) is collected here — 👎 corrections help improve the prompt and glossary
+        later. Nothing is applied automatically; it is only for review.
       </div>
       {stats && (
         <div style={{ display: "flex", gap: 16, marginBottom: 10, fontSize: 12 }}>
@@ -2139,7 +2138,7 @@ function LearningStoreCard({ activeConnectionId }) {
           {n.corrected_sql && <div style={{ color: palette.teal, fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, marginTop: 2 }}>corrected: {n.corrected_sql}</div>}
         </div>
       ))}
-      {showNegatives && negatives.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>Koi 👎 feedback abhi tak nahi hai.</div>}
+      {showNegatives && negatives.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No 👎 feedback yet.</div>}
     </SectionCard>
   );
 }
@@ -2199,7 +2198,7 @@ function OrganizationRow({ org, onUpdated }) {
         <PillButton
           tone="danger"
           onClick={async () => {
-            if (!confirm(`Delete organization "${org.name}"? Sirf tabhi delete hoga jab isme koi user/connection na ho.`)) return;
+            if (!confirm(`Delete organization "${org.name}"? It can only be deleted when it has no users or connections.`)) return;
             try {
               await api.deleteOrganization(org.id);
               onUpdated();
@@ -2330,7 +2329,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     <div className="qf-admin-pad" style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 860, margin: "0 auto" }}>
         <div style={{ fontSize: 18, fontWeight: 600, color: palette.textPrimary, marginBottom: 2, fontFamily: "'JetBrains Mono', monospace" }}>Admin</div>
-        <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users aur rules — sab yahin se, live backend ke saath.</div>
+        <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users and rules — all from here, live.</div>
 
         <SectionCard title="Features" icon={<Mic size={14} color={palette.amber} />}>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
@@ -2344,10 +2343,10 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                 try { await api.updateVoiceSetting(next); } catch { setVoiceEnabled(!next); }
               }}
             />
-            Voice input (mic) — chat mein bol kar sawal puchne ka option sab users ko dikhe
+            Voice input (mic) — show all users the option to ask by speaking in chat
           </label>
           <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 4 }}>
-            Off karo to mic button chhup jaata hai. (Browser ka apna speech-to-text use hota hai — audio hamare server pe nahi jaata.)
+            Turn off to hide the mic button. (Uses the browser's own speech-to-text — audio never goes to our server.)
           </div>
         </SectionCard>
 
@@ -2393,8 +2392,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         <SectionCard title="Users & Roles" icon={<Users size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddUser(!showAddUser)}><Plus size={12} /> Add user</PillButton>}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
             {isSuperAdminUser(currentUser)
-              ? "Super admin kisi bhi organization ke liye seedha admin/member bana sakta hai (dropdown se organization choose karo) — ya us organization ka apna org_admin bhi khud bana sakta hai."
-              : "Har user ko koi bhi role naam de sakte ho — \"hr\", \"account\", \"finance\" — sirf \"admin\"/\"user\" tak limited nahi. Access Rules mein isi role naam se restrictions banti hain. \"member\"/\"org_admin\" dropdown se decide hota hai ki user apne organization ka admin hai ya nahi."}
+              ? "A super admin can create an admin or member for any organization (pick it from the dropdown) — or that organization's own org_admin can create them."
+              : "You can give a user any role name — \"hr\", \"account\", \"finance\" — not just \"admin\"/\"user\". Access Rules use this role name to set restrictions. The \"member\"/\"org_admin\" dropdown decides whether the user is an admin of their organization."}
           </div>
           {showAddUser && (
             <AddUserForm
@@ -2435,7 +2434,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         {isSuperAdminUser(currentUser) && (
           <SectionCard title="Organizations" icon={<Database size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddOrg(!showAddOrg)}><Plus size={12} /> Add organization</PillButton>}>
             <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-              Har company apna alag organization hai — apne users, connections, aur data ek dusre se completely alag rehte hain. Sirf tum (super_admin) sabko manage kar sakte ho.
+              Each company is its own organization — its users, connections, and data stay completely separate from others. Only you (super_admin) can manage them all.
             </div>
             {showAddOrg && <AddOrganizationForm onSaved={loadOrganizations} onCancel={() => setShowAddOrg(false)} />}
             <div style={{ overflowX: "auto" }}>
@@ -2460,7 +2459,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
 
         <SectionCard title="WhatsApp user mapping" icon={<MessageSquare size={14} color={palette.amber} />}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-            Har WhatsApp number ko ek existing Talk-to-SQL user se link kar sakte ho. Is se multiple numbers alag-alag users ke saath kaam kar sakte hain.
+            Link each WhatsApp number to an existing Talk-to-SQL user. This lets several numbers work with different users.
           </div>
           {whatsAppMessage && <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>{whatsAppMessage}</div>}
           <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
@@ -2502,7 +2501,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
               tone="amber"
               onClick={async () => {
                 if (!newWhatsAppSender || !newWhatsAppUserId) {
-                  setWhatsAppMessage("Sender aur user dono required hain.");
+                  setWhatsAppMessage("Both sender and user are required.");
                   return;
                 }
                 try {
@@ -2520,7 +2519,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
               <Plus size={11} /> Save
             </PillButton>
           </div>
-          {whatsAppMappings.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi WhatsApp mapping nahi hai.</div>}
+          {whatsAppMappings.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No WhatsApp mappings yet.</div>}
           {whatsAppMappings.length > 0 && (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
@@ -2914,7 +2913,7 @@ export default function App() {
               <div style={{ maxWidth: 720, margin: "0 auto" }}>
                 {messages.length === 0 && !loadError && (
                   <div style={{ color: palette.textSecondary, fontSize: 13, textAlign: "center", marginTop: 60 }}>
-                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : isOrgAdminUser(user) ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
+                    {activeConnectionId ? "Ask your database a question below." : isOrgAdminUser(user) ? "First add a connection in the Admin tab." : "No database is connected yet — contact your admin."}
                   </div>
                 )}
                 {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={isOrgAdminUser(user)} />)}
@@ -2933,7 +2932,7 @@ export default function App() {
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && send()}
-                  placeholder="apna database se ek sawal pucho..."
+                  placeholder="Ask your database a question..."
                   disabled={!activeConnectionId || !sessionId}
                   style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: voiceEnabled ? "12px 68px 12px 14px" : "12px 44px 12px 14px", color: palette.textPrimary, fontSize: 13.5, outline: "none", boxSizing: "border-box" }}
                 />
@@ -2953,7 +2952,7 @@ export default function App() {
         ) : isOrgAdminUser(user) ? (
           <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} currentUser={user} />
         ) : (
-          <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>Ye section aapke account ke liye available nahi hai.</div>
+          <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>This section is not available for your account.</div>
         )}
       </div>
     </div>
