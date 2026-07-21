@@ -518,6 +518,83 @@ class DashboardTile(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class ScheduledReport(Base):
+    """
+    A saved natural-language QUESTION scheduled to run against a connection on a
+    recurring basis, with the result delivered out-of-band (email/WhatsApp). At
+    fire time the OWNER's identity is re-established and the FULL /chat/query
+    pipeline is re-invoked in-process as that owner (see app/scheduler.py) — so
+    every security gate (blocked tables/columns, capabilities, row-level
+    filters, cost estimator, SELECT-only, per-org LLM) applies exactly as if the
+    owner ran the question interactively. Nothing here can widen the query
+    surface; it only re-runs an already-authorized question on a timer.
+
+    Isolation: user_id is the OWNER; organization_id is STAMPED from the creating
+    user at write time (never taken from request input), same model as Dashboard/
+    LLMCallLog. Every CRUD path filters by user_id — a report is private to its
+    owner (404 for anyone else, even in the same org), same IDOR posture as
+    Dashboard/get_owned_connection.
+
+    Fire-time re-authorization (app/scheduler._run_one_report): the owner's
+    is_active flag, the org's is_active flag, connection ownership
+    (get_owned_connection) AND group-level access (user_can_access_connection)
+    are ALL re-checked at fire time, not create time — a disabled owner,
+    suspended org, deleted/cross-org connection, or a group that lost access
+    causes the run to be skipped without executing any query. This replaces the
+    is_active / access checks that get_current_user + the /chat/query preamble
+    normally perform but which the in-process call bypasses.
+
+    next_run_at is the double-fire guard: run_due_reports claims a due report by
+    a portable compare-and-set UPDATE (advance next_run_at WHERE next_run_at is
+    still due) and only proceeds if exactly one row was updated, so two
+    overlapping ticks (or two workers) can never both fire the same report.
+    """
+    __tablename__ = "scheduled_reports"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)  # OWNER — fired under this identity
+    # nullable=True for the same ADD-COLUMN-only migration reason as
+    # Dashboard.organization_id; always stamped from current_user at write time.
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    # Reserved for later "schedule a tile/dashboard" sources; today only
+    # "question" is ever written.
+    source_type = Column(String, default="question")
+    question = Column(Text, nullable=False)      # ≤2000, control-char stripped like ChatQueryIn.question
+    title = Column(String, nullable=False)
+    frequency = Column(String, nullable=False)   # "daily" | "weekly"
+    hour = Column(Integer, nullable=False)        # 0-23, UTC
+    minute = Column(Integer, nullable=False)      # 0-59, UTC
+    day_of_week = Column(Integer, nullable=True)  # 0=Mon..6=Sun (Python weekday()); required for weekly
+    channel = Column(String, nullable=False)      # "email" | "whatsapp" | "both"
+    recipient_email = Column(String, nullable=True)      # defaults to owner.email when channel includes email
+    recipient_whatsapp = Column(String, nullable=True)   # E.164, required when channel includes whatsapp
+    is_active = Column(Boolean, default=True)
+    next_run_at = Column(DateTime, index=True)    # UTC; the compare-and-set double-fire guard
+    last_run_at = Column(DateTime, nullable=True)
+    last_status = Column(String, nullable=True)   # ok | delivery_failed | query_failed | skipped_* | error
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class ScheduledReportRun(Base):
+    """
+    Append-only audit row per fire of a ScheduledReport (see app/scheduler.py).
+    organization_id is copied from the parent report (already stamped) purely so
+    a run is org-attributable on its own. Bounded retention sweep below
+    (_sweep_scheduled_report_runs), mirroring _sweep_llm_call_logs.
+    """
+    __tablename__ = "scheduled_report_runs"
+    id = Column(Integer, primary_key=True)
+    scheduled_report_id = Column(Integer, ForeignKey("scheduled_reports.id"), index=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
+    fired_at = Column(DateTime, default=datetime.datetime.utcnow)
+    status = Column(String)          # ok | delivery_failed | query_failed | skipped_* | error
+    row_count = Column(Integer, default=0)
+    channel = Column(String, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 def _run_lightweight_migrations():
     """
     Base.metadata.create_all() only creates tables that don't exist yet — it never
@@ -679,11 +756,40 @@ def _sweep_llm_call_logs():
         db.close()
 
 
+SCHEDULED_REPORT_RUN_RETENTION_DAYS = 90
+
+
+def _sweep_scheduled_report_runs():
+    """
+    Bounded retention for ScheduledReportRun audit rows, mirroring
+    _sweep_llm_call_logs' "never crash startup" posture: hard-delete any run row
+    older than SCHEDULED_REPORT_RUN_RETENTION_DAYS. Wrapped so a failure can
+    never propagate out of init_db() and block app startup.
+    """
+    import logging
+    db = SessionLocal()
+    try:
+        cutoff = datetime.datetime.utcnow() - datetime.timedelta(days=SCHEDULED_REPORT_RUN_RETENTION_DAYS)
+        db.query(ScheduledReportRun).filter(ScheduledReportRun.created_at < cutoff).delete(
+            synchronize_session=False
+        )
+        db.commit()
+    except Exception as e:
+        logging.getLogger("textsql").warning(f"ScheduledReportRun retention sweep failed (non-fatal): {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     _run_lightweight_migrations()
     _backfill_default_organization()
     _sweep_llm_call_logs()
+    _sweep_scheduled_report_runs()
 
 
 def get_db():

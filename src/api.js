@@ -193,6 +193,13 @@ export const api = {
   updateTileQuestion: (dashboardId, tileId, question) =>
     request(`/dashboards/${dashboardId}/tiles/${tileId}/question`, { method: "PATCH", body: JSON.stringify({ question }) }),
 
+  // Scheduled reports (owner-scoped recurring email/WhatsApp delivery)
+  listScheduledReports: () => request("/scheduled-reports"),
+  createScheduledReport: (data) => request("/scheduled-reports", { method: "POST", body: JSON.stringify(data) }),
+  updateScheduledReport: (id, data) => request(`/scheduled-reports/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteScheduledReport: (id) => request(`/scheduled-reports/${id}`, { method: "DELETE" }),
+  runScheduledReportNow: (id) => request(`/scheduled-reports/${id}/run-now`, { method: "POST" }),
+
   // Organizations (super_admin only) — multi-tenant company management
   listOrganizations: () => request("/organizations"),
   createOrganization: (data) => request("/organizations", { method: "POST", body: JSON.stringify(data) }),

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard, RefreshCw } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard, RefreshCw, Clock } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -881,6 +881,7 @@ function NavRail({ view, setView, isAdmin }) {
       <div style={{ marginBottom: 14 }}><Database size={18} color={palette.amber} /></div>
       <RailButton icon={<MessageSquare size={17} />} label="Chat" active={view === "chat"} onClick={() => setView("chat")} />
       <RailButton icon={<LayoutDashboard size={17} />} label="Boards" testid="nav-dashboards" active={view === "dashboards"} onClick={() => setView("dashboards")} />
+      <RailButton icon={<Clock size={17} />} label="Reports" testid="nav-reports" active={view === "reports"} onClick={() => setView("reports")} />
       {isAdmin && <RailButton icon={<SlidersHorizontal size={17} />} label="Admin" active={view === "admin"} onClick={() => setView("admin")} />}
     </div>
   );
@@ -3545,6 +3546,212 @@ function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
   );
 }
 
+const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+function ReportsView({ isMobile, connections }) {
+  const [reports, setReports] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+
+  const [connectionId, setConnectionId] = useState("");
+  const [title, setTitle] = useState("");
+  const [question, setQuestion] = useState("");
+  const [frequency, setFrequency] = useState("daily");
+  const [hour, setHour] = useState(8);
+  const [minute, setMinute] = useState(0);
+  const [dayOfWeek, setDayOfWeek] = useState(0);
+  const [channel, setChannel] = useState("email");
+  const [recipientEmail, setRecipientEmail] = useState("");
+  const [recipientWhatsapp, setRecipientWhatsapp] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  async function refresh() {
+    setLoading(true);
+    try {
+      setReports(await api.listScheduledReports());
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { refresh(); }, []);
+  useEffect(() => {
+    if (!connectionId && connections && connections.length > 0) setConnectionId(String(connections[0].id));
+  }, [connections]);
+
+  async function create() {
+    if (!connectionId || !title.trim() || !question.trim()) {
+      setError("Connection, title and question are required.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const body = {
+        connection_id: Number(connectionId),
+        title: title.trim(),
+        question: question.trim(),
+        frequency,
+        hour: Number(hour),
+        minute: Number(minute),
+        channel,
+      };
+      if (frequency === "weekly") body.day_of_week = Number(dayOfWeek);
+      if (channel === "email" || channel === "both") body.recipient_email = recipientEmail.trim() || null;
+      if (channel === "whatsapp" || channel === "both") body.recipient_whatsapp = recipientWhatsapp.trim() || null;
+      await api.createScheduledReport(body);
+      setTitle(""); setQuestion(""); setRecipientEmail(""); setRecipientWhatsapp("");
+      setError(""); setNote("Scheduled report created.");
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function togglePause(r) {
+    try {
+      await api.updateScheduledReport(r.id, { is_active: !r.is_active });
+      await refresh();
+    } catch (e) { setError(e.message); }
+  }
+
+  async function remove(id) {
+    try {
+      await api.deleteScheduledReport(id);
+      await refresh();
+    } catch (e) { setError(e.message); }
+  }
+
+  async function runNow(id) {
+    setNote("");
+    try {
+      const res = await api.runScheduledReportNow(id);
+      setNote(`Run triggered — status: ${res.status}`);
+      await refresh();
+    } catch (e) { setError(e.message); }
+  }
+
+  const inputStyle = { background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, padding: "8px 10px", color: palette.textPrimary, fontSize: 13, outline: "none" };
+  const labelStyle = { fontSize: 11, color: palette.textSecondary, marginBottom: 4, display: "block" };
+
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px 14px" : "20px 24px" }}>
+      <div style={{ maxWidth: 1000, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, color: palette.textPrimary, fontWeight: 600, marginBottom: 16 }}>
+          <Clock size={18} color={palette.amber} /> Scheduled reports
+        </div>
+
+        <SectionCard title="New scheduled report" icon={<Plus size={14} color={palette.amber} />}>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
+            <div>
+              <label style={labelStyle}>Connection</label>
+              <select data-testid="report-connection" value={connectionId} onChange={(e) => setConnectionId(e.target.value)} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }}>
+                <option value="">Select a connection…</option>
+                {(connections || []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={labelStyle}>Title</label>
+              <input data-testid="report-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Monthly sales" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+            </div>
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <label style={labelStyle}>Question</label>
+            <input data-testid="report-question" value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="total sales this month by region" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(4, 1fr)", gap: 12, marginTop: 12 }}>
+            <div>
+              <label style={labelStyle}>Frequency</label>
+              <select data-testid="report-frequency" value={frequency} onChange={(e) => setFrequency(e.target.value)} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }}>
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+              </select>
+            </div>
+            {frequency === "weekly" && (
+              <div>
+                <label style={labelStyle}>Day</label>
+                <select data-testid="report-day" value={dayOfWeek} onChange={(e) => setDayOfWeek(e.target.value)} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }}>
+                  {WEEKDAYS.map((d, i) => <option key={i} value={i}>{d}</option>)}
+                </select>
+              </div>
+            )}
+            <div>
+              <label style={labelStyle}>Hour (UTC)</label>
+              <input data-testid="report-hour" type="number" min={0} max={23} value={hour} onChange={(e) => setHour(e.target.value)} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+            </div>
+            <div>
+              <label style={labelStyle}>Minute</label>
+              <input data-testid="report-minute" type="number" min={0} max={59} value={minute} onChange={(e) => setMinute(e.target.value)} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+            </div>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12, marginTop: 12 }}>
+            <div>
+              <label style={labelStyle}>Channel</label>
+              <select data-testid="report-channel" value={channel} onChange={(e) => setChannel(e.target.value)} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }}>
+                <option value="email">Email</option>
+                <option value="whatsapp">WhatsApp</option>
+                <option value="both">Both</option>
+              </select>
+            </div>
+            {(channel === "email" || channel === "both") && (
+              <div>
+                <label style={labelStyle}>Recipient email (blank = your login email)</label>
+                <input data-testid="report-recipient-email" value={recipientEmail} onChange={(e) => setRecipientEmail(e.target.value)} placeholder="you@company.com" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+              </div>
+            )}
+            {(channel === "whatsapp" || channel === "both") && (
+              <div>
+                <label style={labelStyle}>Recipient WhatsApp (E.164)</label>
+                <input data-testid="report-recipient-whatsapp" value={recipientWhatsapp} onChange={(e) => setRecipientWhatsapp(e.target.value)} placeholder="+15551230000" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+              </div>
+            )}
+          </div>
+          {error && <div style={{ color: palette.danger, fontSize: 12.5, marginTop: 12 }}>{error}</div>}
+          {note && <div style={{ color: palette.teal, fontSize: 12.5, marginTop: 12 }}>{note}</div>}
+          <div style={{ marginTop: 14 }}>
+            <button data-testid="create-report-button" disabled={saving} onClick={create} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: palette.amber, border: "none", borderRadius: 8, padding: "8px 14px", color: palette.bg, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>
+              <Plus size={14} /> {saving ? "Creating…" : "Create schedule"}
+            </button>
+          </div>
+        </SectionCard>
+
+        <SectionCard title="Your scheduled reports" icon={<Clock size={14} color={palette.amber} />}>
+          {loading ? (
+            <div style={{ color: palette.textSecondary, fontSize: 13 }}>Loading…</div>
+          ) : reports.length === 0 ? (
+            <div style={{ color: palette.textSecondary, fontSize: 13 }}>No scheduled reports yet.</div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {reports.map((r) => (
+                <div key={r.id} data-testid="report-row" style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, color: palette.textPrimary, fontWeight: 600 }}>{r.title}</div>
+                    <div style={{ fontSize: 11.5, color: palette.textSecondary, marginTop: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.question}</div>
+                    <div style={{ fontSize: 11, color: palette.textSecondary, marginTop: 5 }}>
+                      {r.frequency === "weekly" ? `Weekly (${WEEKDAYS[r.day_of_week] || "?"})` : "Daily"} at {String(r.hour).padStart(2, "0")}:{String(r.minute).padStart(2, "0")} UTC · {r.channel} · {r.is_active ? "active" : "paused"}
+                      {r.last_status ? ` · last: ${r.last_status}` : ""}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <button data-testid="report-run-now" onClick={() => runNow(r.id)} title="Run now" style={{ background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.amber, fontSize: 11, cursor: "pointer" }}>Run now</button>
+                    <button data-testid="report-pause" onClick={() => togglePause(r)} title={r.is_active ? "Pause" : "Resume"} style={{ background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 8px", color: palette.textSecondary, fontSize: 11, cursor: "pointer" }}>{r.is_active ? "Pause" : "Resume"}</button>
+                    <button data-testid="report-delete" onClick={() => remove(r.id)} title="Delete" style={{ background: "transparent", border: "none", padding: 4, cursor: "pointer" }}><Trash2 size={14} color={palette.textSecondary} /></button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState(getStoredUser());
   const [model, setModel] = useState(models[0]);
@@ -3790,6 +3997,8 @@ export default function App() {
           </>
         ) : view === "dashboards" ? (
           <DashboardsView isMobile={isMobile} />
+        ) : view === "reports" ? (
+          <ReportsView isMobile={isMobile} connections={connections} />
         ) : isOrgAdminUser(user) ? (
           <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} currentUser={user} />
         ) : (

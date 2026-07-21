@@ -433,6 +433,65 @@ in `app/main.py`).
 
 ---
 
+## 16. Scheduled Reports
+
+Recurring, unattended delivery of a saved natural-language QUESTION's result out
+via email and/or WhatsApp. A user schedules a question against a connection
+(daily or weekly, at a UTC time); at fire time the FULL `/chat/query` pipeline is
+re-invoked **in-process as the report's owner** (`app/scheduler.py`), so every
+security gate applies exactly as if the owner had asked the question
+interactively — schema linking, blocked tables/columns, capabilities, row-level
+filters, cost estimator, SELECT-only, per-org LLM. Nothing here widens the query
+surface; it only re-runs an already-authorized question on a timer, then emails
+the HTML table + full CSV and/or WhatsApps a compact summary.
+
+**Modules**: `app/scheduler.py` (pure `_compute_next_run_at`; `run_due_reports`
+tick; `_run_one_report` fire-time execution), `app/email_sender.py` (stdlib
+`smtplib`, no new dependency), `app/whatsapp_sender.py` (Twilio Messages API,
+reuses the `TWILIO_*` creds), `app/report_formatting.py` (pure CSV/HTML/WhatsApp
+formatting).
+
+**Fire-time re-authorization (the security crux)**: the in-process call bypasses
+the `get_current_user` dependency, so `_run_one_report` re-checks, at fire time
+(not create time): owner exists AND `is_active`; owner's org `is_active`;
+connection still owned (`get_owned_connection`) AND still group-accessible
+(`user_can_access_connection`). Any failing → the run is **skipped without
+executing any query**. Blocked/access/rate-limit `HTTPException`s from
+`chat_query` are translated into a recorded status, never propagated.
+
+**Tick / double-fire model**: an external cron POSTs `/internal/run-scheduled`
+with the `X-Scheduler-Secret` header (constant-time compared to
+`SCHEDULER_TICK_SECRET`; unset → 503 fail-closed; bad/missing → 403). Each due
+report is claimed by a portable compare-and-set `UPDATE` (advance `next_run_at`
+WHERE it's still due) that only proceeds if exactly one row changed — so two
+overlapping ticks or two workers can never both fire the same report (works on
+SQLite AND MySQL). The claim commits BEFORE delivery. Any single report's failure
+is caught and recorded (row `last_status`/`last_error` + a `ScheduledReportRun`
+audit row) and never aborts the tick.
+
+**Endpoints** (all owner-scoped, `get_current_user`; a report is private to its
+owner — 404 for anyone else, same IDOR posture as Dashboards):
+`POST /scheduled-reports`, `GET /scheduled-reports`, `GET /scheduled-reports/{id}`,
+`PATCH /scheduled-reports/{id}`, `DELETE /scheduled-reports/{id}`,
+`POST /scheduled-reports/{id}/run-now` (test delivery of your own report), plus
+the unauthenticated-but-secret-gated `POST /internal/run-scheduled`. `user_id`
+and `organization_id` are STAMPED from the caller, never from the body.
+
+**New tables** (auto-created by `create_all`, no migration code): `scheduled_reports`
+(the schedule + owner/org stamp + `next_run_at` double-fire guard + last-run
+status) and `scheduled_report_runs` (append-only audit, bounded 90-day retention
+sweep mirroring the LLM-log sweep). **New env vars** (all optional, unset =
+disabled; no new production hard-fail): `SMTP_HOST`/`SMTP_PORT`/`SMTP_USER`/
+`SMTP_PASSWORD`/`SMTP_FROM`/`SMTP_USE_TLS` (`EMAIL_ENABLED` = host+from set),
+`SCHEDULER_TICK_SECRET`, `SCHEDULER_IN_PROCESS`; WhatsApp reuses `TWILIO_*`
+(`WHATSAPP_ENABLED`).
+
+**Privacy**: this is a recurring, unattended EGRESS of result rows OUT of the
+deployment (email/WhatsApp) — owner-opt-in per report, channels off unless
+configured; the CSV holds the full access-controlled result. See `PRIVACY.md`
+§6b. Frontend: a "Reports" section (`ReportsView` in `src/App.jsx`) with a
+create form + list (pause / delete / run-now), `data-testid`-tagged.
+
 ## 15. Current status
 
 Solid, tested (367 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC & SAML), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.

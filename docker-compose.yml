@@ -58,6 +58,22 @@ services:
       LOGIN_RATE_LIMIT_PER_HOUR: ${LOGIN_RATE_LIMIT_PER_HOUR:-20}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SENTRY_DSN: ${SENTRY_DSN:-}
+      # Optional Twilio (inbound WhatsApp webhook + outbound scheduled-report
+      # WhatsApp delivery). Blank = WhatsApp disabled.
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_WHATSAPP_NUMBER: ${TWILIO_WHATSAPP_NUMBER:-}
+      # Optional Scheduled Reports — SMTP email delivery (stdlib, no new dep) +
+      # the tick shared secret. All blank by default; a channel stays disabled
+      # until configured. See PROJECT_DOCUMENTATION.md §16.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      SCHEDULER_TICK_SECRET: ${SCHEDULER_TICK_SECRET:-}
+      SCHEDULER_IN_PROCESS: ${SCHEDULER_IN_PROCESS:-false}
       # Optional SSO (OIDC) — all four blank by default, which disables SSO
       # entirely (email/password + API keys still work). See PROJECT_DOCUMENTATION.md §13.
       OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}

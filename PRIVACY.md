@@ -160,6 +160,36 @@ integration-ready for error tracking if you want that separately.
   (`STATEMENT_TIMEOUT_IN_SECONDS`), same 30s clamp as the other server DBs.
 - The BigQuery service-account credential JSON is encrypted at rest — see §5.
 
+## 6b. Scheduled Reports — recurring, unattended data EGRESS
+
+- Scheduled Reports (`app/scheduler.py`) re-run a saved question on a timer and
+  **push the result OUT of this backend** — as an HTML table + full-CSV
+  attachment by email, and/or a compact summary by WhatsApp. This is a genuine
+  new egress path: result rows leave the deployment on a recurring, unattended
+  basis, unlike an interactive query (which only ever returns rows to the
+  requesting browser). It is **owner-opt-in per report** — nothing is scheduled
+  unless a user explicitly creates a schedule.
+- **The delivered data is the SAME access-controlled result the owner would see
+  interactively.** At every fire the full pipeline is re-invoked *as the owner*
+  (`_run_one_report`): the owner's `is_active` flag, their org's `is_active`
+  flag, connection ownership, and group-level access are ALL re-checked at fire
+  time, and blocked tables/columns + row-level filters + capabilities are
+  re-applied. A disabled owner, suspended org, or lost access → the run is
+  skipped and nothing is sent. The CSV attachment therefore contains only rows
+  the owner is currently authorized to see — but it does leave the backend, so
+  treat the recipient email/WhatsApp number as a data-egress destination.
+- **Channels are disabled unless configured.** Email requires `SMTP_*`
+  (`EMAIL_ENABLED`); WhatsApp requires the `TWILIO_*` vars (`WHATSAPP_ENABLED`).
+  A report targeting an unconfigured channel records a delivery failure rather
+  than sending anything.
+- **This egress does NOT go to the LLM provider.** Result rows are never sent to
+  the LLM at any point (see §1/§3); scheduled delivery sends them straight to
+  the configured SMTP/Twilio destination. The question text still reaches the
+  LLM to generate SQL, exactly as for an interactive query.
+- The tick endpoint (`POST /internal/run-scheduled`) is guarded by a shared
+  secret (`SCHEDULER_TICK_SECRET`, constant-time compared) and fails closed
+  (503) when unset — an unauthenticated party can't trigger deliveries.
+
 ## 7. What this document does not cover
 
 - A signed Data Processing Agreement (DPA) or similar contractual privacy

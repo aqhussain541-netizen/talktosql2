@@ -1,6 +1,7 @@
 import re
 import time
 import json
+import hmac
 import secrets
 import datetime
 from typing import Optional
@@ -10,7 +11,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.config import settings
 from app.logging_config import configure_logging, logger
@@ -25,7 +26,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, BusinessMetric, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, Dashboard, DashboardTile, org_scoped_key
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, BusinessMetric, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, Dashboard, DashboardTile, ScheduledReport, ScheduledReportRun, org_scoped_key
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -65,6 +66,7 @@ from app import sso
 from app.sso_code_store import sso_code_store
 from app.twilio_verify import verify_signature as verify_twilio_signature, reconstruct_url
 from app.llm_provider import resolve_provider_and_model, resolve_org_llm, _normalize_provider
+from app import scheduler
 
 try:
     # python3-saml (and its native xmlsec dependency) is only needed for SAML
@@ -3731,3 +3733,363 @@ def audit_log_llm_calls(query_log_id: int, current_user: User = Depends(require_
             for c in calls
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Scheduled Reports (see app/scheduler.py for the fire-time execution model)
+# ---------------------------------------------------------------------------
+
+_SCHED_FREQUENCIES = ("daily", "weekly")
+_SCHED_CHANNELS = ("email", "whatsapp", "both")
+# A scheduled report sends the owner's own data OUT to these recipients via the
+# deployment's SMTP domain / Twilio number. Validate strictly so the feature
+# can't be abused as an arbitrary-recipient spam/phishing relay, and so a
+# newline can't be smuggled into an email header. Email: a conservative single-
+# address pattern (rejects whitespace/newlines by construction). WhatsApp:
+# strict E.164 (leading +, 8–15 digits).
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+
+
+def _validate_recipient_email(v):
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    if len(v) > 254 or not _EMAIL_RE.match(v):
+        raise ValueError("recipient_email must be a single valid email address")
+    return v
+
+
+def _validate_recipient_whatsapp(v):
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    if not _E164_RE.match(v):
+        raise ValueError("recipient_whatsapp must be an E.164 number, e.g. +14155238886")
+    return v
+
+
+def _strip_newlines_title(v: str) -> str:
+    # sanitize_free_text keeps \t\n\r; a newline in the title would break the
+    # email Subject header (EmailMessage raises), so drop them here.
+    return " ".join(sanitize_free_text(v).split())
+
+
+class ScheduledReportIn(BaseModel):
+    connection_id: int
+    question: str = Field(min_length=1, max_length=2000)
+    title: str = Field(min_length=1, max_length=200)
+    frequency: str
+    hour: int = Field(ge=0, le=23)
+    minute: int = Field(ge=0, le=59)
+    # Python weekday() convention: 0=Monday .. 6=Sunday. Required for weekly.
+    day_of_week: int | None = None
+    channel: str
+    recipient_email: str | None = None
+    recipient_whatsapp: str | None = None
+
+    @field_validator("question")
+    @classmethod
+    def _clean_question(cls, v):
+        cleaned = sanitize_free_text(v)
+        if not cleaned:
+            raise ValueError("question cannot be empty or only control characters")
+        return cleaned
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v):
+        cleaned = _strip_newlines_title(v)
+        if not cleaned:
+            raise ValueError("title cannot be empty")
+        return cleaned
+
+    @field_validator("frequency")
+    @classmethod
+    def _v_frequency(cls, v):
+        if v not in _SCHED_FREQUENCIES:
+            raise ValueError("frequency must be 'daily' or 'weekly'")
+        return v
+
+    @field_validator("channel")
+    @classmethod
+    def _v_channel(cls, v):
+        if v not in _SCHED_CHANNELS:
+            raise ValueError("channel must be 'email', 'whatsapp', or 'both'")
+        return v
+
+    @field_validator("recipient_email")
+    @classmethod
+    def _v_recipient_email(cls, v):
+        return _validate_recipient_email(v)
+
+    @field_validator("recipient_whatsapp")
+    @classmethod
+    def _v_recipient_whatsapp(cls, v):
+        return _validate_recipient_whatsapp(v)
+
+    @field_validator("day_of_week")
+    @classmethod
+    def _v_day_of_week(cls, v):
+        if v is not None and not (0 <= v <= 6):
+            raise ValueError("day_of_week must be between 0 (Monday) and 6 (Sunday)")
+        return v
+
+    @model_validator(mode="after")
+    def _cross_field(self):
+        if self.frequency == "weekly" and self.day_of_week is None:
+            raise ValueError("day_of_week is required for a weekly schedule")
+        if self.channel in ("whatsapp", "both") and not (self.recipient_whatsapp and self.recipient_whatsapp.strip()):
+            raise ValueError("recipient_whatsapp is required when channel includes whatsapp")
+        if self.channel == "email" and not (self.recipient_email and self.recipient_email.strip()):
+            # email channel with no explicit recipient falls back to the owner's
+            # account email at send time — allowed, so nothing to reject here.
+            pass
+        return self
+
+
+class ScheduledReportUpdateIn(BaseModel):
+    """Partial update — every field optional. Cross-field consistency (weekly
+    needs a day, whatsapp needs a number) is re-checked against the MERGED state
+    in the endpoint, since a PATCH may set only one side of a pair."""
+    connection_id: int | None = None
+    question: str | None = Field(default=None, max_length=2000)
+    title: str | None = Field(default=None, max_length=200)
+    frequency: str | None = None
+    hour: int | None = Field(default=None, ge=0, le=23)
+    minute: int | None = Field(default=None, ge=0, le=59)
+    day_of_week: int | None = None
+    channel: str | None = None
+    recipient_email: str | None = None
+    recipient_whatsapp: str | None = None
+    is_active: bool | None = None
+
+    @field_validator("frequency")
+    @classmethod
+    def _v_frequency(cls, v):
+        if v is not None and v not in _SCHED_FREQUENCIES:
+            raise ValueError("frequency must be 'daily' or 'weekly'")
+        return v
+
+    @field_validator("channel")
+    @classmethod
+    def _v_channel(cls, v):
+        if v is not None and v not in _SCHED_CHANNELS:
+            raise ValueError("channel must be 'email', 'whatsapp', or 'both'")
+        return v
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v):
+        if v is None:
+            return None
+        cleaned = _strip_newlines_title(v)
+        if not cleaned:
+            raise ValueError("title cannot be empty")
+        return cleaned
+
+    @field_validator("recipient_email")
+    @classmethod
+    def _v_recipient_email(cls, v):
+        return _validate_recipient_email(v)
+
+    @field_validator("recipient_whatsapp")
+    @classmethod
+    def _v_recipient_whatsapp(cls, v):
+        return _validate_recipient_whatsapp(v)
+
+    @field_validator("day_of_week")
+    @classmethod
+    def _v_day_of_week(cls, v):
+        if v is not None and not (0 <= v <= 6):
+            raise ValueError("day_of_week must be between 0 (Monday) and 6 (Sunday)")
+        return v
+
+
+def _serialize_scheduled_report(r: ScheduledReport) -> dict:
+    return {
+        "id": r.id,
+        "connection_id": r.connection_id,
+        "title": r.title,
+        "question": r.question,
+        "frequency": r.frequency,
+        "hour": r.hour,
+        "minute": r.minute,
+        "day_of_week": r.day_of_week,
+        "channel": r.channel,
+        "recipient_email": r.recipient_email,
+        "recipient_whatsapp": r.recipient_whatsapp,
+        "is_active": r.is_active,
+        "next_run_at": r.next_run_at.isoformat() if r.next_run_at else None,
+        "last_run_at": r.last_run_at.isoformat() if r.last_run_at else None,
+        "last_status": r.last_status,
+        "last_error": r.last_error,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+def _get_owned_scheduled_report(report_id: int, current_user: User, db: Session) -> ScheduledReport:
+    """Isolation choke point for Scheduled Reports: a report is only ever
+    reachable by its OWNER — filters by BOTH id and user_id at the query level
+    (never fetch-then-check), so a cross-user OR cross-org id returns 404, same
+    IDOR posture as _get_owned_dashboard / get_owned_connection."""
+    r = db.query(ScheduledReport).filter(
+        ScheduledReport.id == report_id,
+        ScheduledReport.user_id == current_user.id,
+    ).first()
+    if not r:
+        raise HTTPException(404, "Scheduled report not found")
+    return r
+
+
+@app.post("/scheduled-reports")
+def create_scheduled_report(payload: ScheduledReportIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a scheduled report owned by the current user. The connection must
+    be owned by AND accessible to the caller (404 otherwise — IDOR posture).
+    user_id and organization_id are STAMPED from current_user; anything in the
+    request body claiming otherwise is ignored (there are no such body fields)."""
+    # Ownership + org check (404 for missing/cross-org) then group-access check.
+    get_owned_connection(payload.connection_id, current_user, db)
+    if not user_can_access_connection(db, payload.connection_id, current_user):
+        raise HTTPException(404, "Scheduled report not found")
+
+    next_run = scheduler._compute_next_run_at(
+        payload.frequency, payload.hour, payload.minute, payload.day_of_week,
+        datetime.datetime.utcnow(),
+    )
+    report = ScheduledReport(
+        user_id=current_user.id,
+        organization_id=current_user.organization_id,
+        connection_id=payload.connection_id,
+        source_type="question",
+        question=payload.question,
+        title=payload.title,
+        frequency=payload.frequency,
+        hour=payload.hour,
+        minute=payload.minute,
+        day_of_week=payload.day_of_week,
+        channel=payload.channel,
+        recipient_email=(payload.recipient_email or current_user.email) if payload.channel in ("email", "both") else payload.recipient_email,
+        recipient_whatsapp=payload.recipient_whatsapp,
+        is_active=True,
+        next_run_at=next_run,
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return _serialize_scheduled_report(report)
+
+
+@app.get("/scheduled-reports")
+def list_scheduled_reports(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List the current user's OWN scheduled reports (newest first)."""
+    reports = db.query(ScheduledReport).filter(
+        ScheduledReport.user_id == current_user.id
+    ).order_by(ScheduledReport.created_at.desc(), ScheduledReport.id.desc()).all()
+    return [_serialize_scheduled_report(r) for r in reports]
+
+
+@app.get("/scheduled-reports/{report_id}")
+def get_scheduled_report(report_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    report = _get_owned_scheduled_report(report_id, current_user, db)
+    return _serialize_scheduled_report(report)
+
+
+@app.patch("/scheduled-reports/{report_id}")
+def update_scheduled_report(report_id: int, payload: ScheduledReportUpdateIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    report = _get_owned_scheduled_report(report_id, current_user, db)
+
+    # If the connection changes, re-validate ownership + access for the caller.
+    if payload.connection_id is not None and payload.connection_id != report.connection_id:
+        get_owned_connection(payload.connection_id, current_user, db)
+        if not user_can_access_connection(db, payload.connection_id, current_user):
+            raise HTTPException(404, "Scheduled report not found")
+        report.connection_id = payload.connection_id
+
+    if payload.question is not None:
+        cleaned = sanitize_free_text(payload.question)
+        if not cleaned:
+            raise HTTPException(422, "question cannot be empty")
+        report.question = cleaned
+    if payload.title is not None:
+        cleaned = sanitize_free_text(payload.title)[:200]
+        if not cleaned:
+            raise HTTPException(422, "title cannot be empty")
+        report.title = cleaned
+    if payload.frequency is not None:
+        report.frequency = payload.frequency
+    if payload.hour is not None:
+        report.hour = payload.hour
+    if payload.minute is not None:
+        report.minute = payload.minute
+    if payload.day_of_week is not None:
+        report.day_of_week = payload.day_of_week
+    if payload.channel is not None:
+        report.channel = payload.channel
+    if payload.recipient_email is not None:
+        report.recipient_email = payload.recipient_email
+    if payload.recipient_whatsapp is not None:
+        report.recipient_whatsapp = payload.recipient_whatsapp
+    if payload.is_active is not None:
+        report.is_active = payload.is_active
+
+    # Re-check consistency against the MERGED state.
+    if report.frequency == "weekly" and report.day_of_week is None:
+        raise HTTPException(422, "day_of_week is required for a weekly schedule")
+    if report.channel in ("whatsapp", "both") and not (report.recipient_whatsapp and report.recipient_whatsapp.strip()):
+        raise HTTPException(422, "recipient_whatsapp is required when channel includes whatsapp")
+    if report.channel in ("email", "both") and not report.recipient_email:
+        report.recipient_email = current_user.email
+
+    # Recompute the next fire time from the (possibly changed) schedule.
+    report.next_run_at = scheduler._compute_next_run_at(
+        report.frequency, report.hour, report.minute, report.day_of_week,
+        datetime.datetime.utcnow(),
+    )
+    db.commit()
+    db.refresh(report)
+    return _serialize_scheduled_report(report)
+
+
+@app.delete("/scheduled-reports/{report_id}")
+def delete_scheduled_report(report_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    report = _get_owned_scheduled_report(report_id, current_user, db)
+    db.query(ScheduledReportRun).filter(ScheduledReportRun.scheduled_report_id == report.id).delete(synchronize_session=False)
+    db.delete(report)
+    db.commit()
+    return {"deleted": True}
+
+
+@app.post("/scheduled-reports/{report_id}/run-now")
+def run_scheduled_report_now(report_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Fire the caller's OWN report immediately (useful to test delivery). Runs
+    through the SAME _run_one_report path — including the fire-time owner/org/
+    connection re-checks — so it can never fire a report the owner isn't allowed
+    to run right now."""
+    report = _get_owned_scheduled_report(report_id, current_user, db)
+    status = scheduler._run_one_report(db, report, datetime.datetime.utcnow())
+    db.refresh(report)
+    return {"status": status, "report": _serialize_scheduled_report(report)}
+
+
+@app.post("/internal/run-scheduled")
+def internal_run_scheduled(request: Request, db: Session = Depends(get_db)):
+    """Tick endpoint an external cron hits to fire due reports. NOT
+    get_current_user — authenticated by a shared secret in the X-Scheduler-Secret
+    header, compared with hmac.compare_digest (constant time). A missing/wrong
+    secret is a 403 (same convention as the whatsapp bad-signature reject); an
+    unset secret fails CLOSED (503) so a misconfigured deployment can't leave
+    this open."""
+    secret = settings.SCHEDULER_TICK_SECRET
+    if not secret:
+        # Fail closed — never run an unauthenticated tick. Explicit in prod.
+        raise HTTPException(503, "scheduler not configured")
+    provided = request.headers.get("X-Scheduler-Secret", "")
+    if not hmac.compare_digest(provided, secret):
+        raise HTTPException(403, "Invalid scheduler secret")
+    summary = scheduler.run_due_reports(db, datetime.datetime.utcnow())
+    return summary
