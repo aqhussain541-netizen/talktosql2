@@ -101,22 +101,39 @@ def suggest_term_from_unresolved_question(question: str, schema: dict, model: st
     }
 
 
-def generate_glossary_suggestions(schema: dict, model: str = None, provider: str = None, max_tables: int = 40) -> list[dict]:
+def generate_glossary_suggestions(schema: dict, model: str = None, provider: str = None, max_tables: int = 40,
+                                   profile: dict | None = None) -> list[dict]:
     """
     Calls the LLM once against the schema to propose business-glossary candidates.
     Returns a list of dicts shaped like BusinessGlossaryTerm fields (minus id/connection_id/status) —
     the caller is responsible for deduping against existing terms and inserting with status="suggested".
     Never auto-confirms anything — that stays a human decision (see main.py review endpoint).
+
+    profile: an optional schema_profiler.profile_schema() result. When a column has
+    sample_values recorded there (only present if an admin already opted into
+    include_sample_values=True on that profiling run — sensitive-looking columns are
+    never included, see schema_profiler.SENSITIVE_NAME_PATTERNS), a few of those values
+    are shown alongside the column so the LLM has a real signal to disambiguate a truly
+    cryptic name like "p1" or "c1" instead of just guessing from the name alone. Without
+    a profile (the default), behavior is identical to before this parameter existed.
     """
     # Keep the prompt bounded on very wide schemas — same spirit as schema-linking
     # for the main query flow, just simpler (first N tables) since this runs once
     # per connection, not per question.
     table_names = list(schema.keys())[:max_tables]
+    profile = profile or {}
     lines = []
     for table in table_names:
         meta = schema[table]
-        col_str = ", ".join(f"{c['name']} {c['type']}" for c in meta.get("columns", []))
-        lines.append(f"TABLE {table} ({col_str})")
+        col_parts = []
+        table_profile_cols = (profile.get(table) or {}).get("columns", {})
+        for c in meta.get("columns", []):
+            part = f"{c['name']} {c['type']}"
+            samples = table_profile_cols.get(c["name"], {}).get("sample_values")
+            if samples:
+                part += f" [sample values: {', '.join(samples[:3])}]"
+            col_parts.append(part)
+        lines.append(f"TABLE {table} ({', '.join(col_parts)})")
         for fk in meta.get("foreign_keys", []):
             lines.append(f"  FK: {table}.{fk['column']} -> {fk['references']}")
     schema_text = "\n".join(lines)

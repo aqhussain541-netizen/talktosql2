@@ -2618,13 +2618,26 @@ def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(
     real query until an admin reviews and confirms it (same pattern as the
     Relationship Analyzer). Re-running skips terms already present for this
     connection so it won't duplicate or override a prior manual edit/rejection.
+
+    If this connection already has a Schema Profile on file with sample values
+    included (an admin's own prior opt-in via POST .../profile-schema — see
+    schema_profiler.py), those samples are reused here to help disambiguate
+    genuinely cryptic column names (e.g. "p1", "c1") that the name alone can't
+    explain. No new data-exposure decision is made here — this only reuses
+    values the admin already chose to expose, and never re-samples raw rows
+    on its own.
     """
     conn = get_owned_connection(connection_id, current_user, db)
     engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
 
+    profile = None
+    profile_row = db.query(SchemaProfile).get(connection_id)
+    if profile_row and profile_row.included_sample_values:
+        profile = json.loads(profile_row.profile_json)
+
     try:
-        candidates = generate_glossary_suggestions(schema)
+        candidates = generate_glossary_suggestions(schema, profile=profile)
     except GlossaryGenerationError as e:
         raise HTTPException(502, str(e))
 
