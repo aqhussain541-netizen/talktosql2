@@ -1,7 +1,10 @@
 """
 Per-connection privacy control: Connection.send_result_rows_to_llm (default
-True). When False, /chat/query must never call summarize_result() (which
-sends the actual result rows to the LLM provider) — see PRIVACY.md.
+True) is RETAINED but now MOOT — no code path sends result rows to the LLM at
+all anymore. /chat/query must NEVER call summarize_result() regardless of the
+flag, and body["summary"] is always None (the UI summarizes client-side). The
+create-default / toggle / non-admin-403 behavior of the flag itself is
+unchanged. See PRIVACY.md.
 """
 import random
 import sqlite3
@@ -73,7 +76,7 @@ def test_non_admin_cannot_toggle_privacy_setting(client, admin_token):
     assert r.status_code == 403
 
 
-def test_chat_query_skips_llm_summary_when_flag_is_off(client, admin_token, tmp_path, monkeypatch):
+def test_chat_query_never_calls_llm_summary_flag_off(client, admin_token, tmp_path, monkeypatch):
     db_path = _make_customer_db(tmp_path, "off.db")
     create = client.post("/connections", json={
         "name": "privacy_off_conn", "db_type": "sqlite", "database": db_path,
@@ -82,10 +85,11 @@ def test_chat_query_skips_llm_summary_when_flag_is_off(client, admin_token, tmp_
     conn_id = create.json()["id"]
 
     def fail_if_called(*args, **kwargs):
-        raise AssertionError("summarize_result must never be called when send_result_rows_to_llm is False")
+        raise AssertionError("summarize_result must never be called — result rows are never sent to the LLM")
 
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", fail_if_called)
+    # Patch at the source module — main.py no longer imports summarize_result.
+    monkeypatch.setattr("app.sql_generator.summarize_result", fail_if_called)
 
     session = client.post(f"/chat/sessions?connection_id={conn_id}", headers=_auth(admin_token))
     session_id = session.json()["id"]
@@ -96,26 +100,24 @@ def test_chat_query_skips_llm_summary_when_flag_is_off(client, admin_token, tmp_
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["row_count"] == 2
-    # No LLM-generated summary — the frontend computes one client-side from
-    # columns/rows instead (see src/App.jsx's `send()`).
     assert body["summary"] is None
 
 
-def test_chat_query_calls_llm_summary_when_flag_is_on(client, admin_token, tmp_path, monkeypatch):
+def test_chat_query_never_calls_llm_summary_flag_on(client, admin_token, tmp_path, monkeypatch):
+    # Even with the flag ON (the historical "send rows to LLM" state), the summary
+    # LLM call must NOT happen anymore, and summary is None.
     db_path = _make_customer_db(tmp_path, "on.db")
     create = client.post("/connections", json={
         "name": "privacy_on_conn", "db_type": "sqlite", "database": db_path,
     }, headers=_auth(admin_token))
     conn_id = create.json()["id"]
+    assert create.json()["send_result_rows_to_llm"] is True
 
-    called = {"value": False}
-
-    def fake_summarize(question, columns, rows, model=None, provider=None, channel=None, **kwargs):
-        called["value"] = True
-        return "fake llm summary"
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("summarize_result must never be called — result rows are never sent to the LLM")
 
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", fake_summarize)
+    monkeypatch.setattr("app.sql_generator.summarize_result", fail_if_called)
 
     session = client.post(f"/chat/sessions?connection_id={conn_id}", headers=_auth(admin_token))
     session_id = session.json()["id"]
@@ -124,5 +126,4 @@ def test_chat_query_calls_llm_summary_when_flag_is_on(client, admin_token, tmp_p
         "connection_id": conn_id, "session_id": session_id, "question": "list all widgets please",
     }, headers=_auth(admin_token))
     assert r.status_code == 200, r.text
-    assert called["value"] is True
-    assert r.json()["summary"] == "fake llm summary"
+    assert r.json()["summary"] is None

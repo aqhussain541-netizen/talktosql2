@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard, RefreshCw } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -499,6 +499,9 @@ function SaveToDashboard({ msg }) {
         columns: msg.columns,
         rows: msg.rows,
         visualization: msg.visualization || null,
+        // Server-side capture of the RAW query for a refreshable tile — the client
+        // only passes the query_log_id, never any SQL (which it never sees raw).
+        query_log_id: msg.queryLogId,
       });
       setSavedNote("Saved to dashboard.");
       setOpen(false);
@@ -3446,20 +3449,98 @@ function DashboardDetail({ dashboardId, onBack, isMobile }) {
         ) : (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 16 }}>
             {dashboard && dashboard.tiles.map((t) => (
-              <div key={t.id} data-testid="dashboard-tile" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 14 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 6 }}>
-                  <div style={{ fontSize: 13, color: palette.textPrimary, fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{t.title}</div>
-                  <button data-testid="delete-tile-button" onClick={() => removeTile(t.id)} title="Remove tile" style={{ background: "transparent", border: "none", padding: 2, cursor: "pointer", flexShrink: 0 }}>
-                    <Trash2 size={13} color={palette.textSecondary} />
-                  </button>
-                </div>
-                <ResultTable columns={t.columns} rows={t.rows} visualization={t.visualization} />
-                <div style={{ fontSize: 10, color: palette.textSecondary, marginTop: 8 }}>saved {new Date(t.created_at).toLocaleDateString()}</div>
-              </div>
+              <DashboardTileCard
+                key={t.id}
+                dashboardId={dashboardId}
+                tile={t}
+                onRemove={() => removeTile(t.id)}
+                onChanged={refresh}
+              />
             ))}
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const [tileError, setTileError] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [questionDraft, setQuestionDraft] = useState(tile.question || "");
+
+  async function doRefresh() {
+    setBusy(true);
+    setTileError("");
+    try {
+      await api.refreshTile(dashboardId, tile.id);
+      await onChanged();
+    } catch (e) {
+      // Snapshot is preserved server-side on any failure — just surface the error.
+      setTileError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveQuestion() {
+    if (!questionDraft.trim()) {
+      setTileError("Question cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    setTileError("");
+    try {
+      await api.updateTileQuestion(dashboardId, tile.id, questionDraft.trim());
+      setEditing(false);
+      await onChanged();
+    } catch (e) {
+      setTileError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const iconBtn = { background: "transparent", border: "none", padding: 2, cursor: "pointer", flexShrink: 0 };
+
+  return (
+    <div data-testid="dashboard-tile" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 6 }}>
+        <div style={{ fontSize: 13, color: palette.textPrimary, fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{tile.title}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {tile.refreshable && (
+            <button data-testid="tile-refresh-button" onClick={doRefresh} disabled={busy} title="Refresh data" style={iconBtn}>
+              {busy ? <Loader2 size={13} color={palette.textSecondary} className="spin" /> : <RefreshCw size={13} color={palette.textSecondary} />}
+            </button>
+          )}
+          {tile.refreshable && (
+            <button data-testid="tile-edit-question" onClick={() => { setEditing((v) => !v); setQuestionDraft(tile.question || ""); }} disabled={busy} title="Edit question" style={iconBtn}>
+              <Pencil size={13} color={palette.textSecondary} />
+            </button>
+          )}
+          <button data-testid="tile-csv-button" onClick={() => downloadResultAsCsv(tile.columns, tile.rows)} title="Download CSV" style={iconBtn}>
+            <Download size={13} color={palette.textSecondary} />
+          </button>
+          <button data-testid="delete-tile-button" onClick={onRemove} title="Remove tile" style={iconBtn}>
+            <Trash2 size={13} color={palette.textSecondary} />
+          </button>
+        </div>
+      </div>
+      {editing && (
+        <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+          <input
+            value={questionDraft}
+            onChange={(e) => setQuestionDraft(e.target.value)}
+            placeholder="New question"
+            style={{ flex: 1, minWidth: 0, background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12 }}
+          />
+          <button onClick={saveQuestion} disabled={busy} style={{ background: palette.amber, border: "none", borderRadius: 6, padding: "5px 10px", color: palette.bg, fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}>{busy ? "…" : "Update"}</button>
+        </div>
+      )}
+      {tileError && <div style={{ fontSize: 10.5, color: palette.danger, marginBottom: 8 }}>{tileError}</div>}
+      <ResultTable columns={tile.columns} rows={tile.rows} visualization={tile.visualization} />
+      <div style={{ fontSize: 10, color: palette.textSecondary, marginTop: 8 }}>saved {new Date(tile.created_at).toLocaleDateString()}</div>
     </div>
   );
 }

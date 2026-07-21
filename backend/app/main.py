@@ -52,10 +52,11 @@ from app.access_rules import (
 )
 from app.sql_validator import (
     validate_select_only, enforce_row_limit, check_no_blocked_tables,
-    contains_aggregate, has_where_clause, find_unknown_tables, SQLValidationError
+    contains_aggregate, has_where_clause, find_unknown_tables, _enforce_blocked_columns,
+    SQLValidationError
 )
 from app.capabilities import get_capability, get_all_capabilities_for_group, get_effective_capabilities
-from app.sql_generator import generate_sql, summarize_result, LLMGenerationError, DEFAULT_SYSTEM_PROMPT
+from app.sql_generator import generate_sql, LLMGenerationError, DEFAULT_SYSTEM_PROMPT
 from app.query_executor import execute_query, QueryExecutionError
 from app.cache_manager import get_cached, set_cache, clear_cache
 from app.rate_limiter import rate_limiter, RateLimitExceeded, login_rate_limiter
@@ -754,10 +755,13 @@ async def whatsapp_webhook(request: Request, db: Session = Depends(get_db)):
         if response.get("needs_clarification"):
             reply_text = response.get("clarification_question") or "I need a bit more detail to answer that."
         else:
+            # `summary` is always None now (no result rows are ever sent to the LLM),
+            # so WhatsApp gets a deterministic, LLM-free sentence built locally from
+            # the columns/rows already in hand — nothing leaves this backend.
             reply_text = (
                 response.get("answer")
                 or response.get("summary")
-                or response.get("clarification_question")
+                or _deterministic_summary(response.get("columns"), response.get("rows"))
                 or f"I found {response.get('row_count', 0)} result(s)."
             )
         logger.info(
@@ -2017,6 +2021,16 @@ class DashboardTileIn(BaseModel):
     columns: list
     rows: list
     visualization: dict | None = None
+    # Optional: the QueryLog this tile was saved from. When present (and owned by
+    # the caller, and the query succeeded), the tile becomes REFRESHABLE — we
+    # capture the connection + RAW pre-filter SQL + question SERVER-SIDE from that
+    # log (never from the client, which only ever sees the redacted post-filter
+    # safe_sql). Absent -> a snapshot-only tile, exactly as before.
+    query_log_id: int | None = None
+
+
+class TileQuestionIn(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
 
 
 # Ceiling on the serialized size of a single tile's snapshot, independent of the
@@ -2094,6 +2108,11 @@ def get_dashboard(dashboard_id: int, current_user: User = Depends(get_current_us
                 "rows": json.loads(t.rows_json),
                 "visualization": json.loads(t.visualization_json) if t.visualization_json else None,
                 "created_at": t.created_at.isoformat(),
+                "question": t.question,
+                # A tile is refreshable only if we captured both the RAW SQL and the
+                # connection it belongs to. sql_text itself is NEVER serialized to any
+                # client (it's the un-redacted pre-filter SQL) — only this boolean.
+                "refreshable": bool(t.sql_text and t.connection_id),
             }
             for t in tiles
         ],
@@ -2117,7 +2136,16 @@ def delete_dashboard(dashboard_id: int, current_user: User = Depends(get_current
 def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Freeze a result snapshot (columns/rows/visualization) as a tile on a
     dashboard the current user owns. Ownership of the parent authorizes the
-    write; the payload is bounded to protect the app DB."""
+    write; the payload is bounded to protect the app DB.
+
+    If `query_log_id` is supplied, the tile is made REFRESHABLE: we look up that
+    QueryLog (which must belong to the current user), derive its connection from
+    the ChatSession, verify the caller can still access that connection, and
+    capture connection_id + the RAW pre-row-level-filter SQL + the question
+    SERVER-SIDE. The client never supplies the SQL — it only ever sees the
+    redacted post-filter safe_sql. Only an "ok" query with a non-null
+    raw_generated_sql is stored as refreshable; anything else falls back to a
+    plain snapshot-only tile."""
     dash = _get_owned_dashboard(dashboard_id, current_user, db)
     title = sanitize_free_text(payload.title)[:300]
     if not title:
@@ -2130,8 +2158,36 @@ def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user
     total_bytes = len(columns_json) + len(rows_json) + (len(visualization_json) if visualization_json else 0)
     if total_bytes > _MAX_TILE_BYTES:
         raise HTTPException(400, "Tile snapshot is too large to save")
+
+    # Refreshability capture (server-side only).
+    tile_connection_id = None
+    tile_sql_text = None
+    tile_question = None
+    if payload.query_log_id is not None:
+        qlog = db.query(QueryLog).filter(
+            QueryLog.id == payload.query_log_id,
+            QueryLog.user_id == current_user.id,   # IDOR: only the caller's own log
+        ).first()
+        if not qlog:
+            raise HTTPException(404, "Query not found")
+        session = db.query(ChatSession).get(qlog.session_id) if qlog.session_id else None
+        source_conn_id = session.connection_id if session else None
+        if source_conn_id is None:
+            raise HTTPException(404, "Query not found")
+        source_conn = db.query(Connection).get(source_conn_id)
+        if not source_conn or not user_can_access_connection(db, source_conn_id, current_user):
+            raise HTTPException(404, "Query not found")
+        # Only a successful query with a captured RAW SQL is safely re-runnable.
+        if qlog.status == "ok" and qlog.raw_generated_sql:
+            tile_connection_id = source_conn_id
+            tile_sql_text = qlog.raw_generated_sql
+            tile_question = qlog.question
+
     tile = DashboardTile(
         dashboard_id=dash.id,
+        connection_id=tile_connection_id,
+        sql_text=tile_sql_text,
+        question=tile_question,
         title=title,
         columns_json=columns_json,
         rows_json=rows_json,
@@ -2147,6 +2203,8 @@ def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user
         "rows": payload.rows,
         "visualization": payload.visualization,
         "created_at": tile.created_at.isoformat(),
+        "question": tile.question,
+        "refreshable": bool(tile.sql_text and tile.connection_id),
     }
 
 
@@ -2165,6 +2223,135 @@ def delete_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User = 
     db.delete(tile)
     db.commit()
     return {"deleted": True}
+
+
+def _serialize_tile(tile: DashboardTile) -> dict:
+    """Serialize a tile for a client response. NEVER includes sql_text (the raw,
+    un-redacted pre-filter SQL) — only the `refreshable` boolean derived from it."""
+    return {
+        "id": tile.id,
+        "title": tile.title,
+        "columns": json.loads(tile.columns_json),
+        "rows": json.loads(tile.rows_json),
+        "visualization": json.loads(tile.visualization_json) if tile.visualization_json else None,
+        "created_at": tile.created_at.isoformat(),
+        "question": tile.question,
+        "refreshable": bool(tile.sql_text and tile.connection_id),
+    }
+
+
+@app.post("/dashboards/{dashboard_id}/tiles/{tile_id}/refresh")
+def refresh_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    Re-run a refreshable tile's saved RAW query FROM SCRATCH for the CURRENT user
+    and overwrite its snapshot. This does NOT replay the frozen result — it
+    re-generates nothing (no LLM), but re-runs the full authorize+execute security
+    gate (_authorize_filter_execute) on the stored RAW pre-filter SQL: SELECT-only
+    re-validated, blocked tables AND columns re-checked (a column blocked AFTER the
+    tile was saved is now enforced), capabilities re-checked, and the CURRENT
+    user's row-level ownership filters re-applied. No summarize_result, no repair.
+
+    Any failure (validation/authorization/execution/risk, or the connection being
+    gone/moved/revoked) leaves the existing snapshot completely untouched — there
+    is no partial commit — and returns a clean 4xx.
+    """
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    tile = db.query(DashboardTile).filter(
+        DashboardTile.id == tile_id, DashboardTile.dashboard_id == dash.id
+    ).first()
+    if not tile:
+        raise HTTPException(404, "Tile not found")
+    if not tile.sql_text or not tile.connection_id:
+        raise HTTPException(400, "This tile has no saved query to refresh.")
+
+    # Connection must still exist, be in the caller's org (get_owned_connection:
+    # 404 for cross-org/deleted), and still be accessible to the caller's group.
+    conn = get_owned_connection(tile.connection_id, current_user, db)
+    if not user_can_access_connection(db, tile.connection_id, current_user):
+        raise HTTPException(403, "You don't have access to this connection")
+
+    # A refresh hits the customer DB — same per-user rate limit as /chat/query.
+    try:
+        rate_limiter.check(current_user.id)
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after_seconds)})
+
+    ctx = _load_access_context(db, conn, current_user)
+    try:
+        _safe_sql, result = _authorize_filter_execute(tile.sql_text, ctx, db, current_user)
+    except SQLValidationError as e:
+        raise HTTPException(400, f"Query blocked for safety: {e}")
+    except MissingIdentityMappingError as e:
+        raise HTTPException(403, str(e))
+    except QueryRiskError as e:
+        raise HTTPException(400, str(e))
+    except QueryExecutionError as e:
+        if _looks_like_permission_error(str(e)):
+            raise HTTPException(403, f"Access denied by the database: {e}")
+        raise HTTPException(400, f"Query refresh failed: {e}")
+
+    # Success — overwrite the snapshot only now (single commit, no partial state).
+    viz = plan_visualization(result["columns"], result["rows"])
+    tile.columns_json = json.dumps(result["columns"])
+    tile.rows_json = json.dumps(result["rows"])
+    tile.visualization_json = json.dumps(viz) if viz is not None else None
+    db.commit()
+    db.refresh(tile)
+    return _serialize_tile(tile)
+
+
+@app.patch("/dashboards/{dashboard_id}/tiles/{tile_id}/question")
+def update_dashboard_tile_question(dashboard_id: int, tile_id: int, payload: TileQuestionIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    Change a refreshable tile's question: the LLM regenerates SQL for the new
+    question, which is then run through the SAME authorize+execute gate as chat
+    (_run_generation_and_execute -> _authorize_filter_execute) — no summarize. On
+    success the tile's question, RAW sql_text (pre-filter), and snapshot are all
+    updated in one commit. Any failure leaves the tile completely unchanged.
+    """
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    tile = db.query(DashboardTile).filter(
+        DashboardTile.id == tile_id, DashboardTile.dashboard_id == dash.id
+    ).first()
+    if not tile:
+        raise HTTPException(404, "Tile not found")
+    if not tile.connection_id:
+        raise HTTPException(400, "This tile has no connection to query against.")
+
+    conn = get_owned_connection(tile.connection_id, current_user, db)
+    if not user_can_access_connection(db, tile.connection_id, current_user):
+        raise HTTPException(403, "You don't have access to this connection")
+
+    question = sanitize_free_text(payload.question)[:2000]
+    if not question:
+        raise HTTPException(422, "Question cannot be empty")
+
+    try:
+        rate_limiter.check(current_user.id)
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after_seconds)})
+
+    ctx = _load_access_context(db, conn, current_user)
+    try:
+        raw_sql, _safe_sql, result = _run_generation_and_execute(
+            db, conn, current_user, question, ctx
+        )
+    except LLMGenerationError as e:
+        raise HTTPException(502, f"AI service error: {e}")
+    except MissingIdentityMappingError as e:
+        raise HTTPException(403, str(e))
+    except (SQLValidationError, QueryRiskError, QueryExecutionError) as e:
+        raise HTTPException(400, f"Could not update the tile's question: {e}")
+
+    viz = plan_visualization(result["columns"], result["rows"])
+    tile.question = question
+    tile.sql_text = raw_sql   # RAW pre-row-level-filter SQL, server-side only
+    tile.columns_json = json.dumps(result["columns"])
+    tile.rows_json = json.dumps(result["rows"])
+    tile.visualization_json = json.dumps(viz) if viz is not None else None
+    db.commit()
+    db.refresh(tile)
+    return _serialize_tile(tile)
 
 
 class CapabilityIn(BaseModel):
@@ -2645,6 +2832,293 @@ def _persist_llm_calls(db: Session, log: QueryLog, llm_calls: list, current_user
         db.rollback()
 
 
+def _deterministic_summary(columns: list, rows: list) -> str:
+    """
+    A short, LLM-FREE one-line summary (row count + first few column names).
+    Used only for the WhatsApp reply-text fallback now that no code path sends
+    result rows to the LLM for summarization (the web UI computes the same thing
+    client-side in summarizeResultClientSide). Never sends any row data anywhere.
+    """
+    n = len(rows or [])
+    cols = list(columns or [])
+    if not cols:
+        return f"{n} row(s) returned."
+    shown = ", ".join(str(c) for c in cols[:4])
+    more = "…" if len(cols) > 4 else ""
+    return f"{n} row(s) returned across {len(cols)} column(s): {shown}{more}."
+
+
+class _AccessContext:
+    """
+    Everything the shared authorize+execute pipeline needs for one connection +
+    one user, loaded once. Bundled so chat_query, tile refresh, and edit-question
+    all run through the IDENTICAL security path (_validate_and_authorize /
+    _authorize_filter_execute) instead of each re-deriving blocked tables/columns
+    and row rules independently.
+
+    full_schema already has blocked tables stripped out; blocked_tables /
+    blocked_columns / row_rules are for the caller's own group.
+    """
+    __slots__ = ("conn", "engine", "full_schema", "table_row_counts",
+                 "blocked_tables", "blocked_columns", "row_rules", "own_row_tables")
+
+    def __init__(self, conn, engine, full_schema, table_row_counts,
+                 blocked_tables, blocked_columns, row_rules, own_row_tables):
+        self.conn = conn
+        self.engine = engine
+        self.full_schema = full_schema
+        self.table_row_counts = table_row_counts
+        self.blocked_tables = blocked_tables
+        self.blocked_columns = blocked_columns
+        self.row_rules = row_rules
+        self.own_row_tables = own_row_tables
+
+
+def _load_access_context(db: Session, conn: Connection, current_user: User) -> _AccessContext:
+    """Load schema + row-count + access-rule context for (conn, current_user).
+    Blocked tables are stripped from full_schema here so nothing downstream ever
+    sees them. Shared by chat/refresh/edit so all three see the same view."""
+    user_group = current_user.group
+    engine = engine_for_connection(conn)
+    full_schema = metadata_store.get_schema(db, conn.id, engine)
+    table_row_counts = metadata_store.get_row_counts(db, conn.id, engine)
+    blocked_tables = get_blocked_tables(db, conn.id, user_group)
+    if blocked_tables:
+        full_schema = {t: meta for t, meta in full_schema.items() if t not in blocked_tables}
+    blocked_columns = get_blocked_columns(db, conn.id, user_group)
+    row_rules = get_row_level_rules(db, conn.id, user_group)
+    own_row_tables = {r.table_name.lower() for r in row_rules}
+    return _AccessContext(conn, engine, full_schema, table_row_counts,
+                          blocked_tables, blocked_columns, row_rules, own_row_tables)
+
+
+def _validate_and_authorize(sql_to_check: str, ctx: _AccessContext, db: Session, current_user: User) -> str:
+    """
+    The full safety+authorization gate — SELECT-only, no blocked tables, no
+    blocked COLUMNS (SQL-level, the new gate), no hallucinated tables,
+    capability/row-limit checks, LIMIT enforcement. Module-level so the ORIGINAL
+    LLM SQL, a SQL Repair attempt, a tile refresh, and an edit-question all go
+    through the EXACT same checks — nothing gets a shortcut around security.
+    """
+    checked_sql = validate_select_only(sql_to_check)
+    check_no_blocked_tables(checked_sql, ctx.blocked_tables)
+    # SQL-level column-block enforcement (blocked columns were previously only
+    # stripped from the schema before the LLM — never enforced on the SQL itself).
+    _enforce_blocked_columns(checked_sql, ctx.blocked_columns, ctx.full_schema)
+
+    # Anti-hallucination guard: if the LLM referenced a table that doesn't exist
+    # in the real schema, don't execute it. Raised as QueryExecutionError so it
+    # flows into the SAME one-shot SQL Repair path as a real execution mistake.
+    unknown = find_unknown_tables(checked_sql, ctx.full_schema.keys())
+    if unknown:
+        raise QueryExecutionError(
+            f"Query references table(s) not in the schema: {', '.join(sorted(unknown))}. "
+            f"Use only tables that exist in the provided schema."
+        )
+
+    # Capability checks are per-table AND per-user (role default + any override).
+    effective_caps = get_effective_capabilities(db, ctx.conn.id, current_user)
+    wildcard_cap = effective_caps.get("*")
+    effective_max_rows = settings.MAX_ROWS
+
+    for table_name in ctx.full_schema.keys():
+        if not re.search(rf"\b{re.escape(table_name)}\b", checked_sql, re.IGNORECASE):
+            continue
+        cap = effective_caps.get(table_name, wildcard_cap)
+        if not cap:
+            continue  # no rule configured at all for this table -> unrestricted
+
+        # A table under an "own row only" rule is guaranteed scoped to the user's
+        # own data by row-level filtering below, so a no-WHERE / aggregate query
+        # on it isn't a bulk-list or cross-person risk and shouldn't be rejected.
+        skip_query_shape_checks = table_name.lower() in ctx.own_row_tables
+
+        if not skip_query_shape_checks:
+            if not cap["can_view_reports"] and contains_aggregate(checked_sql):
+                raise SQLValidationError(
+                    f"Report/summary-style queries (totals, averages, counts) aren't available "
+                    f"for your account on '{table_name}'. Ask about a specific record instead."
+                )
+            if not cap["can_bulk_list"] and not has_where_clause(checked_sql):
+                raise SQLValidationError(
+                    f"Listing all records from '{table_name}' isn't available for your account. "
+                    f"Ask about a specific person/record by name or ID instead."
+                )
+        if cap.get("max_rows") is not None:
+            effective_max_rows = min(effective_max_rows, cap["max_rows"])
+
+    return enforce_row_limit(checked_sql, effective_max_rows)
+
+
+def _authorize_filter_execute(sql_text: str, ctx: _AccessContext, db: Session, current_user: User):
+    """
+    Full pipeline from raw SQL to executed result: safety/authorization checks,
+    row-level ownership filtering, a defense-in-depth re-validation, cost check,
+    then execution. Reused by chat (original + repaired SQL), tile refresh, and
+    edit-question — every caller goes through every gate again, no shortcuts.
+    Returns (safe_sql, result).
+    """
+    checked_sql = _validate_and_authorize(sql_text, ctx, db, current_user)
+    relevant_row_rules = [
+        r for r in ctx.row_rules
+        if re.search(rf"\b{re.escape(r.table_name)}\b", checked_sql, re.IGNORECASE)
+    ]
+    checked_sql = apply_row_level_filters(checked_sql, relevant_row_rules, db, current_user.id, ctx.conn.id)
+    # Defense-in-depth: apply_row_level_filters string-interpolates admin-supplied
+    # Identity Mapping values into the SQL — re-run the SELECT-only gate on the
+    # FINAL text rather than trusting the rewrite.
+    checked_sql = validate_select_only(checked_sql)
+
+    # SQL Cost Estimator — AFTER row-level filtering (an ownership WHERE can turn a
+    # full-table scan into a single-row lookup; checking pre-filter would false-alarm).
+    risk = estimate_risk(checked_sql, list(ctx.full_schema.keys()), ctx.table_row_counts)
+    if risk["risk"] == "high":
+        raise QueryRiskError("; ".join(risk["warnings"]) + " Please refine your request (add filters or a smaller date range).")
+
+    result = execute_query(ctx.engine, checked_sql)
+    return checked_sql, result
+
+
+def _resolve_llm_for_user(db: Session, current_user: User, requested_model=None):
+    """Resolve (provider, model, api_key) for this user's org — an active
+    per-organization LLM override wins over any caller-requested model. Shared by
+    chat and edit-question so both bill the org's own account identically."""
+    org = db.query(Organization).get(current_user.organization_id) if current_user.organization_id else None
+    org_provider, org_model, org_api_key = resolve_org_llm(org)
+    if org_api_key:
+        provider_name, resolved_model = resolve_provider_and_model(org_provider, org_model)
+        logger.info("Using per-organization LLM override (org_id=%s, provider=%s) — global default bypassed",
+                    current_user.organization_id, provider_name)
+    else:
+        provider_name, resolved_model = resolve_provider_and_model(requested_model)
+    return provider_name, resolved_model, org_api_key
+
+
+def _build_generation_context(db: Session, conn: Connection, current_user: User,
+                              question: str, ctx: _AccessContext, session_id=None) -> str:
+    """
+    Schema linking + Semantic Layer assembly for a single question — the whole
+    "turn a question + this connection's schema/glossary/relationships/metrics
+    into an LLM context block" step. Factored out of chat_query so edit-question
+    (_run_generation_and_execute) builds the context exactly the same way.
+
+    Operates on ctx.full_schema (blocked tables already stripped) and passes
+    ctx.blocked_columns to schema_to_prompt_string so blocked columns never reach
+    the LLM. When session_id is given, prior successful turns are prepended for
+    follow-up resolution (chat uses this; edit-question passes None).
+    """
+    full_schema = ctx.full_schema
+    blocked_columns = ctx.blocked_columns
+    blocked_tables = ctx.blocked_tables
+
+    glossary_terms = [gt for gt in list_terms(db, conn.id) if gt.status == "confirmed"]
+    glossary_terms_by_table: dict[str, list[str]] = {}
+    for gt in glossary_terms:
+        entry = gt.term + (f" {gt.synonyms}" if gt.synonyms else "")
+        glossary_terms_by_table.setdefault(gt.table_name, []).append(entry)
+
+    all_confirmed_descriptions = db.query(TableDescription).filter(
+        TableDescription.connection_id == conn.id,
+        TableDescription.status == "confirmed",
+    ).all()
+    description_by_table = {d.table_name: d.description for d in all_confirmed_descriptions}
+
+    matched_terms = match_glossary_terms(question, glossary_terms)
+    glossary_text = glossary_to_prompt_string(matched_terms)
+    glossary_tables = [t for t in matched_table_names(matched_terms) if t in full_schema]
+
+    relevant_tables = retrieve_relevant_tables(
+        question, full_schema,
+        table_descriptions=description_by_table,
+        glossary_terms_by_table=glossary_terms_by_table,
+        max_tables=8,
+    )
+    for t in glossary_tables:
+        if t not in relevant_tables:
+            relevant_tables.append(t)
+
+    confirmed_rels = db.query(InferredRelationship).filter(
+        InferredRelationship.connection_id == conn.id,
+        InferredRelationship.status == "confirmed",
+    ).all()
+    relationship_lines = []
+    for r in confirmed_rels:
+        if r.from_table not in full_schema or r.to_table not in full_schema:
+            continue
+        if r.from_table in relevant_tables or r.to_table in relevant_tables:
+            relationship_lines.append(f"  RELATIONSHIP: {r.from_table}.{r.from_column} -> {r.to_table}.{r.to_column}")
+            for t in (r.from_table, r.to_table):
+                if t not in relevant_tables:
+                    relevant_tables.append(t)
+
+    schema_text = schema_to_prompt_string(full_schema, relevant_tables, blocked_columns)
+
+    table_description_lines = [f"- {t}: {description_by_table[t]}" for t in relevant_tables if t in description_by_table]
+
+    profile_row = db.query(SchemaProfile).get(conn.id)
+    if profile_row:
+        lookup_tables = set(lookup_table_names(json.loads(profile_row.profile_json)))
+        for t in relevant_tables:
+            if t in lookup_tables and t not in description_by_table:
+                table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
+
+    confirmed_metrics = db.query(BusinessMetric).filter(
+        BusinessMetric.connection_id == conn.id,
+        BusinessMetric.status == "confirmed",
+    ).all()
+    blocked_col_names = {c.lower() for cols in blocked_columns.values() for c in cols}
+    blocked_table_names = {t.lower() for t in blocked_tables} if blocked_tables else set()
+    blocked_terms = blocked_col_names | blocked_table_names
+    metric_lines = []
+    for m in confirmed_metrics:
+        if m.table_name and m.table_name.lower() not in {k.lower() for k in full_schema}:
+            continue
+        expr = m.sql_expression or ""
+        if any(re.search(rf"\b{re.escape(term)}\b", expr, re.IGNORECASE) for term in blocked_terms):
+            continue
+        line = f"- {m.name}" + (f" ({m.synonyms})" if m.synonyms else "") + f": {m.sql_expression}"
+        if m.description:
+            line += f" — {m.description}"
+        metric_lines.append(line)
+
+    semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines, metric_lines=metric_lines)
+
+    if session_id is not None:
+        recent_turns = get_recent_successful_turns(db, session_id, limit=3)
+        context_block = build_context_block(recent_turns)
+        if context_block:
+            semantic_context = f"{context_block}\n\n{semantic_context}"
+
+    return semantic_context
+
+
+def _run_generation_and_execute(db: Session, conn: Connection, current_user: User,
+                                question: str, ctx: _AccessContext, *,
+                                requested_model=None, session_id=None, call_sink=None):
+    """
+    The full generate path (schema linking, semantic context, generate_sql) +
+    _authorize_filter_execute for ONE question. Used by edit-question (PATCH
+    tile). Deliberately does NOT summarize, does NOT auto-suggest glossary terms,
+    and does NOT run the interactive one-shot SQL Repair loop — an edit-question
+    is a direct admin action, not the interactive chat flow. Returns
+    (raw_sql, safe_sql, result). Raises on clarification / generation / auth /
+    execution failure so the caller can surface a clean error and leave the tile
+    unchanged. Shares the SAME security gate (_authorize_filter_execute) as chat.
+    """
+    semantic_context = _build_generation_context(db, conn, current_user, question, ctx, session_id=session_id)
+    active_prompt = get_active_sql_prompt(db, current_user.organization_id)
+    provider_name, resolved_model, org_api_key = _resolve_llm_for_user(db, current_user, requested_model)
+    generation = generate_sql(question, semantic_context, model=resolved_model, provider=provider_name,
+                              system_prompt=active_prompt, call_sink=call_sink, api_key=org_api_key)
+    if generation["needs_clarification"]:
+        raise SQLValidationError(
+            generation.get("clarification_question") or "Could not generate a query for that question."
+        )
+    raw_sql = generation["sql"]
+    safe_sql, result = _authorize_filter_execute(raw_sql, ctx, db, current_user)
+    return raw_sql, safe_sql, result
+
+
 @app.post("/chat/query")
 def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
@@ -2657,8 +3131,6 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         raise HTTPException(404, "Connection not found")
     if not user_can_access_connection(db, payload.connection_id, current_user):
         raise HTTPException(403, "You don't have access to this connection")
-
-    user_group = current_user.group
 
     session = db.query(ChatSession).filter(
         ChatSession.id == payload.session_id,
@@ -2674,9 +3146,10 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
     log = QueryLog(session_id=payload.session_id, user_id=current_user.id, question=payload.question)
     # Per-LLM-call capture sink (super_admin observability, see LLMCallLog /
-    # _persist_llm_calls). generate_sql/summarize_result/repair_sql append one
+    # _persist_llm_calls). generate_sql and (on failure) repair_sql append one
     # meta dict per LLM call; the finally below persists them regardless of how
-    # this request exits (success, block, error, or exception).
+    # this request exits (success, block, error, or exception). No summary call
+    # is ever made anymore (result rows are never sent to the LLM).
     llm_calls: list = []
 
     try:
@@ -2694,161 +3167,26 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 response.pop("sql", None)
             return response
 
-        engine = engine_for_connection(conn)
+        # 2. Load the shared access context (schema with blocked tables stripped,
+        # row counts, blocked tables/columns, row-level rules) — the SAME context
+        # object the tile-refresh and edit-question paths use, so all three run the
+        # identical authorize+execute gate below.
+        ctx = _load_access_context(db, conn, current_user)
+        engine = ctx.engine
+        full_schema = ctx.full_schema  # reused for the clarification auto-glossary suggestion
+        row_rules = ctx.row_rules
 
-        # 2. Schema linking — Metadata Store gives us the (possibly cached) schema,
-        # then we strip blocked tables before anything downstream ever sees them.
-        full_schema = metadata_store.get_schema(db, conn.id, engine)
-        table_row_counts = metadata_store.get_row_counts(db, conn.id, engine)
-        blocked_tables = get_blocked_tables(db, conn.id, user_group)
-        if blocked_tables:
-            full_schema = {t: meta for t, meta in full_schema.items() if t not in blocked_tables}
-        blocked_columns = get_blocked_columns(db, conn.id, user_group)
-
-        # 2a. Pull ALL confirmed glossary terms and table descriptions for this
-        # connection up front (not just ones matching this question) — the Schema
-        # Retriever below needs the full set to score EVERY table's relevance
-        # correctly, including tables the question doesn't name explicitly but whose
-        # confirmed description/glossary terms make them relevant (e.g. "revenue" ->
-        # a table described as "tracks revenue" even though the word never appears
-        # in a column name).
-        glossary_terms = [gt for gt in list_terms(db, conn.id) if gt.status == "confirmed"]
-        glossary_terms_by_table: dict[str, list[str]] = {}
-        for gt in glossary_terms:
-            entry = gt.term + (f" {gt.synonyms}" if gt.synonyms else "")
-            glossary_terms_by_table.setdefault(gt.table_name, []).append(entry)
-
-        all_confirmed_descriptions = db.query(TableDescription).filter(
-            TableDescription.connection_id == conn.id,
-            TableDescription.status == "confirmed",
-        ).all()
-        description_by_table = {d.table_name: d.description for d in all_confirmed_descriptions}
-
-        # 2b. Business glossary — resolve domain terms (e.g. "TPA", "claim status") in
-        # THIS question specifically, so the LLM gets an explicit mapping even where
-        # retrieval alone might be ambiguous.
-        matched_terms = match_glossary_terms(payload.question, glossary_terms)
-        glossary_text = glossary_to_prompt_string(matched_terms)
-        glossary_tables = [t for t in matched_table_names(matched_terms) if t in full_schema]
-
-        # 2c. Schema Retriever (RAG stage) — TF-IDF ranking over table name + columns
-        # + confirmed description + confirmed glossary terms. This is what makes the
-        # system viable on large schemas: only the top-scoring tables get sent to the
-        # LLM, not the entire schema (which stops being an option at real enterprise
-        # scale — thousands of tables just won't fit in a prompt, cost or context-wise).
-        relevant_tables = retrieve_relevant_tables(
-            payload.question, full_schema,
-            table_descriptions=description_by_table,
-            glossary_terms_by_table=glossary_terms_by_table,
-            max_tables=8,
+        # 2a-2e. Schema linking + Semantic Layer + Conversation Context — factored
+        # into _build_generation_context (shared verbatim with edit-question).
+        semantic_context = _build_generation_context(
+            db, conn, current_user, payload.question, ctx, session_id=payload.session_id
         )
-        for t in glossary_tables:
-            if t not in relevant_tables:
-                relevant_tables.append(t)
 
-        # 2c. Confirmed inferred relationships — joins the Relationship Analyzer found by
-        # naming convention where the client DB has no declared FK constraint, and an
-        # admin has explicitly reviewed and confirmed. Only "confirmed" rows are ever
-        # used here — "suggested"/"rejected" never reach the LLM. Pull in the joined
-        # table on the other side too, so the LLM actually sees both tables' columns.
-        confirmed_rels = db.query(InferredRelationship).filter(
-            InferredRelationship.connection_id == conn.id,
-            InferredRelationship.status == "confirmed",
-        ).all()
-        relationship_lines = []
-        for r in confirmed_rels:
-            if r.from_table not in full_schema or r.to_table not in full_schema:
-                continue  # table since blocked for this role, or renamed/dropped since analysis
-            if r.from_table in relevant_tables or r.to_table in relevant_tables:
-                relationship_lines.append(f"  RELATIONSHIP: {r.from_table}.{r.from_column} -> {r.to_table}.{r.to_column}")
-                for t in (r.from_table, r.to_table):
-                    if t not in relevant_tables:
-                        relevant_tables.append(t)
-
-        schema_text = schema_to_prompt_string(full_schema, relevant_tables, blocked_columns)
-
-        # 2d. Table-level business-purpose descriptions (Semantic Layer) — reuse the
-        # full confirmed set already fetched in step 2a, filtered to just the tables
-        # actually being sent this round.
-        table_description_lines = [f"- {t}: {description_by_table[t]}" for t in relevant_tables if t in description_by_table]
-
-        # Schema Profiler hint — for tables flagged as lookup/reference tables that
-        # don't already have a confirmed business description, tell the LLM anyway;
-        # knowing "this is a small reference/lookup table" helps it reason about
-        # joins and filtering even without a human-written description yet.
-        profile_row = db.query(SchemaProfile).get(conn.id)
-        if profile_row:
-            lookup_tables = set(lookup_table_names(json.loads(profile_row.profile_json)))
-            for t in relevant_tables:
-                if t in lookup_tables and t not in description_by_table:
-                    table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
-
-        # 2e. Business Metrics (KPI layer) — canonical aggregate formulas an admin
-        # has confirmed. Only "confirmed" rows reach the LLM (suggested/rejected
-        # never do), mirroring the relationships/glossary discipline. The formula
-        # is prompt-only text; the generated SQL is still gated by sql_validator.py.
-        confirmed_metrics = db.query(BusinessMetric).filter(
-            BusinessMetric.connection_id == conn.id,
-            BusinessMetric.status == "confirmed",
-        ).all()
-        # Flatten the group's blocked columns/tables so a metric FORMULA can't
-        # silently re-introduce something column/row-level security hid. Column
-        # security here is enforced by prompt-omission (the column is stripped
-        # from the schema text), so a metric line like "payroll: SUM(salary)"
-        # would otherwise hand the LLM a blocked column back — and there is no
-        # downstream column re-check on the generated SQL. We word-boundary match
-        # the formula against both blocked column names and blocked table names.
-        blocked_col_names = {c.lower() for cols in blocked_columns.values() for c in cols}
-        blocked_table_names = {t.lower() for t in blocked_tables} if blocked_tables else set()
-        blocked_terms = blocked_col_names | blocked_table_names
-        metric_lines = []
-        for m in confirmed_metrics:
-            # Blocked-table guard (mirror relationship_lines): if the metric is
-            # anchored to a table this role can't see (already stripped from
-            # full_schema above), don't leak its formula. Case-insensitive to
-            # match how access rules resolve table names. Metrics with no
-            # table_name (multi-join / schema-wide) fall through to the formula
-            # scan below.
-            if m.table_name and m.table_name.lower() not in {k.lower() for k in full_schema}:
-                continue
-            # Formula-content guard: skip any metric whose SQL expression names a
-            # column or table blocked for this group, regardless of table_name.
-            expr = m.sql_expression or ""
-            if any(re.search(rf"\b{re.escape(term)}\b", expr, re.IGNORECASE) for term in blocked_terms):
-                continue
-            line = f"- {m.name}" + (f" ({m.synonyms})" if m.synonyms else "") + f": {m.sql_expression}"
-            if m.description:
-                line += f" — {m.description}"
-            metric_lines.append(line)
-
-        semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines, metric_lines=metric_lines)
-
-        # Conversation Context — lets a follow-up like "sirf Riyadh wale" resolve
-        # against the previous question/SQL in this session. Only prior SUCCESSFUL
-        # turns are used (get_recent_successful_turns filters status="ok") — a
-        # blocked/errored prior attempt shouldn't shape how a new question is read.
-        recent_turns = get_recent_successful_turns(db, payload.session_id, limit=3)
-        context_block = build_context_block(recent_turns)
-        if context_block:
-            semantic_context = f"{context_block}\n\n{semantic_context}"
-
-        # 3. Ask the LLM for SQL (or a clarifying question)
+        # 3. Ask the LLM for SQL (or a clarifying question). Provider/model/api_key
+        # resolution (incl. any per-organization LLM override) is shared via
+        # _resolve_llm_for_user.
         active_prompt = get_active_sql_prompt(db, current_user.organization_id)
-
-        # Per-organization LLM override: if the querying user's org has its own
-        # provider + API key configured, use them (the org uses/pays for its own
-        # LLM account). super_admin may have organization_id=None -> org=None ->
-        # resolve_org_llm returns all-None -> the global default path below is used.
-        org = db.query(Organization).get(current_user.organization_id) if current_user.organization_id else None
-        org_provider, org_model, org_api_key = resolve_org_llm(org)
-        if org_api_key:
-            # PRECEDENCE: an active org override WINS over payload.model — this
-            # guarantees the org's own paid account/provider is what's billed,
-            # rather than the caller steering the request onto a different model.
-            provider_name, resolved_model = resolve_provider_and_model(org_provider, org_model)
-            logger.info("Using per-organization LLM override (org_id=%s, provider=%s) — global default bypassed", current_user.organization_id, provider_name)
-        else:
-            provider_name, resolved_model = resolve_provider_and_model(payload.model)
+        provider_name, resolved_model, org_api_key = _resolve_llm_for_user(db, current_user, payload.model)
         try:
             generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt, call_sink=llm_calls, api_key=org_api_key)
         except LLMGenerationError as e:
@@ -2890,103 +3228,17 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
             return {"needs_clarification": True, "clarification_question": generation["clarification_question"]}
 
-        # 4. Validate — SELECT-only, no chaining, no destructive keywords, no blocked tables
-        row_rules = get_row_level_rules(db, conn.id, user_group)
-        own_row_tables = {r.table_name.lower() for r in row_rules}
-
-        def _validate_and_authorize(sql_to_check: str) -> str:
-            """
-            The full safety+authorization gate — SELECT-only, no blocked tables,
-            capability/row-limit checks, LIMIT enforcement. Factored out so BOTH the
-            original LLM-generated SQL and any SQL Repair attempt go through the
-            EXACT same checks — repair never gets a shortcut around security.
-            """
-            checked_sql = validate_select_only(sql_to_check)
-            check_no_blocked_tables(checked_sql, blocked_tables)
-
-            # Anti-hallucination guard: if the LLM referenced a table that doesn't
-            # exist in the real schema, don't execute it (a bogus table usually
-            # means an invented answer, or at best a confusing raw DB error). Raise
-            # as a QueryExecutionError so it flows into the SAME one-shot SQL Repair
-            # path as a real execution mistake — repair gets the actual schema and
-            # can correct the table name instead of us returning garbage.
-            unknown = find_unknown_tables(checked_sql, full_schema.keys())
-            if unknown:
-                raise QueryExecutionError(
-                    f"Query references table(s) not in the schema: {', '.join(sorted(unknown))}. "
-                    f"Use only tables that exist in the provided schema."
-                )
-
-            # Capability checks are per-table AND per-user (role default + any
-            # individual override). A role can set a specific table's rule, OR a
-            # "*" wildcard that applies to every table that doesn't have its own
-            # specific rule — specific-table rules always win over the wildcard.
-            effective_caps = get_effective_capabilities(db, conn.id, current_user)
-            wildcard_cap = effective_caps.get("*")
-            effective_max_rows = settings.MAX_ROWS
-
-            for table_name in full_schema.keys():
-                if not re.search(rf"\b{re.escape(table_name)}\b", checked_sql, re.IGNORECASE):
-                    continue
-                cap = effective_caps.get(table_name, wildcard_cap)
-                if not cap:
-                    continue  # no rule configured at all for this table -> unrestricted
-
-                # If this table already has an "own row only" rule, row-level filtering
-                # (step 5 below) guarantees the result is scoped to just this user's own
-                # data no matter how the question was phrased — so a query with no WHERE
-                # clause (e.g. "my total salary", which the LLM correctly leaves unfiltered
-                # per instructions) isn't actually a bulk-list or cross-person aggregate risk,
-                # and shouldn't be rejected by those checks.
-                skip_query_shape_checks = table_name.lower() in own_row_tables
-
-                if not skip_query_shape_checks:
-                    if not cap["can_view_reports"] and contains_aggregate(checked_sql):
-                        raise SQLValidationError(
-                            f"Report/summary-style queries (totals, averages, counts) aren't available "
-                            f"for your account on '{table_name}'. Ask about a specific record instead."
-                        )
-                    if not cap["can_bulk_list"] and not has_where_clause(checked_sql):
-                        raise SQLValidationError(
-                            f"Listing all records from '{table_name}' isn't available for your account. "
-                            f"Ask about a specific person/record by name or ID instead."
-                        )
-                # Most restrictive max_rows wins if multiple tables/rules apply to one query.
-                if cap.get("max_rows") is not None:
-                    effective_max_rows = min(effective_max_rows, cap["max_rows"])
-
-            return enforce_row_limit(checked_sql, effective_max_rows)
-
-        def _authorize_filter_execute(sql_text: str):
-            """
-            Full pipeline from raw SQL to executed result: safety/authorization
-            checks, row-level ownership filtering, then execution. Reused for both
-            the original LLM output and (if needed) a single SQL Repair attempt —
-            a repaired query gets no shortcuts, it goes through every gate again.
-            """
-            checked_sql = _validate_and_authorize(sql_text)
-            relevant_row_rules = [r for r in row_rules if re.search(rf"\b{re.escape(r.table_name)}\b", checked_sql, re.IGNORECASE)]
-            checked_sql = apply_row_level_filters(checked_sql, relevant_row_rules, db, current_user.id, conn.id)
-            # Defense-in-depth: apply_row_level_filters rewrites/wraps the SQL by
-            # string-interpolating admin-supplied Identity Mapping values into it
-            # — re-run the SELECT-only gate on the FINAL text rather than trusting
-            # that the rewrite could never introduce anything the LLM's original
-            # output wouldn't have passed.
-            checked_sql = validate_select_only(checked_sql)
-
-            # SQL Cost Estimator — checked AFTER row-level filtering, since a rule
-            # that injects an ownership WHERE clause genuinely does reduce a
-            # would-be full-table-scan to a single-row lookup; checking the
-            # pre-filter SQL would produce a false "missing WHERE" alarm in that case.
-            risk = estimate_risk(checked_sql, list(full_schema.keys()), table_row_counts)
-            if risk["risk"] == "high":
-                raise QueryRiskError("; ".join(risk["warnings"]) + " Please refine your request (add filters or a smaller date range).")
-
-            result = execute_query(engine, checked_sql)
-            return checked_sql, result
-
+        # 4. Validate + authorize + row-filter + execute — SELECT-only, no blocked
+        # tables, no blocked COLUMNS, no hallucinated tables, capability/row-limit
+        # checks, row-level ownership filtering, cost check. This is the SHARED,
+        # module-level pipeline (_authorize_filter_execute) that the tile-refresh
+        # and edit-question paths also run through — one security path for all.
+        # `executed_raw_sql` tracks the RAW pre-row-level-filter SQL that actually
+        # ran (the original LLM SQL, or the repaired SQL on a successful repair) so
+        # it can be persisted as QueryLog.raw_generated_sql for refreshable tiles.
+        executed_raw_sql = generation["sql"]
         try:
-            safe_sql, result = _authorize_filter_execute(generation["sql"])
+            safe_sql, result = _authorize_filter_execute(generation["sql"], ctx, db, current_user)
         except SQLValidationError as e:
             log.status = "blocked"
             log.generated_sql = generation["sql"]
@@ -3045,7 +3297,10 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 raise HTTPException(400, f"Query execution failed: {e}")
 
             try:
-                safe_sql, result = _authorize_filter_execute(repair_result["sql"])
+                safe_sql, result = _authorize_filter_execute(repair_result["sql"], ctx, db, current_user)
+                # The REPAIRED SQL is what actually ran — capture it as the raw SQL
+                # for a refreshable tile, NOT the broken original.
+                executed_raw_sql = repair_result["sql"]
                 log.error_message = f"Auto-repaired: {repair_result.get('reason', '')}"
             except (SQLValidationError, MissingIdentityMappingError, QueryExecutionError, QueryRiskError):
                 # Repair's fix didn't actually work either — surface the ORIGINAL
@@ -3058,22 +3313,19 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 db.commit()
                 raise HTTPException(400, f"Query execution failed: {e}")
 
-        # 7. Summarize + cache + log
-        if conn.send_result_rows_to_llm:
-            summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel, call_sink=llm_calls, api_key=org_api_key)
-        else:
-            # Privacy control (models.py:Connection.send_result_rows_to_llm, see
-            # PRIVACY.md) — this connection has opted out of sending result rows to
-            # the LLM provider. summarize_result() is skipped entirely (it's the
-            # only thing that would transmit them), and `summary` is left None —
-            # the frontend computes a summary client-side from the already-returned
-            # columns/rows instead (see src/App.jsx's `send()`).
-            summary = None
+        # 7. Cache + log. No LLM summary is ever produced anymore — result rows are
+        # never sent to the LLM provider (the web UI computes a summary client-side
+        # from the already-returned columns/rows; WhatsApp uses _deterministic_summary).
+        # `summary` is always None. Connection.send_result_rows_to_llm is retained
+        # but now moot — see its docstring and PRIVACY.md.
+        summary = None
         viz = plan_visualization(result["columns"], result["rows"])
         set_cache(db, conn.id, current_user.id, payload.question, safe_sql, result["columns"], result["rows"], summary)
 
         log.status = "ok"
         log.generated_sql = safe_sql
+        # RAW pre-row-level-filter SQL captured server-side for refreshable tiles.
+        log.raw_generated_sql = executed_raw_sql
         log.row_count = result["row_count"]
         db.add(log)
         db.commit()

@@ -79,3 +79,62 @@ def test_has_where_clause_true():
 
 def test_has_where_clause_false_for_bulk_query():
     assert has_where_clause("SELECT * FROM claims") is False
+
+
+# --- Blocked-column gate (_enforce_blocked_columns) ---
+# Regression pins for the comma/implicit-join bypass: the gate must scan the
+# WHOLE SQL for a blocked table (like check_no_blocked_tables), not just the
+# identifier right after FROM/JOIN, or a comma join smuggles blocked columns.
+
+from app.sql_validator import _enforce_blocked_columns
+
+_BLOCKED = {"employees": ["salary"]}
+
+
+def test_blocked_column_named_directly_is_rejected():
+    with pytest.raises(SQLValidationError):
+        _enforce_blocked_columns("SELECT e.salary FROM employees e", _BLOCKED)
+
+
+def test_blocked_column_via_explicit_join_is_rejected():
+    with pytest.raises(SQLValidationError):
+        _enforce_blocked_columns(
+            "SELECT o.id, e.salary FROM orders o JOIN employees e ON o.emp_id=e.id", _BLOCKED)
+
+
+def test_blocked_column_via_comma_join_is_rejected():
+    # The bypass the reviewer found: employees is comma-joined, not first-after-FROM.
+    with pytest.raises(SQLValidationError):
+        _enforce_blocked_columns(
+            "SELECT e.salary FROM orders o, employees e WHERE o.emp_id=e.id", _BLOCKED)
+
+
+def test_star_over_comma_joined_blocked_table_is_rejected():
+    # SELECT * on a query that reads a blocked-column table (via comma join) must reject.
+    with pytest.raises(SQLValidationError):
+        _enforce_blocked_columns(
+            "SELECT * FROM orders o, employees e WHERE o.emp_id=e.id", _BLOCKED)
+
+
+def test_alias_star_over_comma_joined_blocked_table_is_rejected():
+    with pytest.raises(SQLValidationError):
+        _enforce_blocked_columns("SELECT e.* FROM orders o, employees e", _BLOCKED)
+
+
+def test_blocked_column_in_aggregate_is_rejected():
+    with pytest.raises(SQLValidationError):
+        _enforce_blocked_columns("SELECT SUM(salary) FROM employees", _BLOCKED)
+
+
+def test_no_blocked_rules_is_noop():
+    # No configured blocks -> never rejects, even a star.
+    _enforce_blocked_columns("SELECT * FROM orders o, employees e", {})
+
+
+def test_star_on_unblocked_table_is_allowed():
+    # A star that touches NO blocked-column table must NOT be over-rejected.
+    _enforce_blocked_columns("SELECT * FROM orders", _BLOCKED)
+
+
+def test_query_not_touching_blocked_table_is_allowed():
+    _enforce_blocked_columns("SELECT id, name FROM orders WHERE id = 1", _BLOCKED)

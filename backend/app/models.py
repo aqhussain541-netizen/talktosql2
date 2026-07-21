@@ -96,14 +96,16 @@ class Connection(Base):
     encrypted_extra_secret = Column(String, nullable=True)
     status = Column(String, default="unknown")      # connected | error | unknown
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
-    # Privacy control (per-tenant — a "tenant" in this app is a connection,
-    # i.e. one customer's database): when True (default), result rows are sent
-    # to the LLM provider to generate the plain-language summary. When False,
-    # summarize_result() is never called for this connection — a deterministic,
-    # non-LLM summary (row count + column names) is used instead, so actual
-    # customer data never leaves this backend for that step. Does NOT affect
-    # SQL generation itself, which only ever sends the question + schema, never
-    # row data — see PRIVACY.md.
+    # Privacy control — RETAINED FOR BACKWARD COMPATIBILITY, NOW MOOT. Historically
+    # this gated whether result rows were sent to the LLM provider to generate a
+    # plain-language summary. As of the "refreshable saved queries" change, NO code
+    # path sends result rows to the LLM anymore — the summary is always computed
+    # deterministically (row count + column names), client-side on the web and via
+    # _deterministic_summary() for WhatsApp. This column and its PATCH endpoint are
+    # kept so existing deployments/tests don't break, but the flag no longer changes
+    # any behavior: result rows never leave this backend for summarization either
+    # way. SQL generation itself only ever sends the question + schema, never row
+    # data — see PRIVACY.md.
     send_result_rows_to_llm = Column(Boolean, default=True)
 
 
@@ -169,7 +171,15 @@ class QueryLog(Base):
     session_id = Column(Integer, ForeignKey("chat_sessions.id"))
     user_id = Column(Integer, ForeignKey("users.id"))
     question = Column(Text, nullable=False)
-    generated_sql = Column(Text)
+    generated_sql = Column(Text)     # the POST-row-level-filter safe_sql that actually ran (audit)
+    # The RAW LLM-generated SQL BEFORE apply_row_level_filters — the honest,
+    # re-authorizable query. This is what a refreshable Dashboard tile captures
+    # (server-side, never from the client) so that a refresh re-runs the pipeline
+    # from scratch (re-validating blocked tables/columns, capabilities, and
+    # re-applying the CURRENT user's row-level filters) instead of replaying an
+    # already-filtered snapshot. On a successful repair, this holds the REPAIRED
+    # raw SQL (the one that actually ran), not the broken original.
+    raw_generated_sql = Column(Text, nullable=True)
     status = Column(String)          # ok | blocked | error
     error_message = Column(Text, nullable=True)
     row_count = Column(Integer, default=0)
@@ -467,10 +477,24 @@ class DashboardTile(Base):
 
     Privacy: rows_json holds actual result rows at rest — see the Dashboard
     docstring and PRIVACY.md.
+
+    Refreshable tiles: when a tile is saved from a chat result whose QueryLog
+    captured raw_generated_sql (status "ok"), we also store connection_id +
+    sql_text (the RAW pre-row-level-filter LLM SQL) + question. A refresh then
+    re-runs that RAW SQL through the FULL authorize+execute pipeline from scratch
+    for the CURRENT user (re-validating blocked tables/columns, capabilities, and
+    re-applying the user's own row-level filters), and overwrites the snapshot.
+    These three columns are nullable and ADD-COLUMN self-migrated — a legacy tile
+    (all NULL) is simply not refreshable and keeps its frozen snapshot. sql_text
+    is NEVER returned to any client (see get_dashboard's serializer).
     """
     __tablename__ = "dashboard_tiles"
     id = Column(Integer, primary_key=True)
     dashboard_id = Column(Integer, ForeignKey("dashboards.id"), index=True)
+    # Refreshability metadata — all nullable; NULL = legacy snapshot-only tile.
+    connection_id = Column(Integer, ForeignKey("connections.id"), nullable=True)
+    sql_text = Column(Text, nullable=True)       # RAW pre-row-level-filter LLM SQL (server-captured, never client-supplied)
+    question = Column(Text, nullable=True)       # the natural-language question that produced this tile
     title = Column(String, nullable=False)
     columns_json = Column(Text, nullable=False)
     rows_json = Column(Text, nullable=False)

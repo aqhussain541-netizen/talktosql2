@@ -13,17 +13,22 @@ replacement for it.
 ## 1. What gets sent to the LLM provider
 
 QueryFloor uses an LLM (configured via `GROQ_API_KEY`/`GROQ_MODEL` — see
-`backend/app/sql_generator.py`) for two distinct steps in the query pipeline,
-and they send different things:
+`backend/app/sql_generator.py`) in the query pipeline, and **only ever sends the
+question text plus schema context — never result row data**:
 
 | Step | What's sent | What's NOT sent |
 |---|---|---|
 | **SQL generation** (`generate_sql`) | The user's question text, plus the *schema context* — table/column names, business glossary terms, relationship descriptions, table-purpose descriptions | Actual row data. This step runs before any query executes — there is no result data yet to send. |
-| **Result summarization** (`summarize_result`) | The question, the result **column names**, and a sample of the actual **result rows** (up to 15) | Nothing beyond that — the raw HTTP response body of the LLM call is not stored anywhere except transiently by the LLM provider per their own policy |
+| **SQL repair** (`repair_sql`, only on an execution error) | The question, the failing SQL, the DB error message, and the same schema context as above | Actual row data. |
 
-**The result-summarization step is the one that sends real customer data** —
-whatever's actually in the rows a query returns. If that's sensitive to a
-customer, see §3 for how to turn it off per-connection.
+**No result rows are ever sent to the LLM.** The old "result summarization"
+step (`summarize_result`) that sent up to 15 real result rows to the provider
+has been removed from the pipeline entirely — the plain-language summary is now
+computed deterministically from data already in the browser
+(`summarizeResultClientSide` in `src/App.jsx`) or, for WhatsApp, by a local
+non-LLM helper (`_deterministic_summary` in `backend/app/main.py`). This is a
+strict privacy improvement: the one step that used to transmit real customer
+row data no longer exists.
 
 The LLM endpoint itself is configurable (`GROQ_BASE_URL` in `.env`) — nothing
 in this codebase assumes traffic must go to one fixed regional endpoint.
@@ -43,25 +48,20 @@ provider's API data-usage policy directly, and get that in writing (typically
 via their enterprise/business terms) before relying on it for any customer
 that cares about this.
 
-## 3. Per-connection control: `send_result_rows_to_llm`
+## 3. Per-connection control: `send_result_rows_to_llm` (retained but now MOOT)
 
-Every connection (each customer's own database, see §4) has a
-`send_result_rows_to_llm` setting, **default `true`**:
+Every connection (each customer's own database, see §4) still has a
+`send_result_rows_to_llm` setting (**default `true`**), and its
+`PATCH /connections/{id}/privacy-settings` endpoint still works — but as of the
+"refreshable saved queries" change it **no longer changes any behavior**.
+Because no code path sends result rows to the LLM at all anymore (§1), the flag
+is now a no-op either way: result rows never leave this backend for
+summarization regardless of its value. The column and endpoint are kept only for
+backward compatibility (existing deployments/integrations that set it) — you can
+safely ignore this setting.
 
-- **`true`** (default): result rows are sent to the LLM for the plain-language
-  summary, as described in §1.
-- **`false`**: `summarize_result()` is never called for this connection —
-  result rows never reach the LLM for that step. The frontend computes a
-  simple summary itself instead, purely from data already in the browser (row
-  count + column names — see `src/App.jsx`'s `summarizeResultClientSide`).
-
-This does **not** affect SQL generation (§1) — that step never sends row data
-regardless of this setting, since there's no result yet at that point in the
-pipeline.
-
-Toggle it per connection in the admin UI (Connections list — "Rows → LLM: on/off"),
-or via `PATCH /connections/{id}/privacy-settings`. Set the default at creation
-time with `send_result_rows_to_llm: false` in the `POST /connections` body.
+This never affected SQL generation (§1), and there is nothing left for it to
+gate.
 
 ## 4. Tenant isolation
 
@@ -86,14 +86,23 @@ several independent layers:
 - **Dashboard tiles** — the Dashboards feature saves a *snapshot* of a query
   result (columns + rows + visualization JSON) as a tile at save time
   (`dashboards`/`dashboard_tiles` tables). This stores actual result rows **at
-  rest** — the same row-data-at-rest class as `LLMCallLog`'s captured summary
-  rows. Dashboards are **private per-user**: every read and write filters by
-  `user_id` at the query level, so cross-user *and* cross-org access both
-  return 404 (same IDOR posture as chat history above), and the
-  `organization_id` on a dashboard is stamped from the owning user, never
-  trusted from request input. There is **no automatic retention/scrub sweep for
-  dashboard tiles yet** — a tile keeps its snapshotted rows until the owning
-  user deletes the tile or its dashboard.
+  rest** — the same row-data-at-rest class as before. Dashboards are **private
+  per-user**: every read and write filters by `user_id` at the query level, so
+  cross-user *and* cross-org access both return 404 (same IDOR posture as chat
+  history above), and the `organization_id` on a dashboard is stamped from the
+  owning user, never trusted from request input. There is **no automatic
+  retention/scrub sweep for dashboard tiles yet** — a tile keeps its snapshotted
+  rows until the owning user deletes the tile or its dashboard.
+  - **Refreshable tiles**: a tile saved from a chat result also stores the RAW
+    generated SQL (`dashboard_tiles.sql_text`) and its connection, captured
+    **server-side** from the user's own `QueryLog` (never supplied by the
+    client, which only ever sees the redacted post-filter SQL). This raw SQL is
+    **never returned to any client** — only a `refreshable` boolean is exposed.
+    A refresh re-runs that SQL through the full authorize+execute security gate
+    from scratch for the current user (re-checking blocked tables/columns,
+    capabilities, and re-applying the user's row-level filters), so a tile can
+    never surface data the current user isn't presently allowed to see, even if
+    access rules changed after the tile was saved.
 
 ## 5. Encryption
 

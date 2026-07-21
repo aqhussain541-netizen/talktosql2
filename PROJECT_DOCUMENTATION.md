@@ -48,7 +48,7 @@ Result + Summary
 
 **Key design principle**: every LLM-assisted step (Relationship Analyzer, Business Glossary Generator, Semantic Layer) produces *suggestions only*. Nothing reaches a real query until an admin reviews and confirms it in the UI. This prevents an LLM hallucination from silently corrupting how the system understands the customer's data.
 
-**Privacy note**: the question text and result rows sent to the LLM travel to a third-party API — see `PRIVACY.md` for exactly what's sent at each step and the per-connection `send_result_rows_to_llm` control.
+**Privacy note**: only the question text and schema context are sent to the LLM — **result rows are never sent** (the old summarization step that did has been removed). See `PRIVACY.md` for exactly what's sent at each step; the per-connection `send_result_rows_to_llm` flag is retained but now moot.
 
 ---
 
@@ -105,7 +105,8 @@ This is **not** the customer's data — it's QueryFloor's own operational databa
 | `access_rules` | Row/column visibility rules per group per connection |
 | `role_capabilities` / `user_capability_overrides` | Feature-level permission gating |
 | `user_identity_map` | Maps a QueryFloor user to their identity in the customer's own data (for "my own records" style rules) |
-| `chat_sessions` / `queries` (QueryLog) | Chat history + full audit trail (question, generated SQL, tokens used, status) |
+| `chat_sessions` / `queries` (QueryLog) | Chat history + full audit trail (question, post-filter `generated_sql`, the RAW pre-row-level-filter `raw_generated_sql` used for refreshable tiles, tokens used, status) |
+| `dashboards` / `dashboard_tiles` | Private per-user saved result tiles; a tile can be **refreshable** — it stores the source connection + RAW generated SQL (`sql_text`, server-captured, never client-supplied, never returned to any client) + question, so it can be re-run through the full security gate |
 | `query_cache` | Cached results for repeated identical queries |
 | `app_settings` | Key-value store — currently used for the admin-editable SQL system prompt |
 | `business_glossary_terms` | Domain term → table/column mappings (status: suggested/confirmed/rejected) |
@@ -239,7 +240,7 @@ VITE_API_URL=https://your-backend-domain.com
 
 ## 9. Testing
 
-### Backend — pytest (`backend/tests/`), **159 tests, all passing**
+### Backend — pytest (`backend/tests/`), **367 tests, all passing**
 
 | File | Covers |
 |---|---|
@@ -255,7 +256,8 @@ VITE_API_URL=https://your-backend-domain.com
 | `test_input_sanitization.py` | SQL-injection-shaped table/column/owner-column names rejected (422); oversized/empty chat questions rejected; short passwords rejected |
 | `test_sso.py` | OIDC SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
 | `test_saml.py` | SAML SSO disabled by default; full ACS flow with `saml.process_response` mocked — new-user provisioning, link-by-email, disabled-account rejection, missing/invalid RelayState; PLUS two tests with nothing mocked — real signature verification against a self-signed test IdP cert, and an XML Signature Wrapping regression-pin test (a two-Assertion Response is rejected outright) |
-| `test_privacy_settings.py` | `send_result_rows_to_llm` defaults to `true`; settable at creation and via `PATCH /connections/{id}/privacy-settings` (admin-only); a real `/chat/query` call (LLM calls mocked) proves `summarize_result` is skipped entirely when the flag is off and still called when it's on |
+| `test_privacy_settings.py` | `send_result_rows_to_llm` defaults to `true`, is settable at creation and via `PATCH /connections/{id}/privacy-settings` (admin-only) — but is now MOOT: a real `/chat/query` proves `summarize_result` is NEVER called and `summary` is `None` regardless of the flag |
+| `test_tile_refresh.py` | Refreshable dashboard tiles: server-side capture of RAW SQL from the owner's `QueryLog`; refresh returns fresh rows with NO LLM call; a newly-added blocked-column rule (SQL-level gate) or own_row rule is re-enforced on refresh; deleted-connection / legacy-NULL / tampered-non-SELECT all fail cleanly and preserve the snapshot; cross-user AND cross-org refresh/edit → 404; edit-question regenerates SQL through the same security gate, never summarizes |
 | `test_cloud_connectors.py` | Snowflake/BigQuery connectors with NO real drivers installed (fake driver modules via `sys.modules`, mocked `create_engine`/`event.listens_for`): Snowflake URL carries account/warehouse/schema/role; BigQuery passes decrypted `credentials_info`; missing-driver → clear ValueError; service-account JSON encrypted at rest + round-trips; serialization never leaks password/secret; the two new columns self-migrate preserving old rows; `probe_read_only` for BigQuery returns "unknown" without touching the engine; conditional field validation → 400 |
 | *(all other existing test files)* | Schema profiling, embeddings, conversation context, learning store, metadata store, permission-error detection, schema retriever, SQL cost estimator, SQL repair, viz planner |
 
@@ -287,7 +289,7 @@ This spins up a real backend (isolated `backend/e2e_test.db`, deleted and recrea
 - **Query timeout** has real server-side cancellation for Postgres/MySQL only; other dialects (MSSQL, SQLite) rely on a wall-clock cutoff (hard-capped at 30s) that protects the API from hanging but can't guarantee the DB-side query stops running.
 - **SAML SSO is SP-initiated only** — IdP-initiated login (starting from the IdP's own app dashboard rather than QueryFloor's login page) is not supported. A deliberate v1 scope decision, not a limitation of the underlying library.
 - **SSO has not been tested against a live IdP** — both the OIDC flow (`app/sso.py`) and the SAML flow (`app/saml.py`) are implemented and unit-tested with the identity-provider calls/signatures mocked or self-signed-test-cert-verified (no real Okta/Azure/Google/ADFS tenant was available in this environment), but neither has been verified end-to-end against a real provider. Do that before relying on either for a real customer — see `LIVE_IDP_TEST_GUIDE.md` for the OIDC verification process (a SAML counterpart hasn't been written yet).
-- **LLM data flow needs a deliberate decision for sensitive data** — see `PRIVACY.md`. Question text always goes to the LLM (needed to generate SQL); result rows go too unless a connection sets `send_result_rows_to_llm: false`. For any customer whose data is regulated (health, financial, or otherwise), check the LLM provider's own data-handling terms and use the per-connection flag as needed — this is a data-handling decision each deployment has to make, not something the code can decide for you.
+- **LLM data flow** — see `PRIVACY.md`. Question text always goes to the LLM (needed to generate SQL); **result rows never do** (the summarization step that used to send them has been removed — the per-connection `send_result_rows_to_llm` flag is now moot). For any customer whose data is regulated (health, financial, or otherwise), still check the LLM provider's own data-handling terms for the question/schema text that is sent.
 - **Primary-key detection** in the Relationship Analyzer assumes a column literally named `id` — tables using a different convention won't get relationship suggestions (safe under-suggestion, not a wrong guess).
 - **CSV export** is client-side from the already-fetched result set (bounded by `MAX_ROWS`/capability `max_rows` like every other query result) — there's no separate "export more than what's on screen" path, by design.
 
@@ -374,24 +376,44 @@ A disabled user (`is_active=False`) is rejected at the callback/ACS step for bot
 
 ---
 
-## 14. Privacy control: per-connection LLM data flow
+## 14. Privacy control: result rows are never sent to the LLM
 
-See `PRIVACY.md` for the full picture of what data goes where. The one
-control surface worth knowing about here: every connection has a
-`send_result_rows_to_llm` setting (default `true`).
+See `PRIVACY.md` for the full picture. As of the "refreshable saved queries"
+change, **no code path sends result rows to the LLM at all**. The old
+`summarize_result` step (which sent up to 15 real result rows to the provider)
+is no longer called from the pipeline — the plain-language summary is computed
+deterministically from data already in the browser (`summarizeResultClientSide`
+in `src/App.jsx`) or, for WhatsApp, by a local non-LLM helper
+(`_deterministic_summary` in `app/main.py`). `summarize_result` still exists in
+`app/sql_generator.py` (imported by tests) but is deprecated and unused in
+production.
 
-- **`true`**: query results are sent to the LLM to generate the plain-language summary (`summarize_result`, `app/sql_generator.py`).
-- **`false`**: that call is skipped entirely — the summary is computed client-side instead, purely from data already in the browser (`summarizeResultClientSide` in `src/App.jsx`).
+The per-connection `send_result_rows_to_llm` flag (default `true`) and its
+`PATCH /connections/{id}/privacy-settings` endpoint are **retained for backward
+compatibility but are now MOOT** — the flag no longer changes any behavior,
+since result rows never leave this backend for summarization either way.
 
-This never affects SQL generation itself, which only ever sends the question
-and schema — never row data — regardless of this setting.
+SQL generation still only ever sends the question and schema — never row data.
 
-Toggle it in the admin Connections list ("Rows → LLM: on/off"), set it at
-creation time (`POST /connections` with `send_result_rows_to_llm: false`), or
-via `PATCH /connections/{id}/privacy-settings`.
+### Refreshable saved dashboard tiles
+
+A dashboard tile saved from a chat result can be **refreshed**: it stores (server-
+side only) the connection and the RAW pre-row-level-filter generated SQL,
+captured from the user's own `QueryLog` (`queries.raw_generated_sql`) — never
+from the client, which only ever sees the redacted post-filter SQL.
+`POST /dashboards/{id}/tiles/{tile_id}/refresh` re-runs that RAW SQL through the
+FULL authorize+execute security gate from scratch for the current user
+(re-validating SELECT-only, re-checking blocked tables AND columns via the new
+SQL-level `sql_validator._enforce_blocked_columns`, re-checking capabilities, and
+re-applying the user's row-level ownership filters) and overwrites the snapshot;
+any failure leaves the snapshot untouched. `PATCH /.../tiles/{tile_id}/question`
+regenerates SQL from a new question through the same gate. The raw `sql_text` is
+never returned to any client — only a `refreshable` boolean. Chat + refresh +
+edit-question all share one module-level security path (`_authorize_filter_execute`
+in `app/main.py`).
 
 ---
 
 ## 15. Current status
 
-Solid, tested (159 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC & SAML), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.
+Solid, tested (367 backend + 5 e2e tests, all passing), production-safe for **one paying customer** with hands-on support, with real enterprise-hardening in place: input sanitization, IDOR-tested authorization, disabled-account enforcement, structured audit logging, a global error handler, Redis-backed rate limiting, pooled customer-DB connections, a 30s hard query-timeout ceiling, an admin panel (user disable + usage stats), API key auth for integrations, SSO (OIDC & SAML), a per-connection LLM-data-flow privacy control, CSV export, and a Docker Compose deployment path (Redis + MySQL + backend). Not yet "enterprise" in the sense of self-serve at scale across many separate customer *organizations* sharing one deployment (this app's multi-tenancy model today is many *users* within one deployment, isolated by role/rules — see §10 for what a true multi-org SaaS model would still need, e.g. per-organization data partitioning). See `PRIVACY.md` before connecting any database with sensitive data — there's a data-flow decision to make about what reaches the LLM provider.

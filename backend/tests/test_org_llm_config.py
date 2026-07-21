@@ -214,8 +214,9 @@ def test_org_key_threaded_into_sqlgen_and_summary(client, org_admin_a, tmp_path,
 
     r = _run_query(client, token, conn_id)
     assert r.status_code == 200, r.text
-    # BOTH the sql-generation call and the summary call carried the org's key.
-    assert len(captured) >= 2
+    # The sql-generation call carried the org's key. (There is no separate summary
+    # call anymore — result rows are never sent to the LLM.)
+    assert len(captured) >= 1
     assert all(c["api_key"] == org_key for c in captured)
     assert all(c["provider"] == "groq" for c in captured)
 
