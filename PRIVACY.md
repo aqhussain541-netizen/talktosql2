@@ -103,6 +103,21 @@ several independent layers:
     capabilities, and re-applying the user's row-level filters), so a tile can
     never surface data the current user isn't presently allowed to see, even if
     access rules changed after the tile was saved.
+- **Query cache** (`query_cache`) — the repeat-question cache is now
+  **always-fresh** and **stores no result rows at rest** (a privacy
+  improvement: `result_json` is written empty). A cache HIT does **not** replay
+  stored rows; it re-runs the cached RAW SQL through the exact same
+  authorize+execute security gate as the current user — re-checking blocked
+  tables/columns, capabilities, and re-applying the user's row-level filters —
+  so a cached question can never surface data the current user isn't presently
+  allowed to see, even if access rules changed after it was cached. The cache
+  key still includes the `user_id`, so one user's cache entry can never be
+  served to another. `from_cache: true` in a chat response now means only "the
+  LLM (SQL generation) was skipped", **not** "these are stale stored rows". The
+  cache TTL (`CACHE_TTL_MINUTES`) bounds how long the same generated SQL is
+  reused before forced regeneration (to pick up schema/glossary/semantic
+  changes), **not** how stale the data can be — the data is always re-fetched
+  live.
 
 ## 5. Encryption
 

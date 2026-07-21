@@ -3153,28 +3153,56 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
     llm_calls: list = []
 
     try:
-        # 1. Cache check first — avoids an LLM call entirely on a repeat question
-        cached = get_cached(db, conn.id, current_user.id, payload.question)
-        if cached:
-            log.status = "ok"
-            log.generated_sql = cached["sql"]
-            log.row_count = len(cached["rows"])
-            db.add(log)
-            db.commit()
-            db.refresh(log)
-            response = {**cached, "from_cache": True, "query_log_id": log.id, "visualization": plan_visualization(cached["columns"], cached["rows"])}
-            if current_user.role not in {"org_admin", "super_admin"}:
-                response.pop("sql", None)
-            return response
-
-        # 2. Load the shared access context (schema with blocked tables stripped,
-        # row counts, blocked tables/columns, row-level rules) — the SAME context
-        # object the tile-refresh and edit-question paths use, so all three run the
-        # identical authorize+execute gate below.
+        # 1. Load the shared access context ONCE (schema with blocked tables
+        # stripped, row counts, blocked tables/columns, row-level rules) — the SAME
+        # context object the tile-refresh and edit-question paths use, so every path
+        # (cache re-run AND fresh generation below) runs the identical
+        # authorize+execute gate. Loaded before the cache attempt so the cache
+        # re-run and the generation fallthrough REUSE this one ctx (no double load).
         ctx = _load_access_context(db, conn, current_user)
         engine = ctx.engine
         full_schema = ctx.full_schema  # reused for the clarification auto-glossary suggestion
         row_rules = ctx.row_rules
+
+        # 2. Cache check — ALWAYS-FRESH. A hit does NOT replay stored rows; it
+        # re-runs the cached RAW SQL through _authorize_filter_execute for THIS
+        # user, skipping only the LLM (generate_sql). The upfront connection-404 /
+        # access-403 / rate-limit checks above already ran, so a hit here means the
+        # user still has access. If the cached SQL no longer validates/executes
+        # cleanly (e.g. a column got blocked, schema changed), we fall through to
+        # the normal generation path below — reusing this same ctx.
+        cached = get_cached(db, conn.id, current_user.id, payload.question)
+        if cached and cached["raw_sql"]:
+            try:
+                safe_sql, result = _authorize_filter_execute(cached["raw_sql"], ctx, db, current_user)
+            except (SQLValidationError, MissingIdentityMappingError, QueryRiskError, QueryExecutionError):
+                # Cached SQL is no longer usable for this user (column now blocked,
+                # schema drift, ownership rule change, cost limit, etc.) — do NOT
+                # raise and do NOT leave a half-populated committed log; simply fall
+                # through to fresh generation below, reusing the already-loaded ctx.
+                logger.info("Cached SQL no longer valid for user %s (conn %s) — regenerating", current_user.id, conn.id)
+            else:
+                # Re-run succeeded → fresh rows for THIS user. TTL is measured from
+                # the ORIGINAL generation, so we deliberately do NOT reset the cache
+                # row's created_at here.
+                log.status = "ok"
+                log.generated_sql = safe_sql
+                log.raw_generated_sql = cached["raw_sql"]
+                log.row_count = result["row_count"]
+                db.add(log)
+                db.commit()
+                db.refresh(log)
+                return {
+                    "needs_clarification": False,
+                    "sql": safe_sql if current_user.role in {"org_admin", "super_admin"} else None,
+                    "columns": result["columns"],
+                    "rows": result["rows"],
+                    "row_count": result["row_count"],
+                    "summary": None,
+                    "from_cache": True,
+                    "query_log_id": log.id,
+                    "visualization": plan_visualization(result["columns"], result["rows"]),
+                }
 
         # 2a-2e. Schema linking + Semantic Layer + Conversation Context — factored
         # into _build_generation_context (shared verbatim with edit-question).
@@ -3320,7 +3348,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
         # but now moot — see its docstring and PRIVACY.md.
         summary = None
         viz = plan_visualization(result["columns"], result["rows"])
-        set_cache(db, conn.id, current_user.id, payload.question, safe_sql, result["columns"], result["rows"], summary)
+        set_cache(db, conn.id, current_user.id, payload.question, safe_sql, raw_sql=executed_raw_sql, summary=summary)
 
         log.status = "ok"
         log.generated_sql = safe_sql

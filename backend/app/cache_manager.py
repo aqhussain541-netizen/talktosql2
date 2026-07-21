@@ -19,7 +19,20 @@ def _hash_question(connection_id: int, user_id: int, question: str) -> str:
 
 
 def get_cached(db: Session, connection_id: int, user_id: int, question: str) -> dict | None:
-    """Returns a cached {sql, columns, rows, row_count, summary} if present and not expired, else None."""
+    """
+    ALWAYS-FRESH cache lookup. Returns the cached SQL (NOT rows) for a repeat
+    question so the caller can RE-RUN it against the live DB through the same
+    authorize+execute gate — this cache never returns stored rows as
+    authoritative anymore (result_json holds no rows at rest).
+
+    Returns {raw_sql, sql, from_cache: True} where:
+      - raw_sql = raw_generated_sql (the RAW pre-row-level-filter SQL to re-run)
+      - sql     = generated_sql (the final filtered SQL, kept only for
+                  admin display / audit continuity)
+    Returns None (treated as a MISS) when there is no entry, it's expired, or
+    raw_generated_sql is NULL/empty (a pre-migration row — never served, since
+    without the raw SQL there's nothing safe to re-run).
+    """
     q_hash = _hash_question(connection_id, user_id, question)
     entry = db.query(QueryCache).filter(QueryCache.question_hash == q_hash).order_by(QueryCache.id.desc()).first()
 
@@ -35,18 +48,25 @@ def get_cached(db: Session, connection_id: int, user_id: int, question: str) -> 
         db.commit()
         return None
 
-    result = json.loads(entry.result_json)
+    # Pre-migration rows (or any row written without raw SQL) can't be re-run
+    # safely, so treat them as a MISS rather than serving stale/replayed data.
+    if not entry.raw_generated_sql:
+        return None
+
     return {
+        "raw_sql": entry.raw_generated_sql,
         "sql": entry.generated_sql,
-        "columns": result["columns"],
-        "rows": result["rows"],
-        "row_count": len(result["rows"]),
-        "summary": entry.summary_text or f"{len(result['rows'])} row(s) returned.",
         "from_cache": True,
     }
 
 
-def set_cache(db: Session, connection_id: int, user_id: int, question: str, sql: str, columns: list, rows: list, summary: str = ""):
+def set_cache(db: Session, connection_id: int, user_id: int, question: str, sql: str, raw_sql: str, summary: str = None):
+    """
+    Persist a repeat-question cache entry. ALWAYS-FRESH semantics: rows are NOT
+    stored at rest — result_json is written empty ({"columns": [], "rows": []})
+    and raw_sql (the RAW pre-row-level-filter SQL) is what a future hit re-runs.
+    `sql` is the final filtered generated SQL, kept for admin display/audit only.
+    """
     # Opportunistic cleanup: every real (uncached) query is exactly when
     # we're about to write a new row anyway, so piggyback a bounded sweep of
     # this connection's own expired rows here — this is what actually keeps
@@ -63,7 +83,8 @@ def set_cache(db: Session, connection_id: int, user_id: int, question: str, sql:
         question_hash=q_hash,
         question_text=question,
         generated_sql=sql,
-        result_json=json.dumps({"columns": columns, "rows": rows}, default=str),
+        raw_generated_sql=raw_sql,
+        result_json=json.dumps({"columns": [], "rows": []}),
         summary_text=summary,
     )
     db.add(entry)

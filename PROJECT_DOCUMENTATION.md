@@ -107,7 +107,7 @@ This is **not** the customer's data — it's QueryFloor's own operational databa
 | `user_identity_map` | Maps a QueryFloor user to their identity in the customer's own data (for "my own records" style rules) |
 | `chat_sessions` / `queries` (QueryLog) | Chat history + full audit trail (question, post-filter `generated_sql`, the RAW pre-row-level-filter `raw_generated_sql` used for refreshable tiles, tokens used, status) |
 | `dashboards` / `dashboard_tiles` | Private per-user saved result tiles; a tile can be **refreshable** — it stores the source connection + RAW generated SQL (`sql_text`, server-captured, never client-supplied, never returned to any client) + question, so it can be re-run through the full security gate |
-| `query_cache` | Cached results for repeated identical queries |
+| `query_cache` | Repeat-question cache — **always-fresh**: stores the RAW generated SQL (`raw_generated_sql`), NOT result rows (`result_json` is written empty — no rows at rest). A hit re-runs the cached SQL through the same authorize+execute gate for the current user (fresh, re-authorized rows), skipping only the LLM. TTL bounds SQL-reuse age, not data staleness. See §14 |
 | `app_settings` | Key-value store — currently used for the admin-editable SQL system prompt |
 | `business_glossary_terms` | Domain term → table/column mappings (status: suggested/confirmed/rejected) |
 | `inferred_relationships` | Naming-convention-detected joins (status: suggested/confirmed/rejected) |
@@ -394,6 +394,25 @@ compatibility but are now MOOT** — the flag no longer changes any behavior,
 since result rows never leave this backend for summarization either way.
 
 SQL generation still only ever sends the question and schema — never row data.
+
+### Always-fresh query cache
+
+The repeat-question cache (`query_cache`) is **always-fresh**. A cache HIT (same
+connection + user + question text, within TTL) no longer replays stored rows —
+in fact no rows are stored at rest anymore (`result_json` is written empty, a
+privacy improvement). Instead a hit re-runs the cached RAW SQL
+(`raw_generated_sql`) through the **exact same authorize+execute security gate**
+(`_authorize_filter_execute`) as the current user — re-validating SELECT-only,
+blocked tables/columns, capabilities, row-level ownership filters, row limit,
+and cost — so the returned rows are always freshly fetched AND re-authorized.
+What a hit skips is the LLM (`generate_sql`); `from_cache: true` now means "the
+LLM was skipped", **not** "these are stale rows". If the cached SQL no longer
+validates/executes for the current user (e.g. a column was blocked, or the
+schema changed), the request falls through to normal regeneration through the
+same gate. The cache key still includes `user_id`, so one user's entry is never
+served to another. `CACHE_TTL_MINUTES` now bounds how long the same generated
+SQL is reused before forced regeneration (to pick up schema/glossary/semantic
+changes), **not** data staleness. This mirrors the refreshable-tile path below.
 
 ### Refreshable saved dashboard tiles
 

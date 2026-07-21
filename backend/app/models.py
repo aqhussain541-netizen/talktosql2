@@ -408,12 +408,28 @@ class ApiKey(Base):
 
 
 class QueryCache(Base):
+    """
+    Repeat-question cache — ALWAYS-FRESH semantics. A cache HIT no longer replays
+    stored rows; it re-runs the cached RAW SQL (raw_generated_sql) through the same
+    authorize+execute pipeline as the current user, so every returned row set is
+    re-validated (blocked columns/tables, capabilities, row-level filters, row
+    limit, cost check) and reflects the live database. What the cache actually
+    saves is the LLM generate_sql call — the SQL is reused, the DATA is re-fetched.
+
+    result_json therefore no longer stores rows at rest (a privacy improvement —
+    empty {"columns": [], "rows": []} is written); the TTL (CACHE_TTL_MINUTES)
+    bounds how long the same generated SQL is reused before forced regeneration
+    (to pick up schema/glossary/semantic changes), NOT data staleness.
+    raw_generated_sql is the RAW pre-row-level-filter SQL re-run on a hit; a NULL/
+    empty value (pre-migration row) is treated as a cache MISS and never served.
+    """
     __tablename__ = "query_cache"
     id = Column(Integer, primary_key=True)
     connection_id = Column(Integer, ForeignKey("connections.id"))
     question_hash = Column(String, index=True)
     question_text = Column(Text)
     generated_sql = Column(Text)
+    raw_generated_sql = Column(Text, nullable=True)
     result_json = Column(Text)
     summary_text = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
