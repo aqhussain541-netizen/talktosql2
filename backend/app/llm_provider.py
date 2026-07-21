@@ -270,7 +270,7 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
                 parts.append({"text": f"System: {message.get('content', '')}"})
             else:
                 parts.append({"text": f"{message.get('role', 'user').title()}: {message.get('content', '')}"})
-        generation_config = {"temperature": temperature, "maxOutputTokens": max_tokens}
+        effective_max_tokens = max_tokens
         if response_format:
             # Gemini's own structured-output mode — without this it only has the
             # prompt's "output only JSON" instruction to go on, and readily wraps
@@ -278,6 +278,23 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
             # which then fails a strict json.loads() and gets silently discarded
             # by the caller as "couldn't generate a valid query" — throwing away
             # a right answer because of a formatting quirk, not a real failure.
+            #
+            # Found via live testing: some Gemini model versions ("flash-latest"
+            # resolves to a reasoning-capable model at the time of writing) spend
+            # a variable, often large chunk of maxOutputTokens on internal
+            # "thinking" tokens BEFORE the visible answer — e.g. ~580 of a 600
+            # budget for a trivial single-table COUNT query — leaving only a
+            # handful of tokens for the actual JSON, which then gets cut off
+            # mid-string and fails to parse. Attempting to disable thinking via
+            # generationConfig.thinkingConfig returned 400 Invalid Argument on
+            # this model version, so instead we give JSON-mode calls a generous
+            # token floor: raising the cap costs nothing extra (Gemini bills only
+            # tokens actually generated, and the model still stops on its own),
+            # it just removes the truncation risk regardless of how much a given
+            # model version spends on thinking.
+            effective_max_tokens = max(max_tokens, 3000)
+        generation_config = {"temperature": temperature, "maxOutputTokens": effective_max_tokens}
+        if response_format:
             generation_config["responseMimeType"] = "application/json"
         payload = {"contents": [{"parts": parts}], "generationConfig": generation_config}
         # Send the key in a header, NOT the URL query string — httpx embeds the

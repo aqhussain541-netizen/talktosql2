@@ -75,6 +75,62 @@ def test_gemini_generate_once_sets_response_mime_type_when_json_requested(monkey
     assert result["content"] == '{"sql": "SELECT 1"}'
 
 
+def test_gemini_generate_once_raises_token_floor_for_json_mode(monkeypatch):
+    # Regression: found via live testing that some Gemini model versions spend
+    # a large, variable chunk of maxOutputTokens on internal "thinking" before
+    # the visible JSON answer — e.g. ~580 of a 600-token budget for a trivial
+    # single-table COUNT query — truncating the actual answer mid-string. A
+    # small caller-requested max_tokens (like MAX_SQL_GEN_TOKENS=600) must be
+    # raised to a safe floor specifically when JSON mode is requested.
+    captured = {}
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"sql": "SELECT 1"}'}]}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["payload"] = json
+        return _FakeResponse()
+
+    monkeypatch.setattr("app.llm_provider.httpx.post", fake_post)
+    monkeypatch.setattr("app.llm_provider.settings.GEMINI_API_KEY", "test-key")
+
+    _generate_once(
+        "gemini", messages=[{"role": "user", "content": "hi"}], model="gemini-flash-latest",
+        temperature=0, max_tokens=600, response_format={"type": "json_object"},
+    )
+
+    assert captured["payload"]["generationConfig"]["maxOutputTokens"] >= 3000
+
+
+def test_gemini_generate_once_does_not_raise_token_floor_without_json_mode(monkeypatch):
+    captured = {}
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "hello"}]}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["payload"] = json
+        return _FakeResponse()
+
+    monkeypatch.setattr("app.llm_provider.httpx.post", fake_post)
+    monkeypatch.setattr("app.llm_provider.settings.GEMINI_API_KEY", "test-key")
+
+    _generate_once(
+        "gemini", messages=[{"role": "user", "content": "hi"}], model="gemini-flash-latest",
+        temperature=0, max_tokens=600, response_format=None,
+    )
+
+    assert captured["payload"]["generationConfig"]["maxOutputTokens"] == 600
+
+
 def test_gemini_generate_once_omits_response_mime_type_when_not_requested(monkeypatch):
     captured = {}
 
