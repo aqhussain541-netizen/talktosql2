@@ -7,6 +7,7 @@ import datetime
 from typing import Optional
 from xml.sax.saxutils import escape
 from fastapi import FastAPI, Depends, HTTPException, Request, Form, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -2318,8 +2319,14 @@ def refresh_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User =
 
     # Success — overwrite the snapshot only now (single commit, no partial state).
     viz = plan_visualization(result["columns"], result["rows"])
-    tile.columns_json = json.dumps(result["columns"])
-    tile.rows_json = json.dumps(result["rows"])
+    # Rows come straight from the customer DB and can hold non-JSON-native types
+    # (Decimal, date/datetime, UUID) — especially on Postgres — which stdlib
+    # json.dumps can't serialize (it raised a 500 on refresh where the chat path
+    # never did, because chat's rows go through FastAPI's response encoder).
+    # jsonable_encoder normalizes them exactly like the chat response does
+    # (Decimal->number, date->isoformat), keeping refreshed snapshots consistent.
+    tile.columns_json = json.dumps(jsonable_encoder(result["columns"]))
+    tile.rows_json = json.dumps(jsonable_encoder(result["rows"]))
     tile.visualization_json = json.dumps(viz) if viz is not None else None
     db.commit()
     db.refresh(tile)
@@ -2372,8 +2379,14 @@ def update_dashboard_tile_question(dashboard_id: int, tile_id: int, payload: Til
     viz = plan_visualization(result["columns"], result["rows"])
     tile.question = question
     tile.sql_text = raw_sql   # RAW pre-row-level-filter SQL, server-side only
-    tile.columns_json = json.dumps(result["columns"])
-    tile.rows_json = json.dumps(result["rows"])
+    # Rows come straight from the customer DB and can hold non-JSON-native types
+    # (Decimal, date/datetime, UUID) — especially on Postgres — which stdlib
+    # json.dumps can't serialize (it raised a 500 on refresh where the chat path
+    # never did, because chat's rows go through FastAPI's response encoder).
+    # jsonable_encoder normalizes them exactly like the chat response does
+    # (Decimal->number, date->isoformat), keeping refreshed snapshots consistent.
+    tile.columns_json = json.dumps(jsonable_encoder(result["columns"]))
+    tile.rows_json = json.dumps(jsonable_encoder(result["rows"]))
     tile.visualization_json = json.dumps(viz) if viz is not None else None
     db.commit()
     db.refresh(tile)
