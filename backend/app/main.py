@@ -163,7 +163,31 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
             "exception_type": type(exc).__name__,
         },
     )
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    # A 500 raised here is produced by Starlette's ServerErrorMiddleware, which
+    # sits OUTSIDE the CORSMiddleware — so without this the response carries no
+    # Access-Control-Allow-Origin header and the browser reports a genuine
+    # server error as a misleading "CORS policy" block, hiding the real cause.
+    # Reflect the CORS headers for an allowed origin so the client sees the 500.
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+        headers=_cors_headers_for(request),
+    )
+
+
+def _cors_headers_for(request: Request) -> dict:
+    """CORS headers to attach to error responses that bypass CORSMiddleware
+    (unhandled 500s). Mirrors the middleware's allow-list: reflect the request
+    Origin only if it's permitted (or '*' if the app allows all)."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return {}
+    allowed = settings.CORS_ORIGINS
+    if "*" in allowed:
+        return {"Access-Control-Allow-Origin": "*"}
+    if origin in allowed:
+        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    return {}
 
 
 @app.get("/health")
