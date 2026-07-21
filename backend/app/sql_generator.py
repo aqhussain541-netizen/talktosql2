@@ -131,6 +131,16 @@ Rules:
 - Do not attempt to filter by "the current user" yourself — row-level access
   restrictions are enforced automatically outside of your SQL, so write the query
   as if it applies to everyone; the system will narrow it down afterward.
+- Real-world data is often messy: the same category/status/label can appear with
+  different casing or stray whitespace across rows (e.g. "Electronics",
+  "electronics", "Electronic " all meaning the same thing). When grouping or
+  aggregating by a free-text column (GROUP BY, COUNT/SUM ... GROUP BY, DISTINCT
+  on a label-like column), normalize it with LOWER(TRIM(column)) — both in the
+  GROUP BY/SELECT expression and in any equality filter on that column — so rows
+  that differ only by case or surrounding whitespace are treated as one group/match
+  instead of silently fragmenting into duplicates. Do not apply this to columns
+  that are numeric, dates, or true unique identifiers (ids, emails, SKUs) where
+  case/whitespace differences are meaningful or don't occur.
 """
 
 
