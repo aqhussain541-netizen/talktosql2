@@ -141,7 +141,7 @@ class LLMGenerationError(Exception):
     pass
 
 
-def generate_sql(question: str, semantic_context: str, model: str = None, provider: str = None, system_prompt: str = None, call_sink: list | None = None) -> dict:
+def generate_sql(question: str, semantic_context: str, model: str = None, provider: str = None, system_prompt: str = None, call_sink: list | None = None, api_key: str | None = None) -> dict:
     """
     Calls the LLM to turn a natural-language question into SQL.
     Returns: {"sql": str, "needs_clarification": bool, "clarification_question": str}
@@ -175,6 +175,7 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
             temperature=0,
             max_tokens=settings.MAX_SQL_GEN_TOKENS,
             response_format={"type": "json_object"},
+            api_key=api_key,
         )
     except LLMProviderError as e:
         # Covers auth errors (bad key), rate limits, timeouts, invalid model name, etc.
@@ -226,7 +227,7 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
     }
 
 
-def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None, channel: str = "web", call_sink: list | None = None) -> str:
+def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None, channel: str = "web", call_sink: list | None = None, api_key: str | None = None) -> str:
     """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer.
 
     `channel` distinguishes the two callers: "whatsapp" (plain text is the
@@ -255,6 +256,7 @@ Do not repeat the raw table. No SQL, no markdown."""
             model=model,
             temperature=0.3,
             max_tokens=120,
+            api_key=api_key,
         )
         if call_sink is not None:
             usage = response.get("usage") or {}

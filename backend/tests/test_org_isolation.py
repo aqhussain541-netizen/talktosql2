@@ -245,6 +245,31 @@ def test_whatsapp_explicit_connection_id_dev_path_unaffected(client, db_session)
     assert resolved is not None and resolved.id == conn.id
 
 
+# ---------- Cloud connector adds no new IDOR surface ----------
+
+def test_bigquery_connection_cross_org_get_is_404(client, super_admin_token):
+    """A BigQuery connection created in org A is invisible (404) to org B — the
+    new cloud db_type flows through get_owned_connection exactly like every other
+    connection, so it adds no new cross-org read surface."""
+    a = _build_org(client, "A")
+    b = _build_org(client, "B")
+
+    r = client.post("/connections", json={
+        "name": "bq-orgA", "db_type": "bigquery", "project": "projA", "dataset": "ds",
+        "service_account_json": '{"type": "service_account", "private_key": "SECRET-A"}',
+    }, headers=_auth(a["admin_token"]))
+    assert r.status_code == 200, r.text
+    bq_id = r.json()["id"]
+
+    # Org B admin fetching org A's connection -> 404, not the row.
+    r = client.get(f"/connections/{bq_id}/access-groups", headers=_auth(b["admin_token"]))
+    assert r.status_code == 404, r.text
+
+    # super_admin bypasses org scoping.
+    r = client.get(f"/connections/{bq_id}/access-groups", headers=_auth(super_admin_token))
+    assert r.status_code == 200, r.text
+
+
 # ---------- Per-route status discipline: create_session cross-org -> 403 ----------
 
 def test_create_session_cross_org_is_403(client):

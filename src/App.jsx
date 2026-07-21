@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -110,7 +110,7 @@ function VoiceButton({ onTranscript, disabled }) {
       data-testid="voice-button"
       size={16}
       color={listening ? palette.danger : palette.textSecondary}
-      title={listening ? "Sun raha hoon... (band karne ke liye tap karo)" : "Bol kar sawal pucho"}
+      title={listening ? "Listening... (tap to stop)" : "Ask by voice"}
       onClick={toggle}
       style={{ position: "absolute", right: 40, top: 12, cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.4 : 1 }}
     />
@@ -170,6 +170,132 @@ function KpiCard({ label, value }) {
   );
 }
 
+// --- Chart primitives (dependency-free, theme-aware SVG) ---------------------
+// All three take parallel `labels`/`values` arrays, coerce values with Number(),
+// guard NaN, and render nothing for empty/degenerate input. They use a viewBox
+// with width:100% so they scale responsively.
+
+const CHART_SLICE_COLORS = [palette.amber, palette.teal, "#E8C07D", "#7FCBA9", "#C98A3D", "#3A8E6A"];
+
+function _truncateLabel(v, max = 10) {
+  const s = v == null ? "" : String(v);
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+function BarChartSvg({ labels, values }) {
+  const nums = values.map((v) => Number(v));
+  const pts = labels.map((l, i) => ({ label: l, value: nums[i] })).filter((p) => !Number.isNaN(p.value));
+  if (pts.length === 0) return null;
+
+  const W = 640, H = 260, padL = 8, padR = 8, padTop = 16, padBottom = 34;
+  const plotW = W - padL - padR, plotH = H - padTop - padBottom;
+  const maxV = Math.max(0, ...pts.map((p) => p.value));
+  const minV = Math.min(0, ...pts.map((p) => p.value));
+  const range = maxV - minV || 1;
+  const zeroY = padTop + (maxV / range) * plotH;
+  const bandW = plotW / pts.length;
+  const barW = Math.max(2, bandW * 0.6);
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }} preserveAspectRatio="xMidYMid meet">
+      <line x1={padL} y1={zeroY} x2={W - padR} y2={zeroY} stroke={palette.border} strokeWidth="1" />
+      {pts.map((p, i) => {
+        const cx = padL + bandW * i + bandW / 2;
+        const h = (Math.abs(p.value) / range) * plotH;
+        const y = p.value >= 0 ? zeroY - h : zeroY;
+        return (
+          <g key={i}>
+            <rect x={cx - barW / 2} y={y} width={barW} height={Math.max(0, h)} fill={palette.amber} rx="2" />
+            <text x={cx} y={H - padBottom + 14} textAnchor="middle" fontSize="11" fill={palette.textSecondary}>{_truncateLabel(p.label)}</text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function LineChartSvg({ labels, values }) {
+  const nums = values.map((v) => Number(v));
+  let pts = labels.map((l, i) => ({ label: l, value: nums[i] })).filter((p) => !Number.isNaN(p.value));
+  if (pts.length === 0) return null;
+  // Sort defensively by x. Prefer Date parsing when it succeeds for every point,
+  // otherwise leave the natural order untouched.
+  const parsed = pts.map((p) => Date.parse(p.label));
+  if (parsed.every((t) => !Number.isNaN(t))) {
+    pts = pts.map((p, i) => ({ ...p, _t: parsed[i] })).sort((a, b) => a._t - b._t);
+  }
+
+  const W = 640, H = 260, padL = 8, padR = 8, padTop = 16, padBottom = 34;
+  const plotW = W - padL - padR, plotH = H - padTop - padBottom;
+  const maxV = Math.max(...pts.map((p) => p.value));
+  const minV = Math.min(...pts.map((p) => p.value));
+  const range = maxV - minV || 1;
+  const xAt = (i) => (pts.length === 1 ? padL + plotW / 2 : padL + (plotW * i) / (pts.length - 1));
+  const yAt = (v) => padTop + (1 - (v - minV) / range) * plotH;
+  const gridN = 4;
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }} preserveAspectRatio="xMidYMid meet">
+      {Array.from({ length: gridN + 1 }).map((_, g) => {
+        const y = padTop + (plotH * g) / gridN;
+        return <line key={g} x1={padL} y1={y} x2={W - padR} y2={y} stroke={palette.border} strokeWidth="0.5" opacity="0.5" />;
+      })}
+      <polyline fill="none" stroke={palette.amber} strokeWidth="2" points={pts.map((p, i) => `${xAt(i)},${yAt(p.value)}`).join(" ")} />
+      {pts.map((p, i) => (
+        <g key={i}>
+          <circle cx={xAt(i)} cy={yAt(p.value)} r="3" fill={palette.amber} />
+          <text x={xAt(i)} y={H - padBottom + 14} textAnchor="middle" fontSize="11" fill={palette.textSecondary}>{_truncateLabel(p.label)}</text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+function PieChartSvg({ labels, values }) {
+  const nums = values.map((v) => Number(v));
+  const pts = labels.map((l, i) => ({ label: l, value: nums[i] })).filter((p) => !Number.isNaN(p.value) && p.value > 0);
+  const total = pts.reduce((s, p) => s + p.value, 0);
+  if (pts.length === 0 || total <= 0) return null;
+
+  const size = 220, r = 100, cx = size / 2, cy = size / 2;
+  let angle = -Math.PI / 2; // start at top
+  const slices = pts.map((p, i) => {
+    const frac = p.value / total;
+    const start = angle;
+    const end = angle + frac * 2 * Math.PI;
+    angle = end;
+    const x1 = cx + r * Math.cos(start), y1 = cy + r * Math.sin(start);
+    const x2 = cx + r * Math.cos(end), y2 = cy + r * Math.sin(end);
+    const largeArc = end - start > Math.PI ? 1 : 0;
+    // A single full-circle slice can't be drawn as an arc (start==end) — draw a plain circle.
+    const d = pts.length === 1
+      ? null
+      : `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z`;
+    return { ...p, d, color: CHART_SLICE_COLORS[i % CHART_SLICE_COLORS.length], frac };
+  });
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 18, flexWrap: "wrap" }}>
+      <svg viewBox={`0 0 ${size} ${size}`} style={{ width: 200, maxWidth: "100%", height: "auto" }}>
+        {slices.length === 1 ? (
+          <circle cx={cx} cy={cy} r={r} fill={slices[0].color} />
+        ) : (
+          slices.map((s, i) => <path key={i} d={s.d} fill={s.color} stroke={palette.bg} strokeWidth="1" />)
+        )}
+      </svg>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {slices.map((s, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: palette.textPrimary }}>
+            <span style={{ width: 12, height: 12, borderRadius: 2, background: s.color, flexShrink: 0 }} />
+            <span style={{ color: palette.textSecondary }}>{_truncateLabel(s.label, 18)}</span>
+            <span>{Math.round(s.frac * 100)}%</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ResultTable({ columns, rows, visualization }) {
   const vizType = visualization?.type;
 
@@ -189,13 +315,23 @@ function ResultTable({ columns, rows, visualization }) {
     );
   }
 
-  return <ResultTableView columns={columns} rows={rows} defaultView={["bar", "line", "pie"].includes(vizType) ? "chart" : "table"} />;
+  return <ResultTableView columns={columns} rows={rows} visualization={visualization} />;
 }
 
-function ResultTableView({ columns, rows, defaultView }) {
-  const [view, setView] = useState(defaultView || "table");
-  const numericCol = columns.findIndex((_, i) => rows.every((r) => typeof r[i] === "number"));
-  const max = numericCol >= 0 ? Math.max(...rows.map((r) => r[numericCol])) : 0;
+function ResultTableView({ columns, rows, visualization }) {
+  const chartType = visualization?.type;
+  const xIdx = visualization?.x_index;
+  const yIdx = visualization?.y_index;
+
+  const labels = (xIdx != null && yIdx != null) ? rows.map((r) => r[xIdx]) : [];
+  const values = (xIdx != null && yIdx != null) ? rows.map((r) => Number(r[yIdx])) : [];
+  const hasChartData = values.length > 0 && values.some((v) => !Number.isNaN(v));
+  const chartable = ["bar", "line", "pie"].includes(chartType) && xIdx != null && yIdx != null && hasChartData;
+
+  const [view, setView] = useState(chartable ? "chart" : "table");
+  const effectiveView = chartable ? view : "table";
+
+  const ToggleIcon = chartType === "line" ? LineChart : chartType === "pie" ? PieChart : BarChart3;
 
   const exportCsv = () => {
     const csv = [columns.join(","), ...rows.map((r) => r.join(","))].join("\n");
@@ -211,19 +347,21 @@ function ResultTableView({ columns, rows, defaultView }) {
     <div style={{ marginTop: 10, border: `1px solid ${palette.border}`, borderRadius: 8, overflow: "hidden" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", background: palette.surfaceAlt, borderBottom: `1px solid ${palette.border}` }}>
         <div style={{ display: "flex", gap: 4 }}>
-          <button onClick={() => setView("table")} style={{ background: view === "table" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
-            <TableIcon size={13} color={palette.textPrimary} />
-          </button>
-          {numericCol >= 0 && (
-            <button onClick={() => setView("chart")} style={{ background: view === "chart" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
-              <BarChart3 size={13} color={palette.textPrimary} />
-            </button>
+          {chartable && (
+            <>
+              <button data-testid="table-toggle" onClick={() => setView("table")} style={{ background: effectiveView === "table" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
+                <TableIcon size={13} color={palette.textPrimary} />
+              </button>
+              <button data-testid="chart-toggle" onClick={() => setView("chart")} style={{ background: effectiveView === "chart" ? palette.border : "transparent", border: "none", borderRadius: 4, padding: 5, cursor: "pointer" }}>
+                <ToggleIcon size={13} color={palette.textPrimary} />
+              </button>
+            </>
           )}
         </div>
         <Download size={13} color={palette.textSecondary} style={{ cursor: "pointer" }} onClick={exportCsv} />
       </div>
 
-      {view === "table" ? (
+      {effectiveView === "table" ? (
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
             <thead>
@@ -249,16 +387,14 @@ function ResultTableView({ columns, rows, defaultView }) {
           </table>
         </div>
       ) : (
-        <div style={{ padding: "16px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
-          {rows.map((r, i) => (
-            <div key={i} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ width: 130, fontSize: 11.5, color: palette.textSecondary, flexShrink: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{r[0]}</div>
-              <div style={{ flex: 1, background: palette.surfaceAlt, borderRadius: 4, height: 14 }}>
-                <div style={{ width: `${(r[numericCol] / max) * 100}%`, background: palette.amber, height: 14, borderRadius: 4 }} />
-              </div>
-              <div style={{ fontSize: 11.5, color: palette.textPrimary, width: 70, textAlign: "right" }}>{r[numericCol]}</div>
-            </div>
-          ))}
+        <div data-testid="result-chart" style={{ padding: "16px 14px" }}>
+          {chartType === "line" ? (
+            <LineChartSvg labels={labels} values={values} />
+          ) : chartType === "pie" ? (
+            <PieChartSvg labels={labels} values={values} />
+          ) : (
+            <BarChartSvg labels={labels} values={values} />
+          )}
         </div>
       )}
     </div>
@@ -321,6 +457,111 @@ function FeedbackButtons({ queryLogId }) {
   );
 }
 
+function SaveToDashboard({ msg }) {
+  const [open, setOpen] = useState(false);
+  const [dashboards, setDashboards] = useState([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [newName, setNewName] = useState("");
+  const [title, setTitle] = useState((msg.text || "Saved result").slice(0, 120));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [savedNote, setSavedNote] = useState("");
+
+  async function openPopover() {
+    setError("");
+    setSavedNote("");
+    setOpen(true);
+    try {
+      const list = await api.listDashboards();
+      setDashboards(list);
+      if (list.length > 0) setSelectedId(String(list[0].id));
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function save() {
+    setError("");
+    setSaving(true);
+    try {
+      let dashboardId = selectedId ? Number(selectedId) : null;
+      if (!dashboardId) {
+        if (!newName.trim()) {
+          setError("Pick a dashboard or enter a name.");
+          setSaving(false);
+          return;
+        }
+        const created = await api.createDashboard(newName.trim());
+        dashboardId = created.id;
+      }
+      await api.addTile(dashboardId, {
+        title: title.trim() || "Saved result",
+        columns: msg.columns,
+        rows: msg.rows,
+        visualization: msg.visualization || null,
+      });
+      setSavedNote("Saved to dashboard.");
+      setOpen(false);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div style={{ display: "inline-block", position: "relative", marginLeft: 12 }}>
+      <span
+        data-testid="save-to-dashboard-button"
+        onClick={openPopover}
+        style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, color: palette.textSecondary, cursor: "pointer" }}
+      >
+        <LayoutDashboard size={12} /> Save to dashboard
+      </span>
+      {savedNote && <span style={{ marginLeft: 8, fontSize: 10.5, color: palette.teal }}>{savedNote}</span>}
+      {open && (
+        <div style={{ position: "absolute", zIndex: 50, top: 20, left: 0, width: 260, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, boxShadow: "0 6px 24px rgba(0,0,0,0.5)" }}>
+          <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 4 }}>Tile title</div>
+          <input
+            data-testid="save-to-dashboard-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12, marginBottom: 10 }}
+          />
+          {dashboards.length > 0 && (
+            <>
+              <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 4 }}>Add to dashboard</div>
+              <select
+                data-testid="save-to-dashboard-select"
+                value={selectedId}
+                onChange={(e) => setSelectedId(e.target.value)}
+                style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12, marginBottom: 8 }}
+              >
+                {dashboards.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                <option value="">+ New dashboard…</option>
+              </select>
+            </>
+          )}
+          {(!selectedId || dashboards.length === 0) && (
+            <input
+              data-testid="save-to-dashboard-newname"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="New dashboard name"
+              style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "6px 8px", color: palette.textPrimary, fontSize: 12, marginBottom: 8 }}
+            />
+          )}
+          {error && <div style={{ fontSize: 10.5, color: palette.danger, marginBottom: 8 }}>{error}</div>}
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button onClick={() => setOpen(false)} style={{ background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 10px", color: palette.textSecondary, fontSize: 11.5, cursor: "pointer" }}>Cancel</button>
+            <button data-testid="save-to-dashboard-confirm" disabled={saving} onClick={save} style={{ background: palette.amber, border: "none", borderRadius: 6, padding: "5px 10px", color: palette.bg, fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}>{saving ? "Saving…" : "Save"}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ChatMessage({ msg, showSql }) {
   if (msg.role === "user") {
     return (
@@ -367,6 +608,7 @@ function ChatMessage({ msg, showSql }) {
             <Download size={12} /> Download CSV
           </div>
         )}
+        {msg.columns && msg.rows && <SaveToDashboard msg={msg} />}
         <FeedbackButtons queryLogId={msg.queryLogId} />
       </div>
     </div>
@@ -408,7 +650,7 @@ function Sidebar({ schema, connectionName, sessions, activeSessionId, onSelectSe
 
       <div style={{ padding: "0 12px", flex: isAdmin ? "0 0 auto" : 1, maxHeight: isAdmin ? "35%" : "none", overflowY: "auto" }}>
         <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 6, letterSpacing: 0.4 }}>RECENT</div>
-        {sessions.length === 0 && <div style={{ fontSize: 11, color: palette.textSecondary }}>Koi purani chat nahi hai.</div>}
+        {sessions.length === 0 && <div style={{ fontSize: 11, color: palette.textSecondary }}>No past chats yet.</div>}
         {sessions.map((s) => (
           <div
             key={s.id}
@@ -621,9 +863,9 @@ function TopBar({ model, setModel, connections, activeConnectionId, setActiveCon
   );
 }
 
-function RailButton({ icon, label, active, onClick }) {
+function RailButton({ icon, label, active, onClick, testid }) {
   return (
-    <div data-testid={`nav-${label.toLowerCase()}`} onClick={onClick} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "10px 6px", cursor: "pointer", color: active ? palette.amber : palette.textSecondary, borderLeft: active ? `2px solid ${palette.amber}` : "2px solid transparent", background: active ? palette.surfaceAlt : "transparent" }}>
+    <div data-testid={testid || `nav-${label.toLowerCase()}`} onClick={onClick} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "10px 6px", cursor: "pointer", color: active ? palette.amber : palette.textSecondary, borderLeft: active ? `2px solid ${palette.amber}` : "2px solid transparent", background: active ? palette.surfaceAlt : "transparent" }}>
       {icon}
       <span style={{ fontSize: 9, letterSpacing: 0.3 }}>{label}</span>
     </div>
@@ -635,6 +877,7 @@ function NavRail({ view, setView, isAdmin }) {
     <div style={{ width: 56, background: palette.bg, borderRight: `1px solid ${palette.border}`, flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "center", paddingTop: 14, gap: 2 }}>
       <div style={{ marginBottom: 14 }}><Database size={18} color={palette.amber} /></div>
       <RailButton icon={<MessageSquare size={17} />} label="Chat" active={view === "chat"} onClick={() => setView("chat")} />
+      <RailButton icon={<LayoutDashboard size={17} />} label="Boards" testid="nav-dashboards" active={view === "dashboards"} onClick={() => setView("dashboards")} />
       {isAdmin && <RailButton icon={<SlidersHorizontal size={17} />} label="Admin" active={view === "admin"} onClick={() => setView("admin")} />}
     </div>
   );
@@ -681,6 +924,10 @@ function TextInput({ value, onChange, placeholder, testId }) {
 
 function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
   const isEdit = !!editingConnection;
+  // Non-secret cloud-warehouse fields (Snowflake/BigQuery) live in
+  // editingConnection.extra_params on edit — prefill those, but NEVER the
+  // password or the service-account JSON (both are secrets; blank = keep current).
+  const ep = (isEdit && editingConnection.extra_params) || {};
   const [form, setForm] = useState(
     isEdit
       ? {
@@ -691,9 +938,18 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
           database: editingConnection.database || "",
           username: editingConnection.username || "",
           password: "",  // never prefilled — blank means "keep current password"
+          account: ep.account || "",
+          warehouse: ep.warehouse || "",
+          role: ep.role || "",
+          db_schema: ep.schema || "",
+          project: ep.project || "",
+          dataset: ep.dataset || "",
+          service_account_json: "",  // never prefilled — blank means "keep current"
           send_result_rows_to_llm: editingConnection.send_result_rows_to_llm,
         }
-      : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "", send_result_rows_to_llm: true }
+      : { name: "", db_type: "postgresql", host: "", port: 5432, database: "", username: "", password: "",
+          account: "", warehouse: "", role: "", db_schema: "", project: "", dataset: "", service_account_json: "",
+          send_result_rows_to_llm: true }
   );
   // Comma-separated groups allowed to see/use this connection (blank = everyone).
   const [accessGroups, setAccessGroups] = useState(isEdit ? (editingConnection.access_groups || []).join(", ") : "");
@@ -705,10 +961,12 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
     setError(null);
     try {
       if (isEdit) {
-        // Only send the password if the admin typed a new one; blank leaves it unchanged.
-        const { password, ...rest } = form;
+        // Only send secrets if the admin typed a new value; blank leaves them
+        // unchanged (same rule for password and the BigQuery service-account JSON).
+        const { password, service_account_json, ...rest } = form;
         const payload = { ...rest, port: Number(form.port) };
         if (password) payload.password = password;
+        if (service_account_json) payload.service_account_json = service_account_json;
         await api.updateConnection(editingConnection.id, payload);
         const groups = accessGroups.split(",").map((g) => g.trim()).filter(Boolean);
         await api.setConnectionAccessGroups(editingConnection.id, groups);
@@ -732,8 +990,30 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
           <option value="mysql">MySQL</option>
           <option value="sqlite">SQLite</option>
           <option value="mssql">SQL Server</option>
+          <option value="snowflake">Snowflake</option>
+          <option value="bigquery">BigQuery</option>
         </select>
-        {form.db_type !== "sqlite" && (
+        {/* Snowflake: account/warehouse/db/schema/role + read-only user creds. */}
+        {form.db_type === "snowflake" && (
+          <>
+            <TextInput testId="conn-account-input" value={form.account} onChange={(v) => setForm({ ...form, account: v })} placeholder="Account (e.g. xy12345.us-east-1)" />
+            <TextInput testId="conn-warehouse-input" value={form.warehouse} onChange={(v) => setForm({ ...form, warehouse: v })} placeholder="Warehouse" />
+            <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder="Database name" />
+            <TextInput testId="conn-schema-input" value={form.db_schema} onChange={(v) => setForm({ ...form, db_schema: v })} placeholder="Schema (optional)" />
+            <TextInput testId="conn-role-input" value={form.role} onChange={(v) => setForm({ ...form, role: v })} placeholder="Role (read-only, optional)" />
+            <TextInput value={form.username} onChange={(v) => setForm({ ...form, username: v })} placeholder="Username (read-only role)" />
+            <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder={isEdit ? "Password (leave blank to keep current)" : "Password"} />
+          </>
+        )}
+        {/* BigQuery: project/dataset + a service-account key JSON (secret). */}
+        {form.db_type === "bigquery" && (
+          <>
+            <TextInput testId="conn-project-input" value={form.project} onChange={(v) => setForm({ ...form, project: v })} placeholder="GCP project id" />
+            <TextInput testId="conn-dataset-input" value={form.dataset} onChange={(v) => setForm({ ...form, dataset: v })} placeholder="Dataset (optional)" />
+          </>
+        )}
+        {/* The four original SQL db_types: host/port/user/password. */}
+        {form.db_type !== "sqlite" && form.db_type !== "snowflake" && form.db_type !== "bigquery" && (
           <>
             <TextInput value={form.host} onChange={(v) => setForm({ ...form, host: v })} placeholder="Host" />
             <TextInput value={form.port} onChange={(v) => setForm({ ...form, port: v })} placeholder="Port" />
@@ -741,13 +1021,30 @@ function AddConnectionForm({ onSaved, onCancel, editingConnection }) {
             <TextInput value={form.password} onChange={(v) => setForm({ ...form, password: v })} placeholder={isEdit ? "Password (leave blank to keep current)" : "Password"} />
           </>
         )}
-        <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
+        {form.db_type !== "snowflake" && form.db_type !== "bigquery" && (
+          <TextInput testId="conn-database-input" value={form.database} onChange={(v) => setForm({ ...form, database: v })} placeholder={form.db_type === "sqlite" ? "Path to .db file" : "Database name"} />
+        )}
       </div>
+      {form.db_type === "bigquery" && (
+        <div style={{ marginBottom: 8 }}>
+          <textarea
+            data-testid="conn-service-account-input"
+            value={form.service_account_json}
+            onChange={(e) => setForm({ ...form, service_account_json: e.target.value })}
+            placeholder={isEdit ? "Service-account key JSON (leave blank to keep current)" : "Service-account key JSON"}
+            rows={5}
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12, fontFamily: "monospace" }}
+          />
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 3 }}>
+            Encrypted at rest. Use a service account limited to BigQuery Data Viewer + Job User (read-only). See PRIVACY.md.
+          </div>
+        </div>
+      )}
       {isEdit && (
         <div style={{ marginBottom: 8 }}>
           <TextInput testId="conn-access-groups-input" value={accessGroups} onChange={setAccessGroups} placeholder="Allowed groups, comma-separated (e.g. hr, finance) — blank = every user" />
           <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 3 }}>
-            Sirf ye roles is connection ko dekh/query kar payenge. Khali chhoda to sabko dikhega. Admin ko hamesha dikhta hai.
+            Only these roles can see and query this connection. Leave empty to allow everyone. Admins always see it.
           </div>
         </div>
       )}
@@ -803,7 +1100,7 @@ function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin, organizations, isSup
       <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
         <div style={{ fontSize: 12, color: palette.teal, marginBottom: 6 }}>User created: {created.email}</div>
         <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 8 }}>
-          Password diya gaya woh unhe do — yahan wapas nahi dikhega. Wo login karke apna account use kar sakte hain.
+          Share this password with them — it won't be shown here again. They can log in and use their account.
         </div>
         <PillButton onClick={onCancel}>Close</PillButton>
       </div>
@@ -828,7 +1125,7 @@ function AddUserForm({ onSaved, onCancel, canGrantOrgAdmin, organizations, isSup
         )}
       </div>
       {isSuperAdmin && !organizations.length && (
-        <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>Pehle "Organizations" section se ek organization banao — usse pehle yahan user create nahi ho sakta.</div>
+        <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>First create an organization in the "Organizations" section — you can't add a user before that.</div>
       )}
       {error && <div style={{ color: palette.danger, fontSize: 11.5, marginBottom: 8 }}>{error}</div>}
       <div style={{ display: "flex", gap: 6 }}>
@@ -877,7 +1174,7 @@ function AddOrganizationForm({ onSaved, onCancel }) {
   if (createdOrg && !createdAdmin) {
     return (
       <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 12, background: palette.surfaceAlt }}>
-        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 8 }}>Organization "{createdOrg.name}" created — ab iska pehla org_admin banao.</div>
+        <div style={{ fontSize: 12, color: palette.teal, marginBottom: 8 }}>Organization "{createdOrg.name}" created — now create its first org_admin.</div>
         <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
           <TextInput value={adminForm.name} onChange={(v) => setAdminForm({ ...adminForm, name: v })} placeholder="Admin name" />
           <TextInput value={adminForm.email} onChange={(v) => setAdminForm({ ...adminForm, email: v })} placeholder="Admin email" />
@@ -937,15 +1234,15 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
   const save = async () => {
     setError(null);
     if (!form.table_name) {
-      setError("Table select karo.");
+      setError("Select a table.");
       return;
     }
     if (!form.applies_to_group.trim()) {
-      setError("Role daalo (jaise 'Accountant', 'hr') — kisi user ka naam nahi, ROLE ka naam.");
+      setError("Enter a role (like 'Accountant', 'hr') — a role name, not a user's name.");
       return;
     }
     if (form.rule_type === "block" && blockScope === "column" && !form.column_name.trim()) {
-      setError("Column naam daalo, ya 'Poori table block karo' select karo.");
+      setError("Enter a column name, or choose 'Block the whole table'.");
       return;
     }
     setSaving(true);
@@ -986,21 +1283,21 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
           <div style={{ display: "flex", gap: 14, marginBottom: blockScope === "column" ? 8 : 0 }}>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
               <input type="radio" checked={blockScope === "table"} onChange={() => setBlockScope("table")} />
-              Poori table block karo
+              Block the whole table
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
               <input type="radio" checked={blockScope === "column"} onChange={() => setBlockScope("column")} />
-              Sirf column(s) block karo
+              Block only column(s)
             </label>
           </div>
           {blockScope === "table" && (
             <div style={{ fontSize: 11, color: palette.textSecondary }}>
-              Is role ke liye "{form.table_name || "yeh"}" table poori tarah gayab ho jayegi — na data, na is bare mein koi jawab.
+              For this role, the "{form.table_name || "this"}" table is fully hidden — no data, and no answers about it.
             </div>
           )}
           {blockScope === "column" && (
             <select value={form.column_name} onChange={(e) => setForm({ ...form, column_name: e.target.value })} style={{ width: "100%", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
-              <option value="">Column select karo</option>
+              <option value="">Select a column</option>
               {schema?.[form.table_name]?.columns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
             </select>
           )}
@@ -1009,7 +1306,7 @@ function AddRuleForm({ connectionId, knownGroups, schema, editingRule, onSaved, 
 
       <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
         <div>
-          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4 }}>Role (naam nahi — jaise "Accountant", "hr")</div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4 }}>Role (not a name — like "Accountant", "hr")</div>
           <input
             list="known-groups"
             value={form.applies_to_group}
@@ -1049,7 +1346,7 @@ function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, 
 
   const save = async () => {
     if (!form.table_name || !form.match_column) {
-      setError("Table aur column dono select karo.");
+      setError("Select both a table and a column.");
       return;
     }
     setSaving(true);
@@ -1079,7 +1376,7 @@ function AddIdentityMapForm({ connectionId, users, schema, editingMap, onSaved, 
           {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
         </select>
         <select value={form.match_column} onChange={(e) => setForm({ ...form, match_column: e.target.value })} style={{ background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
-          <option value="">Match column select karo</option>
+          <option value="">Select a match column</option>
           {columnsForTable.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
         </select>
         <TextInput value={form.match_value} onChange={(v) => setForm({ ...form, match_value: v })} placeholder="Match value (e.g. fatima@company.sa)" />
@@ -1155,7 +1452,7 @@ function LoginScreen({ onAuthed, notice }) {
           queryfloor
         </div>
         <div style={{ fontSize: 12, color: palette.textSecondary, marginBottom: 20 }}>
-          {mode === "signup" ? "Naya account banao" : "Apne account mein login karo"}
+          {mode === "signup" ? "Create a new account" : "Log in to your account"}
         </div>
 
         {notice && <div data-testid="session-notice" style={{ color: palette.amber, fontSize: 11.5, marginBottom: 10 }}>{notice}</div>}
@@ -1229,9 +1526,9 @@ function LoginScreen({ onAuthed, notice }) {
         {signupAvailable && (
           <div style={{ fontSize: 11.5, color: palette.textSecondary, textAlign: "center" }}>
             {mode === "login" ? (
-              <>Naya user ho? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up karo</span></>
+              <>New here? <span data-testid="switch-to-signup" onClick={() => setMode("signup")} style={{ color: palette.amber, cursor: "pointer" }}>Sign up</span></>
             ) : (
-              <>Pehle se account hai? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in karo</span></>
+              <>Already have an account? <span data-testid="switch-to-login" onClick={() => setMode("login")} style={{ color: palette.amber, cursor: "pointer" }}>Log in</span></>
             )}
           </div>
         )}
@@ -1372,7 +1669,7 @@ function RoleCapabilitiesCard({ activeConnectionId, knownGroups, schema }) {
     <SectionCard title="Role Capabilities" icon={<SlidersHorizontal size={14} color={palette.amber} />}>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
-        Har role ke liye, har table ke liye alag se set karo — "insurance" role claims table pe reports chala sake, lekin employees table pe salary sirf specific lookup se hi (bulk list ya total nahi).
+        Set this per role and per table — e.g. the "insurance" role can run reports on the claims table, but on employees it can only look up a specific salary (no bulk list or totals).
       </div>
 
       {activeConnectionId && (
@@ -1385,7 +1682,7 @@ function RoleCapabilitiesCard({ activeConnectionId, knownGroups, schema }) {
                 style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: knownGroups.includes(selectedGroup) ? 0 : 6 }}
               >
                 {knownGroups.map((g) => <option key={g} value={g}>{g}</option>)}
-                <option value="__new__">+ Naya role type karo</option>
+                <option value="__new__">+ Type a new role</option>
               </select>
               {!knownGroups.includes(selectedGroup) && (
                 <input
@@ -1520,7 +1817,7 @@ function UserOverridesCard({ activeConnectionId, users, schema }) {
   return (
     <SectionCard title="User Overrides" icon={<Pencil size={14} color={palette.amber} />}>
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
-        Ek specific user ke liye role ke default se hatke exception do — baaki sab role ke rules se hi chalega, sirf jo yahan set karo wahi override hoga.
+        Give one user an exception from their role's defaults — everything else follows the role's rules; only what you set here is overridden.
       </div>
 
       {activeConnectionId && (
@@ -1587,7 +1884,7 @@ function SqlPromptCard() {
   };
 
   const reset = async () => {
-    if (!confirm("Reset karke default prompt pe wapas jaana hai? Aapke changes gum ho jaayenge.")) return;
+    if (!confirm("Reset to the default prompt? Your changes will be lost.")) return;
     setSaving(true);
     try {
       await api.resetSqlPrompt();
@@ -1609,8 +1906,8 @@ function SqlPromptCard() {
       }
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        Yeh woh system prompt hai jo LLM ko har query pe schema ke saath bheja jaata hai — yahan se edit karo,
-        code change ya restart ki zaroorat nahi. {isDefault ? "Abhi default prompt use ho raha hai." : `Custom prompt active hai${updatedAt ? ` · last saved ${new Date(updatedAt).toLocaleString()}` : ""}.`}
+        This is the system prompt sent to the AI with the schema on every query — edit it here,
+        no code change or restart needed. {isDefault ? "The default prompt is in use." : `A custom prompt is active${updatedAt ? ` · last saved ${new Date(updatedAt).toLocaleString()}` : ""}.`}
       </div>
       {loaded && (
         <textarea
@@ -1626,8 +1923,143 @@ function SqlPromptCard() {
         />
       )}
       <div style={{ marginTop: 8, fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
-        <AlertCircle size={10} /> Prompt ko galat edit karne se SQL generation break ho sakta hai — save karne se pehle test query zaroor chala lena.
+        <AlertCircle size={10} /> A bad edit to the prompt can break SQL generation — always run a test query before saving.
       </div>
+    </SectionCard>
+  );
+}
+
+function LlmConfigCard() {
+  // Per-organization LLM override. When a provider + API key are set, this org's
+  // chat queries use its OWN LLM account (the key is stored encrypted on the
+  // backend and NEVER returned here — we only ever see a "set" flag + masked hint).
+  const PROVIDERS = [
+    { value: "", label: "Platform default (global)" },
+    { value: "groq", label: "Groq" },
+    { value: "openai", label: "OpenAI" },
+    { value: "claude", label: "Claude" },
+    { value: "gemini", label: "Gemini" },
+    { value: "openrouter", label: "OpenRouter" },
+  ];
+  const [provider, setProvider] = useState("");
+  const [model, setModel] = useState("");
+  const [apiKey, setApiKey] = useState("");            // blank = leave stored key unchanged
+  const [keySet, setKeySet] = useState(false);
+  const [keyMasked, setKeyMasked] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [note, setNote] = useState(null);
+  const [loaded, setLoaded] = useState(false);
+
+  const load = async () => {
+    try {
+      const res = await api.getLlmConfig();
+      setProvider(res.llm_provider || "");
+      setModel(res.llm_model || "");
+      setKeySet(!!res.llm_api_key_set);
+      setKeyMasked(res.llm_api_key_masked || null);
+      setApiKey("");
+      setLoaded(true);
+    } catch { /* not an org_admin, or backend doesn't have it yet — ignore */ }
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const save = async () => {
+    setSaving(true);
+    setNote(null);
+    try {
+      // Only send llm_api_key when the admin actually typed something — omitting
+      // it means "keep the current stored key" (backend uses model_fields_set).
+      const payload = { llm_provider: provider || "", llm_model: model || "" };
+      if (apiKey !== "") payload.llm_api_key = apiKey;
+      await api.updateLlmConfig(payload);
+      await load();
+      setNote("Saved.");
+    } catch (e) {
+      setNote(e?.message || "Could not save — check the provider and key.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const clearOverride = async () => {
+    if (!confirm("Clear this organization's LLM key and fall back to the platform default?")) return;
+    setSaving(true);
+    setNote(null);
+    try {
+      // Explicit empty string clears the whole override on the backend.
+      await api.updateLlmConfig({ llm_api_key: "" });
+      await load();
+      setNote("Reverted to the platform default.");
+    } catch (e) {
+      setNote(e?.message || "Could not clear the override.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const inputStyle = { width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 };
+
+  return (
+    <SectionCard
+      title="LLM Provider"
+      icon={<Cpu size={14} color={palette.amber} />}
+      action={
+        <div style={{ display: "flex", gap: 6 }}>
+          {keySet && <PillButton onClick={clearOverride} disabled={saving}>Use platform default</PillButton>}
+          <PillButton tone="amber" onClick={save} disabled={saving}><span data-testid="llm-config-save">{saving ? "Saving..." : "Save"}</span></PillButton>
+        </div>
+      }
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Set your organization's own LLM provider, model and API key — your chat queries then use (and bill to) your own account.
+        Leave everything blank to use the platform default.
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>Provider</div>
+          <select
+            data-testid="llm-config-provider"
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+            style={inputStyle}
+          >
+            {PROVIDERS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+          </select>
+        </div>
+
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>Model (optional)</div>
+          <input
+            data-testid="llm-config-model"
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            placeholder="Leave blank for the provider's default model"
+            style={inputStyle}
+          />
+        </div>
+
+        <div>
+          <div style={{ fontSize: 10.5, color: palette.textSecondary, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.4 }}>
+            API key {keySet && <span style={{ color: palette.teal, textTransform: "none", letterSpacing: 0 }}>· key is set{keyMasked ? ` (${keyMasked})` : ""}</span>}
+          </div>
+          <input
+            data-testid="llm-config-api-key"
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={keySet ? "•••••••• (leave blank to keep the current key)" : "Paste your provider API key"}
+            style={inputStyle}
+          />
+        </div>
+      </div>
+
+      <div style={{ marginTop: 10, fontSize: 10.5, color: palette.textSecondary, display: "flex", alignItems: "center", gap: 5 }}>
+        <Lock size={10} /> Leave the key blank to keep the current one; clear it (via "Use platform default") to fall back to the platform default. The key is stored encrypted and never shown again.
+      </div>
+      {note && <div data-testid="llm-config-note" style={{ marginTop: 8, fontSize: 11, color: palette.teal }}>{note}</div>}
+      {loaded ? null : null}
     </SectionCard>
   );
 }
@@ -1733,9 +2165,9 @@ function BusinessGlossaryCard({ activeConnectionId, schema }) {
       action={<PillButton tone="amber" onClick={generate} disabled={!activeConnectionId || generating}>{generating ? "Generating..." : "Auto-suggest terms"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
-        Domain terms ko real table/column se map karo — jaise "TPA" ya "claim status". Manually add karo,
-        ya "Auto-suggest terms" se LLM se schema ke unclear/abbreviated column names ke liye suggestions
-        generate karwao — woh bhi pehle yahan review ke liye aate hain, seedha live nahi hote.
+        Map business terms to real tables/columns — like "TPA" or "claim status". Add them manually,
+        or use "Auto-suggest terms" to get AI suggestions for unclear or abbreviated column names —
+        those also come here for review first, they never go live directly.
       </div>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       {lastGenResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastGenResult.new_suggestions} naye suggestions mile ({lastGenResult.total_candidates_found} total is baar).</div>}
@@ -1798,7 +2230,173 @@ function BusinessGlossaryCard({ activeConnectionId, schema }) {
         </>
       )}
 
-      {terms.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi glossary term nahi hai — upar se add karo ya auto-suggest karwao.</div>}
+      {terms.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>No glossary terms yet — add one above or use auto-suggest.</div>}
+    </SectionCard>
+  );
+}
+
+function BusinessMetricsCard({ activeConnectionId, schema }) {
+  const [metrics, setMetrics] = useState([]);
+  const [editingId, setEditingId] = useState(null);
+  const [name, setName] = useState("");
+  const [synonyms, setSynonyms] = useState("");
+  const [sqlExpression, setSqlExpression] = useState("");
+  const [selectedTable, setSelectedTable] = useState("");
+  const [description, setDescription] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const tableNames = schema ? Object.keys(schema) : [];
+
+  const load = async () => {
+    if (!activeConnectionId) return setMetrics([]);
+    setMetrics(await api.listMetrics(activeConnectionId));
+  };
+
+  useEffect(() => { load(); }, [activeConnectionId]);
+
+  const resetForm = () => {
+    setEditingId(null); setName(""); setSynonyms(""); setSqlExpression(""); setSelectedTable(""); setDescription("");
+  };
+
+  const save = async () => {
+    if (!name.trim() || !sqlExpression.trim() || !activeConnectionId) return;
+    setSaving(true);
+    try {
+      const payload = {
+        connection_id: activeConnectionId, name: name.trim(),
+        synonyms: synonyms.trim() || null, sql_expression: sqlExpression.trim(),
+        table_name: selectedTable || null, description: description.trim() || null,
+      };
+      if (editingId) await api.updateMetric(editingId, payload);
+      else await api.addMetric(payload);
+      resetForm();
+      load();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const review = async (id, status) => {
+    await api.reviewMetric(id, status);
+    load();
+  };
+
+  const suggested = metrics.filter((m) => m.status === "suggested");
+  const confirmed = metrics.filter((m) => m.status !== "suggested" && m.status !== "rejected");
+  const rejected = metrics.filter((m) => m.status === "rejected");
+
+  const MetricRow = ({ m, showReview }) => (
+    <div data-testid="metric-row" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "8px 0", borderBottom: `1px solid ${palette.border}` }}>
+      <div>
+        <div style={{ fontSize: 12.5, color: palette.textPrimary }}>
+          {m.name} {m.synonyms && <span style={{ color: palette.textSecondary, fontSize: 11 }}>({m.synonyms})</span>}
+        </div>
+        <div style={{ fontSize: 11, color: palette.textSecondary, fontFamily: "'JetBrains Mono', monospace" }}>
+          {m.sql_expression}
+        </div>
+        <div style={{ fontSize: 11, color: palette.textSecondary }}>
+          {m.table_name ? `→ ${m.table_name}` : "→ (no single table)"} {m.description && `· ${m.description}`}
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+        {showReview ? (
+          <>
+            <PillButton tone="teal" onClick={() => review(m.id, "confirmed")}>Confirm</PillButton>
+            <PillButton tone="danger" onClick={() => review(m.id, "rejected")}>Reject</PillButton>
+          </>
+        ) : (
+          <>
+            <PillButton onClick={() => {
+              setEditingId(m.id); setName(m.name); setSynonyms(m.synonyms || "");
+              setSqlExpression(m.sql_expression); setSelectedTable(m.table_name || ""); setDescription(m.description || "");
+            }}><Pencil size={11} /></PillButton>
+            <PillButton tone="danger" onClick={async () => { await api.deleteMetric(m.id); load(); }}><Trash2 size={11} /></PillButton>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <SectionCard
+      title="Business Metrics"
+      icon={<BarChart3 size={14} color={palette.amber} />}
+    >
+      <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 12 }}>
+        Define canonical KPIs once — like "total revenue" = SUM(orders.total_amount). When a question
+        references a metric, its exact formula is given to the LLM so it uses the agreed definition
+        instead of guessing. The formula is only a prompt hint — the generated SQL is still validated
+        and runs read-only, exactly like every other query.
+      </div>
+      {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
+
+      {activeConnectionId && (
+        <div style={{ border: `1px solid ${palette.border}`, borderRadius: 8, padding: 12, marginBottom: 14, background: palette.surfaceAlt }}>
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <input
+              data-testid="metric-name-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder='Metric name (e.g. "total revenue")'
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+            <input
+              data-testid="metric-synonyms-input"
+              value={synonyms}
+              onChange={(e) => setSynonyms(e.target.value)}
+              placeholder="Synonyms, comma-separated (optional)"
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+          </div>
+          <input
+            data-testid="metric-sql-input"
+            value={sqlExpression}
+            onChange={(e) => setSqlExpression(e.target.value)}
+            placeholder="SQL formula (e.g. SUM(orders.total_amount))"
+            style={{ width: "100%", boxSizing: "border-box", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: 10, fontFamily: "'JetBrains Mono', monospace" }}
+          />
+          <div className="qf-form-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <select data-testid="metric-table-select" value={selectedTable} onChange={(e) => setSelectedTable(e.target.value)} style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}>
+              <option value="">★ No single anchor table (multi-join)</option>
+              {tableNames.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+            <input
+              data-testid="metric-description-input"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Business-meaning note (optional)"
+              style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5 }}
+            />
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <PillButton tone="amber" onClick={save} disabled={saving}><span data-testid="metric-save-button">{saving ? "Saving..." : editingId ? "Update metric" : "Add metric"}</span></PillButton>
+            {editingId && <PillButton onClick={resetForm}>Cancel</PillButton>}
+          </div>
+        </div>
+      )}
+
+      {suggested.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.amber, fontWeight: 600, margin: "8px 0 4px" }}>Review pending ({suggested.length})</div>
+          {suggested.map((m) => <MetricRow key={m.id} m={m} showReview />)}
+        </>
+      )}
+
+      {confirmed.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.teal, fontWeight: 600, margin: "12px 0 4px" }}>Active ({confirmed.length})</div>
+          {confirmed.map((m) => <MetricRow key={m.id} m={m} showReview={false} />)}
+        </>
+      )}
+
+      {rejected.length > 0 && (
+        <>
+          <div style={{ fontSize: 11, color: palette.textSecondary, fontWeight: 600, margin: "12px 0 4px" }}>Rejected ({rejected.length})</div>
+          {rejected.map((m) => <MetricRow key={m.id} m={m} showReview={false} />)}
+        </>
+      )}
+
+      {metrics.length === 0 && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>No metrics yet — add one above.</div>}
     </SectionCard>
   );
 }
@@ -1863,9 +2461,9 @@ function RelationshipAnalyzerCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={runAnalyze} disabled={!activeConnectionId || analyzing}>{analyzing ? "Analyzing..." : "Analyze schema"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        Schema mein columns ke naam se joins detect karta hai jaha FK constraint declared nahi hai
-        (bahut common hota hai real-world DBs mein). Sirf tumhare "Confirm" karne ke baad hi
-        yeh relationship LLM ko bheji jaati hai — bina review ke koi bhi guess query mein use nahi hoti.
+        Detects joins from column names where no foreign-key constraint is declared
+        (very common in real-world databases). A relationship is only sent to the AI after you
+        "Confirm" it — no unreviewed guess is ever used in a query.
       </div>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       {lastResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastResult.new_suggestions} naye suggestions mile ({lastResult.total_candidates_found} total candidates is baar).</div>}
@@ -1892,7 +2490,7 @@ function RelationshipAnalyzerCard({ activeConnectionId }) {
       )}
 
       {activeConnectionId && rels.length === 0 && (
-        <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi relationship analyze nahi hui — "Analyze schema" pe click karo.</div>
+        <div style={{ fontSize: 12, color: palette.textSecondary }}>No relationships analyzed yet — click "Analyze schema".</div>
       )}
     </SectionCard>
   );
@@ -1971,9 +2569,8 @@ function SemanticLayerCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={generate} disabled={!activeConnectionId || generating}>{generating ? "Generating..." : "Generate table purposes"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        Har table ka ek short business-purpose description — LLM ko sirf column names se nahi,
-        yeh bhi pata chalta hai ki table asal mein represent kya karti hai. Sirf "Confirm" kiye
-        descriptions hi query-time prompt mein jaate hain.
+        A short business-purpose description for each table — so the AI knows what a table actually
+        represents, not just its column names. Only "Confirm"ed descriptions are used at query time.
       </div>
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
       {lastResult && <div style={{ fontSize: 11, color: palette.teal, marginBottom: 8 }}>{lastResult.new_suggestions} naye tables mile ({lastResult.total_candidates_found} total is baar).</div>}
@@ -1997,7 +2594,7 @@ function SemanticLayerCard({ activeConnectionId }) {
         </>
       )}
       {activeConnectionId && descriptions.length === 0 && (
-        <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi description nahi hai — "Generate table purposes" pe click karo.</div>
+        <div style={{ fontSize: 12, color: palette.textSecondary }}>No descriptions yet — click "Generate table purposes".</div>
       )}
     </SectionCard>
   );
@@ -2037,16 +2634,16 @@ function SchemaProfilerCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={runProfile} disabled={!activeConnectionId || profiling}>{profiling ? "Profiling..." : "Profile schema"}</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 8 }}>
-        Har table ka ek bounded sample padhta hai (poora table scan nahi) — null%, distinct values,
-        aur lookup/reference tables detect karta hai. Yeh full accuracy nahi, ek estimate hai.
+        Reads a small sample of each table (not a full scan) — null %, distinct values,
+        and detects lookup/reference tables. This is an estimate, not exact.
       </div>
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: palette.textSecondary, marginBottom: 10, cursor: "pointer" }}>
         <input type="checkbox" checked={includeSamples} onChange={(e) => setIncludeSamples(e.target.checked)} />
-        Include sample values (sensitive-looking columns jaise password/salary/SSN kabhi include nahi hote, chahe yeh on ho)
+        Include sample values (sensitive-looking columns like password/salary/SSN are never included, even if this is on)
       </label>
 
       {!activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Select a connection in the top bar first.</div>}
-      {!profile && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi profile nahi hai — "Profile schema" pe click karo.</div>}
+      {!profile && activeConnectionId && <div style={{ fontSize: 12, color: palette.textSecondary }}>No profile yet — click "Profile schema".</div>}
 
       {profile && (
         <>
@@ -2120,8 +2717,8 @@ function LearningStoreCard({ activeConnectionId }) {
       action={<PillButton tone="amber" onClick={exportData}><Download size={11} /> Export</PillButton>}
     >
       <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-        User feedback (👍/👎) yahan consolidate hota hai — 👎 wale corrections future mein prompt/glossary
-        improve karne ke kaam aayenge. Kuch bhi automatically apply nahi hota, sirf review ke liye hai.
+        User feedback (👍/👎) is collected here — 👎 corrections help improve the prompt and glossary
+        later. Nothing is applied automatically; it is only for review.
       </div>
       {stats && (
         <div style={{ display: "flex", gap: 16, marginBottom: 10, fontSize: 12 }}>
@@ -2139,7 +2736,7 @@ function LearningStoreCard({ activeConnectionId }) {
           {n.corrected_sql && <div style={{ color: palette.teal, fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, marginTop: 2 }}>corrected: {n.corrected_sql}</div>}
         </div>
       ))}
-      {showNegatives && negatives.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>Koi 👎 feedback abhi tak nahi hai.</div>}
+      {showNegatives && negatives.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No 👎 feedback yet.</div>}
     </SectionCard>
   );
 }
@@ -2199,7 +2796,7 @@ function OrganizationRow({ org, onUpdated }) {
         <PillButton
           tone="danger"
           onClick={async () => {
-            if (!confirm(`Delete organization "${org.name}"? Sirf tabhi delete hoga jab isme koi user/connection na ho.`)) return;
+            if (!confirm(`Delete organization "${org.name}"? It can only be deleted when it has no users or connections.`)) return;
             try {
               await api.deleteOrganization(org.id);
               onUpdated();
@@ -2330,7 +2927,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     <div className="qf-admin-pad" style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 860, margin: "0 auto" }}>
         <div style={{ fontSize: 18, fontWeight: 600, color: palette.textPrimary, marginBottom: 2, fontFamily: "'JetBrains Mono', monospace" }}>Admin</div>
-        <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users aur rules — sab yahin se, live backend ke saath.</div>
+        <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users and rules — all from here, live.</div>
 
         <SectionCard title="Features" icon={<Mic size={14} color={palette.amber} />}>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
@@ -2344,10 +2941,10 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                 try { await api.updateVoiceSetting(next); } catch { setVoiceEnabled(!next); }
               }}
             />
-            Voice input (mic) — chat mein bol kar sawal puchne ka option sab users ko dikhe
+            Voice input (mic) — show all users the option to ask by speaking in chat
           </label>
           <div style={{ fontSize: 10.5, color: palette.textSecondary, marginTop: 4 }}>
-            Off karo to mic button chhup jaata hai. (Browser ka apna speech-to-text use hota hai — audio hamare server pe nahi jaata.)
+            Turn off to hide the mic button. (Uses the browser's own speech-to-text — audio never goes to our server.)
           </div>
         </SectionCard>
 
@@ -2393,8 +2990,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         <SectionCard title="Users & Roles" icon={<Users size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddUser(!showAddUser)}><Plus size={12} /> Add user</PillButton>}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
             {isSuperAdminUser(currentUser)
-              ? "Super admin kisi bhi organization ke liye seedha admin/member bana sakta hai (dropdown se organization choose karo) — ya us organization ka apna org_admin bhi khud bana sakta hai."
-              : "Har user ko koi bhi role naam de sakte ho — \"hr\", \"account\", \"finance\" — sirf \"admin\"/\"user\" tak limited nahi. Access Rules mein isi role naam se restrictions banti hain. \"member\"/\"org_admin\" dropdown se decide hota hai ki user apne organization ka admin hai ya nahi."}
+              ? "A super admin can create an admin or member for any organization (pick it from the dropdown) — or that organization's own org_admin can create them."
+              : "You can give a user any role name — \"hr\", \"account\", \"finance\" — not just \"admin\"/\"user\". Access Rules use this role name to set restrictions. The \"member\"/\"org_admin\" dropdown decides whether the user is an admin of their organization."}
           </div>
           {showAddUser && (
             <AddUserForm
@@ -2435,7 +3032,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         {isSuperAdminUser(currentUser) && (
           <SectionCard title="Organizations" icon={<Database size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddOrg(!showAddOrg)}><Plus size={12} /> Add organization</PillButton>}>
             <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-              Har company apna alag organization hai — apne users, connections, aur data ek dusre se completely alag rehte hain. Sirf tum (super_admin) sabko manage kar sakte ho.
+              Each company is its own organization — its users, connections, and data stay completely separate from others. Only you (super_admin) can manage them all.
             </div>
             {showAddOrg && <AddOrganizationForm onSaved={loadOrganizations} onCancel={() => setShowAddOrg(false)} />}
             <div style={{ overflowX: "auto" }}>
@@ -2460,7 +3057,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
 
         <SectionCard title="WhatsApp user mapping" icon={<MessageSquare size={14} color={palette.amber} />}>
           <div style={{ fontSize: 11, color: palette.textSecondary, marginBottom: 10 }}>
-            Har WhatsApp number ko ek existing Talk-to-SQL user se link kar sakte ho. Is se multiple numbers alag-alag users ke saath kaam kar sakte hain.
+            Link each WhatsApp number to an existing Talk-to-SQL user. This lets several numbers work with different users.
           </div>
           {whatsAppMessage && <div style={{ fontSize: 11, color: palette.amber, marginBottom: 8 }}>{whatsAppMessage}</div>}
           <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
@@ -2502,7 +3099,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
               tone="amber"
               onClick={async () => {
                 if (!newWhatsAppSender || !newWhatsAppUserId) {
-                  setWhatsAppMessage("Sender aur user dono required hain.");
+                  setWhatsAppMessage("Both sender and user are required.");
                   return;
                 }
                 try {
@@ -2520,7 +3117,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
               <Plus size={11} /> Save
             </PillButton>
           </div>
-          {whatsAppMappings.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>Abhi koi WhatsApp mapping nahi hai.</div>}
+          {whatsAppMappings.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No WhatsApp mappings yet.</div>}
           {whatsAppMappings.length > 0 && (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
@@ -2558,6 +3155,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
             <Lock size={10} /> API keys are set via .env for now — key management UI is a Phase 2 item.
           </div>
         </SectionCard>
+
+        <LlmConfigCard />
 
         <SqlPromptCard />
 
@@ -2623,6 +3222,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         <RelationshipAnalyzerCard activeConnectionId={activeConnectionId} />
 
         <BusinessGlossaryCard activeConnectionId={activeConnectionId} schema={activeSchema} />
+
+        <BusinessMetricsCard activeConnectionId={activeConnectionId} schema={activeSchema} />
 
         <UserOverridesCard activeConnectionId={activeConnectionId} users={users} schema={activeSchema} />
 
@@ -2702,6 +3303,162 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
             </div>
           ))}
         </SectionCard>
+      </div>
+    </div>
+  );
+}
+
+function DashboardsView({ isMobile }) {
+  const [dashboards, setDashboards] = useState([]);
+  const [openId, setOpenId] = useState(null);
+  const [newName, setNewName] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    setLoading(true);
+    try {
+      setDashboards(await api.listDashboards());
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { refresh(); }, []);
+
+  async function create() {
+    if (!newName.trim()) return;
+    try {
+      await api.createDashboard(newName.trim());
+      setNewName("");
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function remove(id) {
+    try {
+      await api.deleteDashboard(id);
+      if (openId === id) setOpenId(null);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  if (openId != null) {
+    return <DashboardDetail dashboardId={openId} onBack={() => { setOpenId(null); refresh(); }} isMobile={isMobile} />;
+  }
+
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px 14px" : "20px 24px" }}>
+      <div style={{ maxWidth: 1000, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, color: palette.textPrimary, fontWeight: 600, marginBottom: 16 }}>
+          <LayoutDashboard size={18} color={palette.amber} /> Dashboards
+        </div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 18 }}>
+          <input
+            data-testid="new-dashboard-name"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && create()}
+            placeholder="New dashboard name"
+            style={{ flex: 1, maxWidth: 320, background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 8, padding: "8px 12px", color: palette.textPrimary, fontSize: 13, outline: "none" }}
+          />
+          <button data-testid="create-dashboard-button" onClick={create} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: palette.amber, border: "none", borderRadius: 8, padding: "8px 14px", color: palette.bg, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>
+            <Plus size={14} /> Create
+          </button>
+        </div>
+        {error && <div style={{ color: palette.danger, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+        {loading ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>Loading…</div>
+        ) : dashboards.length === 0 ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>No dashboards yet. Create one above, then use “Save to dashboard” on any query result.</div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 12 }}>
+            {dashboards.map((d) => (
+              <div key={d.id} data-testid="dashboard-card" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <div onClick={() => setOpenId(d.id)} style={{ cursor: "pointer", flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, color: palette.textPrimary, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.name}</div>
+                    <div style={{ fontSize: 11, color: palette.textSecondary, marginTop: 4 }}>{d.tile_count} tile{d.tile_count === 1 ? "" : "s"}</div>
+                  </div>
+                  <button data-testid="delete-dashboard-button" onClick={() => remove(d.id)} title="Delete dashboard" style={{ background: "transparent", border: "none", padding: 2, cursor: "pointer", flexShrink: 0 }}>
+                    <Trash2 size={14} color={palette.textSecondary} />
+                  </button>
+                </div>
+                <button onClick={() => setOpenId(d.id)} style={{ marginTop: 12, background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 10px", color: palette.amber, fontSize: 11.5, cursor: "pointer" }}>Open</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function DashboardDetail({ dashboardId, onBack, isMobile }) {
+  const [dashboard, setDashboard] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    setLoading(true);
+    try {
+      setDashboard(await api.getDashboard(dashboardId));
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { refresh(); }, [dashboardId]);
+
+  async function removeTile(tileId) {
+    try {
+      await api.deleteTile(dashboardId, tileId);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px 14px" : "20px 24px" }}>
+      <div style={{ maxWidth: 1200, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+          <button onClick={onBack} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "5px 10px", color: palette.textSecondary, fontSize: 12, cursor: "pointer" }}>
+            <ChevronRight size={13} style={{ transform: "rotate(180deg)" }} /> Back
+          </button>
+          <div style={{ fontSize: 15, color: palette.textPrimary, fontWeight: 600 }}>{dashboard?.name || "Dashboard"}</div>
+        </div>
+        {error && <div style={{ color: palette.danger, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+        {loading ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>Loading…</div>
+        ) : dashboard && dashboard.tiles.length === 0 ? (
+          <div style={{ color: palette.textSecondary, fontSize: 13 }}>No tiles yet. Use “Save to dashboard” on a query result in Chat.</div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 16 }}>
+            {dashboard && dashboard.tiles.map((t) => (
+              <div key={t.id} data-testid="dashboard-tile" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 6 }}>
+                  <div style={{ fontSize: 13, color: palette.textPrimary, fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{t.title}</div>
+                  <button data-testid="delete-tile-button" onClick={() => removeTile(t.id)} title="Remove tile" style={{ background: "transparent", border: "none", padding: 2, cursor: "pointer", flexShrink: 0 }}>
+                    <Trash2 size={13} color={palette.textSecondary} />
+                  </button>
+                </div>
+                <ResultTable columns={t.columns} rows={t.rows} visualization={t.visualization} />
+                <div style={{ fontSize: 10, color: palette.textSecondary, marginTop: 8 }}>saved {new Date(t.created_at).toLocaleDateString()}</div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2914,7 +3671,7 @@ export default function App() {
               <div style={{ maxWidth: 720, margin: "0 auto" }}>
                 {messages.length === 0 && !loadError && (
                   <div style={{ color: palette.textSecondary, fontSize: 13, textAlign: "center", marginTop: 60 }}>
-                    {activeConnectionId ? "apna database se ek sawal pucho neeche se." : isOrgAdminUser(user) ? "pehle Admin tab mein ek connection add karo." : "abhi koi database connect nahi hai — admin se contact karo."}
+                    {activeConnectionId ? "Ask your database a question below." : isOrgAdminUser(user) ? "First add a connection in the Admin tab." : "No database is connected yet — contact your admin."}
                   </div>
                 )}
                 {messages.map((m, i) => <ChatMessage key={i} msg={m} showSql={isOrgAdminUser(user)} />)}
@@ -2933,7 +3690,7 @@ export default function App() {
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && send()}
-                  placeholder="apna database se ek sawal pucho..."
+                  placeholder="Ask your database a question..."
                   disabled={!activeConnectionId || !sessionId}
                   style={{ width: "100%", background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: voiceEnabled ? "12px 68px 12px 14px" : "12px 44px 12px 14px", color: palette.textPrimary, fontSize: 13.5, outline: "none", boxSizing: "border-box" }}
                 />
@@ -2950,10 +3707,12 @@ export default function App() {
               </div>
             </div>
           </>
+        ) : view === "dashboards" ? (
+          <DashboardsView isMobile={isMobile} />
         ) : isOrgAdminUser(user) ? (
           <AdminView connections={connections} refreshConnections={refreshConnections} activeConnectionId={activeConnectionId} activeSchema={schema} voiceEnabled={voiceEnabled} setVoiceEnabled={setVoiceEnabled} currentUser={user} />
         ) : (
-          <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>Ye section aapke account ke liye available nahi hai.</div>
+          <div style={{ padding: 24, color: palette.textSecondary, fontSize: 13 }}>This section is not available for your account.</div>
         )}
       </div>
     </div>

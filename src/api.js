@@ -59,6 +59,8 @@ export const api = {
   changePassword: (data) => request("/auth/change-password", { method: "POST", body: JSON.stringify(data) }),
   getAuthConfig: () => request("/auth/config"),
   updateVoiceSetting: (enabled) => request("/settings/voice", { method: "PATCH", body: JSON.stringify({ enabled }) }),
+  getLlmConfig: () => request("/settings/llm-config"),
+  updateLlmConfig: (data) => request("/settings/llm-config", { method: "PATCH", body: JSON.stringify(data) }),
   exchangeSsoCode: (code) => request("/auth/sso/exchange", { method: "POST", body: JSON.stringify({ code }) }),
 
   // Connections
@@ -156,6 +158,13 @@ export const api = {
   generateGlossary: (connectionId) => request(`/connections/${connectionId}/generate-glossary`, { method: "POST" }),
   reviewGlossaryTerm: (id, status) => request(`/glossary/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }),
 
+  // Business metrics / KPI layer (canonical name -> SQL formula, per connection)
+  listMetrics: (connectionId) => request(`/metrics/${connectionId}`),
+  addMetric: (data) => request("/metrics", { method: "POST", body: JSON.stringify(data) }),
+  updateMetric: (id, data) => request(`/metrics/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  reviewMetric: (id, status) => request(`/metrics/${id}/review`, { method: "PATCH", body: JSON.stringify({ status }) }),
+  deleteMetric: (id) => request(`/metrics/${id}`, { method: "DELETE" }),
+
   // Relationship analyzer (naming-convention join detection, admin-reviewed)
   analyzeRelationships: (connectionId) => request(`/connections/${connectionId}/analyze-relationships`, { method: "POST" }),
   listRelationships: (connectionId) => request(`/connections/${connectionId}/relationships`),
@@ -171,6 +180,15 @@ export const api = {
   profileSchema: (connectionId, includeSampleValues) =>
     request(`/connections/${connectionId}/profile-schema`, { method: "POST", body: JSON.stringify({ include_sample_values: includeSampleValues }) }),
   getSchemaProfile: (connectionId) => request(`/connections/${connectionId}/schema-profile`),
+
+  // Dashboards (private, per-user saved result tiles — charts Phase 2)
+  listDashboards: () => request("/dashboards"),
+  createDashboard: (name) => request("/dashboards", { method: "POST", body: JSON.stringify({ name }) }),
+  getDashboard: (id) => request(`/dashboards/${id}`),
+  deleteDashboard: (id) => request(`/dashboards/${id}`, { method: "DELETE" }),
+  addTile: (dashboardId, { title, columns, rows, visualization }) =>
+    request(`/dashboards/${dashboardId}/tiles`, { method: "POST", body: JSON.stringify({ title, columns, rows, visualization }) }),
+  deleteTile: (dashboardId, tileId) => request(`/dashboards/${dashboardId}/tiles/${tileId}`, { method: "DELETE" }),
 
   // Organizations (super_admin only) — multi-tenant company management
   listOrganizations: () => request("/organizations"),

@@ -73,7 +73,7 @@ Result + Summary
 | `sso_code_store.py` | One-time login code hand-off between the SSO callback redirect and the frontend's token exchange (Redis-or-memory, same pattern as `rate_limiter.py`) — shared by both OIDC and SAML |
 | `input_sanitizer.py` | Identifier validation (table/column names that get concatenated into raw SQL) + free-text control-character stripping (chat questions, names) |
 | `security.py` | Encrypts/decrypts customer DB passwords (Fernet) |
-| `db_connector.py` | Builds SQLAlchemy engines for customer DBs (Postgres/MySQL/MSSQL/SQLite); caches one pooled engine per connection_id (`get_cached_engine`) instead of opening a fresh pool every request |
+| `db_connector.py` | Builds SQLAlchemy engines for customer DBs (Postgres/MySQL/MSSQL/SQLite + Snowflake/BigQuery); caches one pooled engine per connection_id (`get_cached_engine`, or `engine_for_connection(conn)` from an ORM row) instead of opening a fresh pool every request. The two cloud-warehouse drivers are OPTIONAL extras (`backend/requirements-cloud.txt`) and are **lazy-imported** inside their provider branch — the module imports fine (and the whole app/test suite runs) with neither installed; a cloud connection used without its driver raises a clear "requires '…'" error |
 | `schema_fetcher.py` | Reads table/column/FK metadata from a customer DB; naive keyword-based table relevance scoring |
 | `relationship_analyzer.py` | Detects likely joins via column-naming convention where no FK constraint exists |
 | `glossary.py` | Matches business terms in a question against confirmed glossary entries |
@@ -109,7 +109,7 @@ This is **not** the customer's data — it's QueryFloor's own operational databa
 |---|---|
 | `users` | Login accounts, group (role) membership, `is_active` (admin-disable flag — checked on every request, not just at login), `sso_subject`/`sso_provider` (set when provisioned/linked via SSO — see §13) |
 | `api_keys` | Long-lived enterprise-integration credentials (`X-API-Key` header, alternative to a JWT). Only a SHA-256 hash is stored; the plaintext key is shown exactly once, at creation |
-| `connections` | Saved customer DB connections (password stored encrypted); `send_result_rows_to_llm` (default `true`) — see §14 and `PRIVACY.md` |
+| `connections` | Saved customer DB connections (password stored encrypted); `db_type` is postgresql/mysql/sqlite/mssql/**snowflake**/**bigquery**; `extra_params` (nullable JSON of NON-secret cloud-warehouse metadata — Snowflake account/warehouse/schema/role, BigQuery project/dataset) and `encrypted_extra_secret` (nullable, Fernet-encrypted BigQuery service-account JSON) are NULL for the four original types; `send_result_rows_to_llm` (default `true`) — see §14 and `PRIVACY.md` |
 | `access_rules` | Row/column visibility rules per group per connection |
 | `role_capabilities` / `user_capability_overrides` | Feature-level permission gating |
 | `user_identity_map` | Maps a QueryFloor user to their identity in the customer's own data (for "my own records" style rules) |
@@ -264,6 +264,7 @@ VITE_API_URL=https://your-backend-domain.com
 | `test_sso.py` | OIDC SSO disabled by default; state signing (valid/tampered/wrong-purpose); one-time code store; full callback flow with the IdP calls mocked — new-user provisioning (non-admin), link-by-email, disabled-account rejection, invalid state, single-use code exchange |
 | `test_saml.py` | SAML SSO disabled by default; full ACS flow with `saml.process_response` mocked — new-user provisioning, link-by-email, disabled-account rejection, missing/invalid RelayState; PLUS two tests with nothing mocked — real signature verification against a self-signed test IdP cert, and an XML Signature Wrapping regression-pin test (a two-Assertion Response is rejected outright) |
 | `test_privacy_settings.py` | `send_result_rows_to_llm` defaults to `true`; settable at creation and via `PATCH /connections/{id}/privacy-settings` (admin-only); a real `/chat/query` call (LLM calls mocked) proves `summarize_result` is skipped entirely when the flag is off and still called when it's on |
+| `test_cloud_connectors.py` | Snowflake/BigQuery connectors with NO real drivers installed (fake driver modules via `sys.modules`, mocked `create_engine`/`event.listens_for`): Snowflake URL carries account/warehouse/schema/role; BigQuery passes decrypted `credentials_info`; missing-driver → clear ValueError; service-account JSON encrypted at rest + round-trips; serialization never leaks password/secret; the two new columns self-migrate preserving old rows; `probe_read_only` for BigQuery returns "unknown" without touching the engine; conditional field validation → 400 |
 | *(all other existing test files)* | Schema profiling, embeddings, conversation context, learning store, metadata store, permission-error detection, schema retriever, SQL cost estimator, SQL repair, viz planner |
 
 Run with:

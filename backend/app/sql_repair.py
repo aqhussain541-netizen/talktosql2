@@ -21,7 +21,7 @@ class SqlRepairError(Exception):
     pass
 
 
-def repair_sql(question: str, failed_sql: str, error_message: str, semantic_context: str, model: str = None, provider: str = None, call_sink: list | None = None) -> dict:
+def repair_sql(question: str, failed_sql: str, error_message: str, semantic_context: str, model: str = None, provider: str = None, call_sink: list | None = None, api_key: str | None = None) -> dict:
     """
     Attempts ONE repair pass when a validated, security-approved SQL statement
     still fails at actual execution against the customer's DB (e.g. "no such
@@ -65,6 +65,7 @@ DATABASE ERROR:
             temperature=0,
             max_tokens=settings.MAX_SQL_GEN_TOKENS,
             response_format={"type": "json_object"},
+            api_key=api_key,
         )
         raw = response["content"]
     except LLMProviderError as e:

@@ -25,7 +25,7 @@ if settings.SENTRY_DSN:
     except ImportError:
         logger.warning("SENTRY_DSN is set but sentry-sdk isn't installed — run: pip install sentry-sdk")
 
-from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, org_scoped_key
+from app.models import init_db, get_db, Connection, ChatSession, QueryLog, LLMCallLog, AccessRule, User, UserIdentityMap, RoleCapability, UserCapabilityOverride, AppSetting, BusinessGlossaryTerm, BusinessMetric, InferredRelationship, TableDescription, SchemaProfile, ApiKey, QueryCache, ConnectionAccess, Organization, Dashboard, DashboardTile, org_scoped_key
 from app.schema_profiler import profile_schema, lookup_table_names
 from app.glossary import list_terms, match_glossary_terms, glossary_to_prompt_string, matched_table_names
 from app.relationship_analyzer import analyze_relationships
@@ -38,14 +38,14 @@ from app.sql_cost_estimator import estimate_risk, QueryRiskError
 from app.conversation_context import build_context_block, get_recent_successful_turns
 from app.viz_planner import plan_visualization
 from app.learning_store import get_positive_examples, get_negative_examples, export_training_data, get_stats as get_learning_stats
-from app.security import encrypt, mask
+from app.security import encrypt, decrypt, mask
 from app.auth import (
     hash_password, verify_password, create_access_token, get_current_user, require_admin,
     require_org_admin, require_super_admin,
     generate_api_key, hash_api_key,
 )
 from app.org_scope import get_owned_connection, get_owned_user, org_scoped, stamp_organization_id
-from app.db_connector import get_engine, get_cached_engine, invalidate_cached_engine, test_connection, probe_read_only
+from app.db_connector import get_engine, get_cached_engine, engine_for_connection, invalidate_cached_engine, test_connection, probe_read_only
 from app.schema_fetcher import fetch_schema, schema_to_prompt_string
 from app.access_rules import (
     get_blocked_columns, get_blocked_tables, get_row_level_rules, apply_row_level_filters, MissingIdentityMappingError
@@ -63,7 +63,7 @@ from app.input_sanitizer import validate_identifier, sanitize_free_text
 from app import sso
 from app.sso_code_store import sso_code_store
 from app.twilio_verify import verify_signature as verify_twilio_signature, reconstruct_url
-from app.llm_provider import resolve_provider_and_model
+from app.llm_provider import resolve_provider_and_model, resolve_org_llm, _normalize_provider
 
 try:
     # python3-saml (and its native xmlsec dependency) is only needed for SAML
@@ -517,14 +517,27 @@ def delete_session(session_id: int, current_user: User = Depends(get_current_use
 
 # ---------- Schemas (request/response bodies) ----------
 
+# Cloud-warehouse provider fields shared by ConnectionIn/ConnectionUpdateIn.
+# NOTE: the Snowflake schema field is named `db_schema` NOT `schema` — `schema`
+# collides with Pydantic BaseModel.schema(); it's mapped into extra_params["schema"].
 class ConnectionIn(BaseModel):
     name: str
-    db_type: str  # postgresql | mysql | sqlite | mssql
+    db_type: str  # postgresql | mysql | sqlite | mssql | snowflake | bigquery
     host: str = ""
     port: int = 0
-    database: str
+    database: str = ""
     username: str = ""
     password: str = ""
+    # Snowflake provider fields (non-secret) -> Connection.extra_params.
+    account: str | None = None
+    warehouse: str | None = None
+    role: str | None = None
+    db_schema: str | None = None
+    # BigQuery provider fields (non-secret) -> Connection.extra_params.
+    project: str | None = None
+    dataset: str | None = None
+    # BigQuery service-account JSON (SECRET) -> Connection.encrypted_extra_secret.
+    service_account_json: str | None = None
     # Privacy control — see models.py:Connection.send_result_rows_to_llm.
     send_result_rows_to_llm: bool = True
     # Only honored for a super_admin caller (see org_scope.stamp_organization_id)
@@ -537,7 +550,8 @@ class ConnectionUpdateIn(BaseModel):
     """Every field optional — only the ones supplied are changed (PATCH
     semantics). `password` is special: omitted or blank means keep the current
     encrypted password (an admin editing host/port shouldn't have to re-enter
-    credentials, and we never send the plaintext back to prefill the form)."""
+    credentials, and we never send the plaintext back to prefill the form).
+    `service_account_json` follows the same blank=keep-current rule."""
     name: str | None = None
     db_type: str | None = None
     host: str | None = None
@@ -545,6 +559,14 @@ class ConnectionUpdateIn(BaseModel):
     database: str | None = None
     username: str | None = None
     password: str | None = None
+    # Cloud-warehouse provider fields (see ConnectionIn).
+    account: str | None = None
+    warehouse: str | None = None
+    role: str | None = None
+    db_schema: str | None = None
+    project: str | None = None
+    dataset: str | None = None
+    service_account_json: str | None = None
     send_result_rows_to_llm: bool | None = None
 
 
@@ -968,8 +990,62 @@ def user_can_access_connection(db: Session, connection_id: int, user: User) -> b
     return (not grants) or (user.group in grants)
 
 
+def _serialize_connection(conn, access_groups=None) -> dict:
+    """Serialize a Connection for an admin response. SECURITY: only NON-secret
+    fields ever leave this backend — encrypted_password, encrypted_extra_secret
+    and the raw service-account JSON are NEVER included. For cloud connections,
+    the parsed (non-secret) extra_params are returned for admin display, plus a
+    boolean `service_account_configured` marker (never the secret itself)."""
+    out = {
+        "id": conn.id, "name": conn.name, "db_type": conn.db_type, "host": conn.host,
+        "port": conn.port, "database": conn.database, "username": conn.username,
+        "status": conn.status, "send_result_rows_to_llm": conn.send_result_rows_to_llm,
+        "organization_id": conn.organization_id,
+    }
+    if conn.extra_params:
+        try:
+            out["extra_params"] = json.loads(conn.extra_params)
+        except (ValueError, TypeError):
+            out["extra_params"] = None
+    if conn.db_type == "bigquery":
+        out["service_account_configured"] = bool(conn.encrypted_extra_secret)
+    if access_groups is not None:
+        out["access_groups"] = access_groups
+    return out
+
+
+def _build_cloud_extra_params(payload) -> dict:
+    """Assemble the NON-secret provider-metadata dict for a Snowflake/BigQuery
+    connection from the flat request fields. Only non-None values are stored, and
+    the request's `db_schema` maps to extra_params['schema']. Returns {} for the
+    four original db_types (nothing to store)."""
+    if payload.db_type == "snowflake":
+        params = {"account": payload.account, "warehouse": payload.warehouse,
+                  "role": payload.role, "schema": payload.db_schema}
+    elif payload.db_type == "bigquery":
+        params = {"project": payload.project, "dataset": payload.dataset}
+    else:
+        return {}
+    return {k: v for k, v in params.items() if v is not None}
+
+
 @app.post("/connections")
 def create_connection(payload: ConnectionIn, current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    # Conditionally-required provider fields — a clean 400 (not a 404/500) when a
+    # cloud connection is missing what it needs to connect at all.
+    if payload.db_type == "snowflake" and not payload.account:
+        raise HTTPException(status_code=400, detail="Snowflake connections require an 'account'.")
+    if payload.db_type == "bigquery":
+        if not payload.project:
+            raise HTTPException(status_code=400, detail="BigQuery connections require a 'project'.")
+        if not payload.service_account_json:
+            raise HTTPException(status_code=400, detail="BigQuery connections require 'service_account_json' (the service-account key JSON).")
+
+    extra = _build_cloud_extra_params(payload)
+    # service_account_json is a SECRET — Fernet-encrypted at rest, same as the
+    # password. Never stored/returned in plaintext.
+    encrypted_extra_secret = encrypt(payload.service_account_json) if (payload.db_type == "bigquery" and payload.service_account_json) else None
+
     conn = Connection(
         name=payload.name,
         db_type=payload.db_type,
@@ -978,6 +1054,8 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
         database=payload.database,
         username=payload.username,
         encrypted_password=encrypt(payload.password),
+        extra_params=json.dumps(extra) if extra else None,
+        encrypted_extra_secret=encrypted_extra_secret,
         status="unknown",
         send_result_rows_to_llm=payload.send_result_rows_to_llm,
         organization_id=stamp_organization_id(payload.organization_id, current_user),
@@ -985,8 +1063,7 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
     db.add(conn)
     db.commit()
     db.refresh(conn)
-    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "status": conn.status,
-             "send_result_rows_to_llm": conn.send_result_rows_to_llm, "organization_id": conn.organization_id}
+    return _serialize_connection(conn)
 
 
 @app.get("/connections")
@@ -999,12 +1076,9 @@ def list_connections(current_user: User = Depends(get_current_user), db: Session
         # Non-admins only see unrestricted connections or ones granted to their group.
         if not is_admin and c.id in restricted and current_user.group not in restricted[c.id]:
             continue
-        item = {"id": c.id, "name": c.name, "db_type": c.db_type, "host": c.host,
-                "database": c.database, "username": c.username, "status": c.status,
-                "send_result_rows_to_llm": c.send_result_rows_to_llm, "organization_id": c.organization_id}
         # Admins also get the allowed-group list so the UI can show/edit it.
-        if is_admin:
-            item["access_groups"] = sorted(restricted.get(c.id, set()))
+        item = _serialize_connection(
+            c, access_groups=sorted(restricted.get(c.id, set())) if is_admin else None)
         out.append(item)
     return out
 
@@ -1048,6 +1122,31 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
         conn.username = payload.username
     if payload.password:  # blank/omitted = keep the current encrypted password
         conn.encrypted_password = encrypt(payload.password)
+
+    # Cloud-warehouse provider metadata: merge any supplied NON-secret fields
+    # into the stored extra_params dict (leaving unsupplied ones untouched).
+    provider_fields = {
+        "account": payload.account, "warehouse": payload.warehouse, "role": payload.role,
+        "schema": payload.db_schema, "project": payload.project, "dataset": payload.dataset,
+    }
+    supplied_provider = {k: v for k, v in provider_fields.items() if v is not None}
+    provider_changed = False
+    if supplied_provider:
+        existing = {}
+        if conn.extra_params:
+            try:
+                existing = json.loads(conn.extra_params) or {}
+            except (ValueError, TypeError):
+                existing = {}
+        existing.update(supplied_provider)
+        conn.extra_params = json.dumps(existing) if existing else None
+        provider_changed = True
+    # service_account_json is a SECRET — re-encrypt ONLY if a non-blank value was
+    # supplied (blank/omitted keeps the current one, mirroring the password rule).
+    if payload.service_account_json:
+        conn.encrypted_extra_secret = encrypt(payload.service_account_json)
+        provider_changed = True
+
     if payload.send_result_rows_to_llm is not None:
         conn.send_result_rows_to_llm = payload.send_result_rows_to_llm
 
@@ -1057,6 +1156,7 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
         any(v is not None for v in (payload.db_type, payload.host, payload.port,
                                     payload.database, payload.username))
         or bool(payload.password)
+        or provider_changed
     )
     if params_changed:
         conn.status = "unknown"
@@ -1065,9 +1165,7 @@ def update_connection(connection_id: int, payload: ConnectionUpdateIn,
     if params_changed:
         invalidate_cached_engine(connection_id)
     db.refresh(conn)
-    return {"id": conn.id, "name": conn.name, "db_type": conn.db_type, "host": conn.host,
-            "port": conn.port, "database": conn.database, "username": conn.username,
-            "status": conn.status, "send_result_rows_to_llm": conn.send_result_rows_to_llm}
+    return _serialize_connection(conn)
 
 
 class ConnectionAccessGroupsIn(BaseModel):
@@ -1101,8 +1199,11 @@ def set_connection_access_groups(connection_id: int, payload: ConnectionAccessGr
 def test_saved_connection(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     conn = get_owned_connection(connection_id, current_user, db)
 
+    extra_params = json.loads(conn.extra_params) if conn.extra_params else None
     ok, message = test_connection(conn.db_type, conn.host, conn.port, conn.database,
-                                   conn.username, conn.encrypted_password)
+                                   conn.username, conn.encrypted_password,
+                                   extra_params=extra_params,
+                                   encrypted_extra_secret=conn.encrypted_extra_secret)
     conn.status = "connected" if ok else "error"
     db.commit()
 
@@ -1112,8 +1213,7 @@ def test_saved_connection(connection_id: int, current_user: User = Depends(requi
     read_only = None
     if ok:
         try:
-            engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port,
-                                       conn.database, conn.username, conn.encrypted_password)
+            engine = engine_for_connection(conn)
             verdict, ro_message = probe_read_only(engine, conn.db_type)
             read_only = verdict
             message = f"{message} · {ro_message}"
@@ -1145,6 +1245,7 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
     db.query(RoleCapability).filter(RoleCapability.connection_id == connection_id).delete(synchronize_session=False)
     db.query(UserCapabilityOverride).filter(UserCapabilityOverride.connection_id == connection_id).delete(synchronize_session=False)
     db.query(BusinessGlossaryTerm).filter(BusinessGlossaryTerm.connection_id == connection_id).delete(synchronize_session=False)
+    db.query(BusinessMetric).filter(BusinessMetric.connection_id == connection_id).delete(synchronize_session=False)
     db.query(InferredRelationship).filter(InferredRelationship.connection_id == connection_id).delete(synchronize_session=False)
     db.query(TableDescription).filter(TableDescription.connection_id == connection_id).delete(synchronize_session=False)
     db.query(SchemaProfile).filter(SchemaProfile.connection_id == connection_id).delete(synchronize_session=False)
@@ -1164,7 +1265,7 @@ def refresh_schema(connection_id: int, current_user: User = Depends(require_admi
     this after altering the customer's DB structure (new table/column added)
     rather than waiting for METADATA_CACHE_TTL_MINUTES to expire on its own."""
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = metadata_store.get_schema(db, connection_id, engine, force_refresh=True)
     return {"refreshed": True, "table_count": len(schema)}
 
@@ -1184,7 +1285,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
     columns are redacted from samples regardless, see schema_profiler.py).
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = metadata_store.get_schema(db, connection_id, engine)
 
     profile = profile_schema(engine, schema, include_sample_values=payload.include_sample_values)
@@ -1219,7 +1320,7 @@ def get_schema_profile(connection_id: int, current_user: User = Depends(require_
 @app.get("/connections/{connection_id}/schema")
 def get_schema(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     return fetch_schema(engine)
 
 
@@ -1243,7 +1344,7 @@ def analyze_relationships_endpoint(connection_id: int, current_user: User = Depe
     change won't wipe out an admin's prior review decisions.
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
     candidates = analyze_relationships(schema)
 
@@ -1305,7 +1406,7 @@ def generate_table_descriptions_endpoint(connection_id: int, current_user: User 
     queries until an admin confirms it.
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
 
     try:
@@ -1525,12 +1626,86 @@ class OrganizationUpdateIn(BaseModel):
     max_users: int | None = None
     max_connections: int | None = None
     whatsapp_number: str | None = None
+    # Per-organization LLM override (same three fields as OrganizationLlmConfigIn).
+    # "Leave key unchanged" semantics rely on model_fields_set — see _apply_org_llm_config.
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+
+
+# The five providers app/llm_provider.py knows how to call. Validation normalizes
+# aliases (e.g. "anthropic"->"claude", "google"->"gemini") via _normalize_provider
+# first, then checks membership here.
+ALLOWED_LLM_PROVIDERS = {"groq", "openai", "claude", "gemini", "openrouter"}
+
+
+def _apply_org_llm_config(org: Organization, payload) -> None:
+    """Validate and apply the three optional per-org LLM-override fields
+    (llm_provider / llm_model / llm_api_key) onto `org`, in place.
+
+    Shared by PATCH /settings/llm-config (org_admin, own org only) and
+    PATCH /organizations/{id} (super_admin, any org) so both enforce identical
+    validation and "leave key unchanged" semantics.
+
+    API-key semantics (uses payload.model_fields_set to tell omitted from empty):
+      - llm_api_key OMITTED         -> stored ciphertext untouched.
+      - llm_api_key "" (or null)    -> CLEAR the whole override (provider+model+key
+                                       all -> None), so the pipeline reverts to the
+                                       platform default and no half-configured
+                                       override is ever left behind.
+      - llm_api_key non-empty       -> stored as Fernet ciphertext (encrypt()).
+    The key is NEVER echoed back and only ever stored encrypted.
+    """
+    fields_set = payload.model_fields_set
+
+    if "llm_provider" in fields_set:
+        raw_provider = payload.llm_provider
+        if raw_provider in (None, ""):
+            org.llm_provider = None
+        else:
+            if len(raw_provider) > 40:
+                raise HTTPException(400, "llm_provider is too long")
+            normalized = _normalize_provider(raw_provider)
+            if normalized not in ALLOWED_LLM_PROVIDERS:
+                raise HTTPException(400, f"Unknown LLM provider. Allowed: {', '.join(sorted(ALLOWED_LLM_PROVIDERS))}")
+            org.llm_provider = normalized
+
+    if "llm_model" in fields_set:
+        raw_model = payload.llm_model
+        if raw_model in (None, ""):
+            org.llm_model = None
+        else:
+            if len(raw_model) > 120:
+                raise HTTPException(400, "llm_model is too long")
+            org.llm_model = sanitize_free_text(raw_model) or None
+
+    if "llm_api_key" in fields_set:
+        raw_key = payload.llm_api_key
+        if raw_key in (None, ""):
+            # Explicit clear -> revert the whole override to the platform default.
+            org.llm_api_key_encrypted = None
+            org.llm_provider = None
+            org.llm_model = None
+        else:
+            if len(raw_key) > 512:
+                raise HTTPException(400, "llm_api_key is too long")
+            org.llm_api_key_encrypted = encrypt(raw_key.strip())
+
+    # No half-configured override may persist: a provider set with no stored key
+    # (neither incoming this request nor already stored) is rejected outright.
+    if org.llm_provider and not org.llm_api_key_encrypted:
+        raise HTTPException(400, "Set an API key for this provider — a provider override cannot be saved without a key.")
 
 
 def _org_out(o: Organization) -> dict:
     return {"id": o.id, "name": o.name, "slug": o.slug, "is_active": o.is_active,
             "plan": o.plan, "max_users": o.max_users, "max_connections": o.max_connections,
-            "whatsapp_number": o.whatsapp_number}
+            "whatsapp_number": o.whatsapp_number,
+            # LLM override — provider/model are safe to expose; the key itself is
+            # NEVER returned (only a boolean + masked hint). llm_api_key_encrypted
+            # (the ciphertext) must never appear here.
+            "llm_provider": o.llm_provider, "llm_model": o.llm_model,
+            "llm_api_key_set": bool(o.llm_api_key_encrypted)}
 
 
 @app.post("/organizations")
@@ -1577,6 +1752,9 @@ def update_organization(organization_id: int, payload: OrganizationUpdateIn,
         if db.query(Organization).filter(Organization.whatsapp_number == payload.whatsapp_number, Organization.id != org.id).first():
             raise HTTPException(400, "This WhatsApp number is already linked to another organization")
         org.whatsapp_number = payload.whatsapp_number
+    # Same per-org LLM-override validation/semantics super_admin gets through the
+    # dedicated /settings/llm-config route, applied here to any org by id.
+    _apply_org_llm_config(org, payload)
     db.commit()
     return _org_out(org)
 
@@ -1629,6 +1807,63 @@ def delete_organization(organization_id: int, current_user: User = Depends(requi
     db.delete(org)
     db.commit()
     return {"deleted": True}
+
+
+# ---------- Per-organization LLM configuration (org_admin, own org only) ----------
+
+class OrganizationLlmConfigIn(BaseModel):
+    """The three optional per-org LLM-override fields. All default to None so an
+    OMITTED key (not in model_fields_set) is distinguishable from an explicit
+    "" (clear) — see _apply_org_llm_config for the exact semantics."""
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+
+
+def _llm_config_out(org: Organization | None) -> dict:
+    """Client-facing view of an org's LLM config. NEVER returns the ciphertext or
+    the plaintext key — only whether one is set and a masked hint."""
+    if org is None:
+        return {"llm_provider": None, "llm_model": None, "llm_api_key_set": False, "llm_api_key_masked": None}
+    key_set = bool(org.llm_api_key_encrypted)
+    masked = None
+    if key_set:
+        # Decrypt only to render a masked hint (last 4 chars) — never the real key.
+        try:
+            masked = mask(decrypt(org.llm_api_key_encrypted))
+        except Exception:
+            masked = mask("")
+    return {"llm_provider": org.llm_provider, "llm_model": org.llm_model,
+            "llm_api_key_set": key_set, "llm_api_key_masked": masked}
+
+
+@app.get("/settings/llm-config")
+def get_llm_config(current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    """Read the caller's OWN organization's LLM override. No org id in the path —
+    structurally impossible to read another org's config (IDOR-safe by design).
+    Never returns the API key (ciphertext or plaintext)."""
+    if current_user.organization_id is None:
+        # e.g. a super_admin with no org — an all-empty config, global default in use.
+        return _llm_config_out(None)
+    org = db.query(Organization).get(current_user.organization_id)
+    return _llm_config_out(org)
+
+
+@app.patch("/settings/llm-config")
+def update_llm_config(payload: OrganizationLlmConfigIn,
+                      current_user: User = Depends(require_org_admin), db: Session = Depends(get_db)):
+    """Write ONLY the caller's own organization's LLM override — no org id in the
+    path means an org_admin can never target another org (no IDOR surface). Same
+    validation/semantics super_admin gets via PATCH /organizations/{id}."""
+    if current_user.organization_id is None:
+        raise HTTPException(400, "Your account is not attached to an organization")
+    org = db.query(Organization).get(current_user.organization_id)
+    if not org:
+        raise HTTPException(404, "Organization not found")
+    _apply_org_llm_config(org, payload)
+    db.commit()
+    db.refresh(org)
+    return _llm_config_out(org)
 
 
 @app.get("/admin/usage-stats")
@@ -1769,6 +2004,167 @@ def revoke_api_key(key_id: int, current_user: User = Depends(get_current_user), 
     key.revoked = True
     db.commit()
     return {"revoked": True}
+
+
+# ---------- Dashboards (private, per-user saved result tiles — charts Phase 2) ----------
+
+class DashboardIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class DashboardTileIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    columns: list
+    rows: list
+    visualization: dict | None = None
+
+
+# Ceiling on the serialized size of a single tile's snapshot, independent of the
+# row-count bound — guards against a small number of very wide/nested rows.
+_MAX_TILE_BYTES = 2_000_000
+
+
+def _get_owned_dashboard(dashboard_id: int, current_user: User, db: Session) -> Dashboard:
+    """
+    The single isolation choke point for the Dashboards feature: a dashboard is
+    only ever reachable by the user who owns it. Filters by BOTH id and
+    user_id at the query level (never fetch-then-check), so a cross-user OR
+    cross-org id returns 404 — the same IDOR posture as get_owned_connection /
+    the chat-session checks in test_idor.py. Kept local to main.py deliberately
+    (per the feature plan) rather than added to org_scope.py, since it's a
+    per-user filter, not the org-scope pattern.
+    """
+    dash = db.query(Dashboard).filter(
+        Dashboard.id == dashboard_id, Dashboard.user_id == current_user.id
+    ).first()
+    if not dash:
+        raise HTTPException(404, "Dashboard not found")
+    return dash
+
+
+@app.post("/dashboards")
+def create_dashboard(payload: DashboardIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a private dashboard owned by the current user. organization_id is
+    STAMPED from current_user — any org in the request body is ignored."""
+    name = sanitize_free_text(payload.name)[:200]
+    if not name:
+        raise HTTPException(422, "Dashboard name cannot be empty")
+    dash = Dashboard(
+        user_id=current_user.id,
+        organization_id=current_user.organization_id,
+        name=name,
+    )
+    db.add(dash)
+    db.commit()
+    db.refresh(dash)
+    return {"id": dash.id, "name": dash.name, "created_at": dash.created_at.isoformat(), "tile_count": 0}
+
+
+@app.get("/dashboards")
+def list_dashboards(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List the current user's own dashboards (newest first) with tile counts."""
+    dashboards = db.query(Dashboard).filter(
+        Dashboard.user_id == current_user.id
+    ).order_by(Dashboard.created_at.desc(), Dashboard.id.desc()).all()
+    result = []
+    for d in dashboards:
+        tile_count = db.query(DashboardTile).filter(DashboardTile.dashboard_id == d.id).count()
+        result.append({
+            "id": d.id, "name": d.name,
+            "created_at": d.created_at.isoformat(), "tile_count": tile_count,
+        })
+    return result
+
+
+@app.get("/dashboards/{dashboard_id}")
+def get_dashboard(dashboard_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    tiles = db.query(DashboardTile).filter(
+        DashboardTile.dashboard_id == dash.id
+    ).order_by(DashboardTile.created_at.asc(), DashboardTile.id.asc()).all()
+    return {
+        "id": dash.id,
+        "name": dash.name,
+        "created_at": dash.created_at.isoformat(),
+        "tiles": [
+            {
+                "id": t.id,
+                "title": t.title,
+                "columns": json.loads(t.columns_json),
+                "rows": json.loads(t.rows_json),
+                "visualization": json.loads(t.visualization_json) if t.visualization_json else None,
+                "created_at": t.created_at.isoformat(),
+            }
+            for t in tiles
+        ],
+    }
+
+
+@app.delete("/dashboards/{dashboard_id}")
+def delete_dashboard(dashboard_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete the current user's dashboard and its tiles. Tiles are deleted
+    BEFORE the parent (FK cascade order — the delete_connection lesson: a
+    real FK-enforcing DB rejects deleting a parent with children still pointing
+    at it), in a single commit."""
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    db.query(DashboardTile).filter(DashboardTile.dashboard_id == dash.id).delete(synchronize_session=False)
+    db.delete(dash)
+    db.commit()
+    return {"deleted": True}
+
+
+@app.post("/dashboards/{dashboard_id}/tiles")
+def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Freeze a result snapshot (columns/rows/visualization) as a tile on a
+    dashboard the current user owns. Ownership of the parent authorizes the
+    write; the payload is bounded to protect the app DB."""
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    title = sanitize_free_text(payload.title)[:300]
+    if not title:
+        raise HTTPException(422, "Tile title cannot be empty")
+    if len(payload.rows) > settings.MAX_ROWS:
+        raise HTTPException(400, f"Too many rows to save ({len(payload.rows)} > {settings.MAX_ROWS})")
+    columns_json = json.dumps(payload.columns)
+    rows_json = json.dumps(payload.rows)
+    visualization_json = json.dumps(payload.visualization) if payload.visualization is not None else None
+    total_bytes = len(columns_json) + len(rows_json) + (len(visualization_json) if visualization_json else 0)
+    if total_bytes > _MAX_TILE_BYTES:
+        raise HTTPException(400, "Tile snapshot is too large to save")
+    tile = DashboardTile(
+        dashboard_id=dash.id,
+        title=title,
+        columns_json=columns_json,
+        rows_json=rows_json,
+        visualization_json=visualization_json,
+    )
+    db.add(tile)
+    db.commit()
+    db.refresh(tile)
+    return {
+        "id": tile.id,
+        "title": tile.title,
+        "columns": payload.columns,
+        "rows": payload.rows,
+        "visualization": payload.visualization,
+        "created_at": tile.created_at.isoformat(),
+    }
+
+
+@app.delete("/dashboards/{dashboard_id}/tiles/{tile_id}")
+def delete_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a tile. _get_owned_dashboard authorizes access to the parent, then
+    the tile is matched by BOTH its id AND dashboard_id — so a tile that belongs
+    to a different dashboard (even one the caller also owns) returns 404 rather
+    than being deleted via the wrong parent's path."""
+    dash = _get_owned_dashboard(dashboard_id, current_user, db)
+    tile = db.query(DashboardTile).filter(
+        DashboardTile.id == tile_id, DashboardTile.dashboard_id == dash.id
+    ).first()
+    if not tile:
+        raise HTTPException(404, "Tile not found")
+    db.delete(tile)
+    db.commit()
+    return {"deleted": True}
 
 
 class CapabilityIn(BaseModel):
@@ -1983,7 +2379,7 @@ def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(
     connection so it won't duplicate or override a prior manual edit/rejection.
     """
     conn = get_owned_connection(connection_id, current_user, db)
-    engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+    engine = engine_for_connection(conn)
     schema = fetch_schema(engine)
 
     try:
@@ -2060,6 +2456,134 @@ def delete_glossary_term(term_id: int, current_user: User = Depends(require_admi
         raise HTTPException(404, "Glossary term not found")
     get_owned_connection(gt.connection_id, current_user, db)
     db.delete(gt)
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Business Metrics / KPI layer ----------
+# Admins define canonical business metrics (name + SQL formula). When a user's
+# question references one, the confirmed formula is injected into the LLM prompt
+# so the model reuses the agreed definition instead of guessing an aggregate.
+# IMPORTANT: sql_expression is PROMPT-ONLY text — it is never executed on its
+# own. The final LLM-generated SQL still passes through sql_validator.py + the
+# read-only executor exactly like any other query.
+
+class MetricIn(BaseModel):
+    connection_id: int
+    name: str
+    synonyms: str | None = None
+    sql_expression: str
+    table_name: str | None = None
+    description: str | None = None
+
+    @field_validator("table_name")
+    @classmethod
+    def _valid_table_name(cls, v):
+        if v is None or v == "":
+            return None
+        # table_name is the metric's anchor table; it can be surfaced in the
+        # blocked-table guard, so keep it to a safe identifier charset.
+        return validate_identifier(v, "table_name")
+
+
+class MetricReviewIn(BaseModel):
+    status: str  # "confirmed" | "rejected" | "suggested"
+
+
+def _metric_out(m: BusinessMetric) -> dict:
+    return {
+        "id": m.id, "connection_id": m.connection_id, "name": m.name,
+        "synonyms": m.synonyms, "sql_expression": m.sql_expression,
+        "table_name": m.table_name, "description": m.description,
+        "status": m.status,
+    }
+
+
+def _clean_metric_fields(name, synonyms, sql_expression, description):
+    """Sanitize + length-bound the free-text metric fields (name, synonyms,
+    sql_expression, description). Raises HTTPException(400) on empty required
+    fields or over-cap length. sql_expression is prompt-only text, never
+    executed — sanitize_free_text only strips control chars, it does NOT (and
+    must not) parse SQL; sql_validator.py is what gates the generated query."""
+    name = sanitize_free_text(name or "")
+    sql_expression = sanitize_free_text(sql_expression or "")
+    synonyms = sanitize_free_text(synonyms) if synonyms else None
+    description = sanitize_free_text(description) if description else None
+    if not name or not sql_expression:
+        raise HTTPException(400, "name and sql_expression are both required.")
+    if len(name) > 200:
+        raise HTTPException(400, "name must be 200 characters or fewer.")
+    if len(sql_expression) > 2000:
+        raise HTTPException(400, "sql_expression must be 2000 characters or fewer.")
+    if synonyms is not None and len(synonyms) > 2000:
+        raise HTTPException(400, "synonyms must be 2000 characters or fewer.")
+    if description is not None and len(description) > 2000:
+        raise HTTPException(400, "description must be 2000 characters or fewer.")
+    return name, synonyms, sql_expression, description
+
+
+@app.post("/metrics")
+def add_metric(payload: MetricIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(payload.connection_id, current_user, db)
+    name, synonyms, sql_expression, description = _clean_metric_fields(
+        payload.name, payload.synonyms, payload.sql_expression, payload.description)
+    m = BusinessMetric(
+        connection_id=payload.connection_id, name=name, synonyms=synonyms,
+        sql_expression=sql_expression, table_name=payload.table_name,
+        description=description,
+        status="confirmed",  # manually authored via the admin UI = trusted immediately
+    )
+    db.add(m)
+    db.commit()
+    return _metric_out(m)
+
+
+@app.get("/metrics/{connection_id}")
+def list_metrics(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    get_owned_connection(connection_id, current_user, db)
+    rows = db.query(BusinessMetric).filter(
+        BusinessMetric.connection_id == connection_id
+    ).order_by(BusinessMetric.status, BusinessMetric.name).all()
+    return [_metric_out(m) for m in rows]
+
+
+@app.patch("/metrics/{metric_id}")
+def update_metric(metric_id: int, payload: MetricIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    m = db.query(BusinessMetric).get(metric_id)
+    if not m:
+        raise HTTPException(404, "Metric not found")
+    get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership: never trust a bare metric_id
+    name, synonyms, sql_expression, description = _clean_metric_fields(
+        payload.name, payload.synonyms, payload.sql_expression, payload.description)
+    m.name = name
+    m.synonyms = synonyms
+    m.sql_expression = sql_expression
+    m.table_name = payload.table_name
+    m.description = description
+    db.commit()
+    return _metric_out(m)
+
+
+@app.patch("/metrics/{metric_id}/review")
+def review_metric(metric_id: int, payload: MetricReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if payload.status not in ("confirmed", "rejected", "suggested"):
+        raise HTTPException(400, "status must be confirmed, rejected, or suggested")
+    m = db.query(BusinessMetric).get(metric_id)
+    if not m:
+        raise HTTPException(404, "Metric not found")
+    get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
+    m.status = payload.status
+    db.commit()
+    return _metric_out(m)
+
+
+@app.delete("/metrics/{metric_id}")
+def delete_metric(metric_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    m = db.query(BusinessMetric).get(metric_id)
+    if not m:
+        raise HTTPException(404, "Metric not found")
+    get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
+    db.delete(m)
     db.commit()
     return {"deleted": True}
 
@@ -2170,7 +2694,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 response.pop("sql", None)
             return response
 
-        engine = get_cached_engine(conn.id, conn.db_type, conn.host, conn.port, conn.database, conn.username, conn.encrypted_password)
+        engine = engine_for_connection(conn)
 
         # 2. Schema linking — Metadata Store gives us the (possibly cached) schema,
         # then we strip blocked tables before anything downstream ever sees them.
@@ -2259,7 +2783,45 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 if t in lookup_tables and t not in description_by_table:
                     table_description_lines.append(f"- {t}: (appears to be a small lookup/reference table)")
 
-        semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines)
+        # 2e. Business Metrics (KPI layer) — canonical aggregate formulas an admin
+        # has confirmed. Only "confirmed" rows reach the LLM (suggested/rejected
+        # never do), mirroring the relationships/glossary discipline. The formula
+        # is prompt-only text; the generated SQL is still gated by sql_validator.py.
+        confirmed_metrics = db.query(BusinessMetric).filter(
+            BusinessMetric.connection_id == conn.id,
+            BusinessMetric.status == "confirmed",
+        ).all()
+        # Flatten the group's blocked columns/tables so a metric FORMULA can't
+        # silently re-introduce something column/row-level security hid. Column
+        # security here is enforced by prompt-omission (the column is stripped
+        # from the schema text), so a metric line like "payroll: SUM(salary)"
+        # would otherwise hand the LLM a blocked column back — and there is no
+        # downstream column re-check on the generated SQL. We word-boundary match
+        # the formula against both blocked column names and blocked table names.
+        blocked_col_names = {c.lower() for cols in blocked_columns.values() for c in cols}
+        blocked_table_names = {t.lower() for t in blocked_tables} if blocked_tables else set()
+        blocked_terms = blocked_col_names | blocked_table_names
+        metric_lines = []
+        for m in confirmed_metrics:
+            # Blocked-table guard (mirror relationship_lines): if the metric is
+            # anchored to a table this role can't see (already stripped from
+            # full_schema above), don't leak its formula. Case-insensitive to
+            # match how access rules resolve table names. Metrics with no
+            # table_name (multi-join / schema-wide) fall through to the formula
+            # scan below.
+            if m.table_name and m.table_name.lower() not in {k.lower() for k in full_schema}:
+                continue
+            # Formula-content guard: skip any metric whose SQL expression names a
+            # column or table blocked for this group, regardless of table_name.
+            expr = m.sql_expression or ""
+            if any(re.search(rf"\b{re.escape(term)}\b", expr, re.IGNORECASE) for term in blocked_terms):
+                continue
+            line = f"- {m.name}" + (f" ({m.synonyms})" if m.synonyms else "") + f": {m.sql_expression}"
+            if m.description:
+                line += f" — {m.description}"
+            metric_lines.append(line)
+
+        semantic_context = build_semantic_context(schema_text, relationship_lines, glossary_text, table_description_lines, metric_lines=metric_lines)
 
         # Conversation Context — lets a follow-up like "sirf Riyadh wale" resolve
         # against the previous question/SQL in this session. Only prior SUCCESSFUL
@@ -2272,9 +2834,23 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
         # 3. Ask the LLM for SQL (or a clarifying question)
         active_prompt = get_active_sql_prompt(db, current_user.organization_id)
-        provider_name, resolved_model = resolve_provider_and_model(payload.model)
+
+        # Per-organization LLM override: if the querying user's org has its own
+        # provider + API key configured, use them (the org uses/pays for its own
+        # LLM account). super_admin may have organization_id=None -> org=None ->
+        # resolve_org_llm returns all-None -> the global default path below is used.
+        org = db.query(Organization).get(current_user.organization_id) if current_user.organization_id else None
+        org_provider, org_model, org_api_key = resolve_org_llm(org)
+        if org_api_key:
+            # PRECEDENCE: an active org override WINS over payload.model — this
+            # guarantees the org's own paid account/provider is what's billed,
+            # rather than the caller steering the request onto a different model.
+            provider_name, resolved_model = resolve_provider_and_model(org_provider, org_model)
+            logger.info("Using per-organization LLM override (org_id=%s, provider=%s) — global default bypassed", current_user.organization_id, provider_name)
+        else:
+            provider_name, resolved_model = resolve_provider_and_model(payload.model)
         try:
-            generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt, call_sink=llm_calls)
+            generation = generate_sql(payload.question, semantic_context, model=resolved_model, provider=provider_name, system_prompt=active_prompt, call_sink=llm_calls, api_key=org_api_key)
         except LLMGenerationError as e:
             log.status = "error"
             log.error_message = str(e)
@@ -2456,7 +3032,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
                 raise HTTPException(403, f"Access denied by the database: {e}")
 
             try:
-                repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name, call_sink=llm_calls)
+                repair_result = repair_sql(payload.question, generation["sql"], str(e), semantic_context, model=resolved_model, provider=provider_name, call_sink=llm_calls, api_key=org_api_key)
             except SqlRepairError:
                 repair_result = {"repaired": False, "sql": ""}
 
@@ -2484,7 +3060,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
 
         # 7. Summarize + cache + log
         if conn.send_result_rows_to_llm:
-            summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel, call_sink=llm_calls)
+            summary = summarize_result(payload.question, result["columns"], result["rows"], model=resolved_model, provider=provider_name, channel=payload.channel, call_sink=llm_calls, api_key=org_api_key)
         else:
             # Privacy control (models.py:Connection.send_result_rows_to_llm, see
             # PRIVACY.md) — this connection has opted out of sending result rows to

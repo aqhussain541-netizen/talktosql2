@@ -31,6 +31,14 @@ class Organization(Base):
     # — each paying company gets its own number, used to route an inbound
     # /whatsapp webhook POST to the right org via the Twilio "To" field.
     whatsapp_number = Column(String, nullable=True, unique=True)
+    # Optional per-organization LLM override. When llm_provider AND
+    # llm_api_key_encrypted are both set, this org's /chat/query uses its own
+    # provider/model/API key (each org uses/pays for its own LLM account);
+    # when unset, the global env default (app/config.py) is used. The key is
+    # stored as Fernet ciphertext via app/security.py:encrypt() — never plaintext.
+    llm_provider = Column(String, nullable=True)   # "groq"|"openai"|"claude"|"gemini"|"openrouter"; NULL = global default
+    llm_model = Column(String, nullable=True)       # NULL = provider default model
+    llm_api_key_encrypted = Column(String, nullable=True)  # Fernet ciphertext; NULL = no org key
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
@@ -67,12 +75,25 @@ class Connection(Base):
     # nullable=True for the same ADD-COLUMN-only migration reason as User.organization_id.
     organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
     name = Column(String, nullable=False)          # friendly name, e.g. "hr_db"
-    db_type = Column(String, nullable=False)        # postgresql | mysql | sqlite | mssql
+    db_type = Column(String, nullable=False)        # postgresql | mysql | sqlite | mssql | snowflake | bigquery
     host = Column(String)
     port = Column(Integer)
     database = Column(String)
     username = Column(String)
     encrypted_password = Column(String)
+    # Cloud-warehouse provider metadata (Snowflake/BigQuery). NON-secret JSON
+    # string of provider fields the standard host/port/database columns can't
+    # hold — Snowflake: {account, warehouse, schema, role}; BigQuery:
+    # {project, dataset}. NULL for the four original db_types. Reused existing
+    # columns where they fit: Snowflake user/password/database map onto
+    # username/encrypted_password/database; BigQuery uses only the two columns
+    # below. Self-migrates (ADD COLUMN, nullable) — see _run_lightweight_migrations.
+    extra_params = Column(Text, nullable=True)
+    # BigQuery's service-account credential JSON, encrypted at rest with the
+    # same Fernet key as encrypted_password (app/security.py:encrypt). Decrypted
+    # in-memory only at connect-build time, never logged/serialized. NULL for
+    # every db_type except BigQuery.
+    encrypted_extra_secret = Column(String, nullable=True)
     status = Column(String, default="unknown")      # connected | error | unknown
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     # Privacy control (per-tenant — a "tenant" in this app is a connection,
@@ -249,6 +270,36 @@ class BusinessGlossaryTerm(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class BusinessMetric(Base):
+    """
+    A canonical business metric / KPI: a named aggregate the admin has defined
+    once (e.g. "total revenue" -> SUM(orders.total_amount)) so the LLM uses the
+    ONE agreed formula instead of guessing a fresh aggregate every time — the
+    same problem the glossary solves for vocabulary, this solves for measures.
+
+    The sql_expression is PROMPT-ONLY text: it's injected into the LLM context
+    so the model reuses the canonical definition, it is NEVER executed on its
+    own. The final generated SQL still passes through sql_validator.py + the
+    read-only executor exactly like any other query — this table can't widen the
+    query surface.
+
+    status: "confirmed" (manually added via the admin UI, or reviewed — the only
+    status ever injected into a real prompt) | "suggested" (unreviewed) |
+    "rejected". Default "confirmed" because a metric is manually authored by an
+    admin, so it's trusted immediately, same as a manually-added glossary term.
+    """
+    __tablename__ = "business_metrics"
+    id = Column(Integer, primary_key=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))  # sole isolation anchor (transitive via get_owned_connection)
+    name = Column(String, nullable=False)               # canonical name, e.g. "total revenue"
+    synonyms = Column(String, nullable=True)            # comma-separated alt phrasings
+    sql_expression = Column(Text, nullable=False)       # the canonical formula (prompt-only, never executed)
+    table_name = Column(String, nullable=True)          # primary table anchor; nullable so multi-join metrics are allowed
+    description = Column(Text, nullable=True)           # short business-meaning note shown to the LLM
+    status = Column(String, default="confirmed")        # confirmed | suggested | rejected
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class InferredRelationship(Base):
     """
     Table-to-table join relationships the Relationship Analyzer detected by naming
@@ -374,6 +425,57 @@ class ConnectionAccess(Base):
     id = Column(Integer, primary_key=True)
     connection_id = Column(Integer, ForeignKey("connections.id"))
     group = Column(String, nullable=False)   # role label, e.g. "hr", "finance"
+
+
+class Dashboard(Base):
+    """
+    A private, per-user collection of saved result "tiles" (charts/tables) — the
+    Dashboards feature (charts Phase 2). Dashboards are PRIVATE to the owning
+    user: every read and write filters by user_id at the query level (see
+    main._get_owned_dashboard), so another user — even inside the same org — gets
+    a 404, never someone else's board (the same IDOR posture as chat sessions and
+    get_owned_connection).
+
+    Tenant isolation: organization_id is STAMPED from the owning user at write
+    time (from current_user, never taken from request input) — same model as
+    LLMCallLog and every other org-scoped table. It's a defense-in-depth stamp;
+    the primary isolation choke point is the strict user_id filter above.
+
+    Privacy (rows at rest): a dashboard's tiles freeze a SNAPSHOT of the result
+    columns/rows at save time (see DashboardTile.rows_json) — actual customer
+    result data stored at rest, same data class as LLMCallLog's captured summary
+    rows. Readable only by the owning user; no retention sweep yet. See PRIVACY.md.
+    """
+    __tablename__ = "dashboards"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    # nullable=True for the same ADD-COLUMN-only migration reason as
+    # User.organization_id; always stamped from current_user at write time.
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
+    name = Column(String, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class DashboardTile(Base):
+    """
+    One saved tile on a Dashboard — a frozen SNAPSHOT of a query result
+    (columns + rows + optional visualization spec), captured as JSON text at save
+    time so the tile keeps rendering the same thing even if the underlying data
+    later changes. Scoped transitively via dashboard_id: it's only ever reachable
+    through a Dashboard the current user owns, so there's no separate user_id
+    here — authorization happens on the parent (see main._get_owned_dashboard).
+
+    Privacy: rows_json holds actual result rows at rest — see the Dashboard
+    docstring and PRIVACY.md.
+    """
+    __tablename__ = "dashboard_tiles"
+    id = Column(Integer, primary_key=True)
+    dashboard_id = Column(Integer, ForeignKey("dashboards.id"), index=True)
+    title = Column(String, nullable=False)
+    columns_json = Column(Text, nullable=False)
+    rows_json = Column(Text, nullable=False)
+    visualization_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 def _run_lightweight_migrations():
