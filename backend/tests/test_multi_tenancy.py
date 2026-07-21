@@ -251,3 +251,45 @@ def test_super_admin_sees_connections_across_every_org(client, super_admin_token
     ids = [c["id"] for c in r.json()]
     assert conn_a in ids
     assert conn_b in ids
+
+
+# ---------- super_admin must NOT be able to reach a customer's actual DATA ----------
+# Seeing connection METADATA across every org (the test above) is intentional —
+# it's what a platform-level support/account view needs. But a customer's real
+# business data (query results, sampled row values) is a different category
+# entirely, and must stay reachable only to genuine members of that org, not
+# the platform's own admin account by default. See user_can_access_connection's
+# docstring in main.py for the reasoning.
+
+def test_super_admin_cannot_open_a_chat_session_on_another_orgs_connection(client, super_admin_token, org_admin_a):
+    conn_a = _create_connection(client, org_admin_a["token"], "data_conn_a")
+    r = client.post(f"/chat/sessions?connection_id={conn_a}", headers=_auth(super_admin_token))
+    assert r.status_code == 403
+
+
+def test_super_admin_cannot_sample_real_data_values_on_another_orgs_connection(client, super_admin_token, org_admin_a):
+    conn_a = _create_connection(client, org_admin_a["token"], "data_conn_b")
+    r = client.post(
+        f"/connections/{conn_a}/profile-schema", json={"include_sample_values": True},
+        headers=_auth(super_admin_token),
+    )
+    assert r.status_code == 403
+
+
+def test_super_admin_can_still_profile_structure_only_across_orgs(client, super_admin_token, org_admin_a):
+    """No real data values requested — this stays metadata-level (null%/distinct
+    counts, no actual row content), so the existing cross-org visibility applies."""
+    conn_a = _create_connection(client, org_admin_a["token"], "data_conn_c")
+    r = client.post(
+        f"/connections/{conn_a}/profile-schema", json={"include_sample_values": False},
+        headers=_auth(super_admin_token),
+    )
+    assert r.status_code == 200
+
+
+def test_org_admin_can_still_open_a_chat_session_on_their_own_connection(client, org_admin_a):
+    """Regression guard: the fix must not have collaterally broken the normal,
+    same-org path this whole function exists to allow."""
+    conn_a = _create_connection(client, org_admin_a["token"], "own_org_conn")
+    r = client.post(f"/chat/sessions?connection_id={conn_a}", headers=_auth(org_admin_a["token"]))
+    assert r.status_code == 200

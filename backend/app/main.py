@@ -1005,15 +1005,26 @@ def _restricted_connection_groups(db: Session) -> dict[int, set[str]]:
 
 
 def user_can_access_connection(db: Session, connection_id: int, user: User) -> bool:
-    """Org-scoped first: a connection outside the caller's organization is never
-    accessible, regardless of group, except for super_admin. Within their own
-    org, org_admin/super_admin see everything; otherwise a connection is
+    """
+    Gates actual DATA access — chat/query, dashboard tile refresh/edit-question,
+    scheduled reports, saving a tile from a query result: every path that ends
+    up running SQL against the customer's real database or reading its result
+    rows. SECURITY: org-scoped with NO super_admin bypass here, deliberately —
+    a customer's business data must never be reachable by the platform's own
+    admin account just by virtue of being super_admin; only genuine membership
+    in that organization grants it. This is intentionally stricter than
+    get_owned_connection/org_scoped (org_scope.py), which still let super_admin
+    see connection METADATA across orgs for account-level support (the
+    connection list, its name/db_type/host — never a row of the customer's
+    actual data) — no row of real customer data flows through those paths.
+    Within their own org, org_admin sees everything; otherwise a connection is
     allowed if it has no access rows (unrestricted) or one matching the user's
-    group."""
+    group.
+    """
     conn = db.query(Connection).get(connection_id)
     if not conn:
         return False
-    if user.role != "super_admin" and conn.organization_id != user.organization_id:
+    if conn.organization_id != user.organization_id:
         return False
     if user.role in {"org_admin", "super_admin"}:
         return True
@@ -1330,8 +1341,16 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
     tables. include_sample_values defaults to False — an admin has to
     explicitly opt in per run to include actual data values (sensitive-looking
     columns are redacted from samples regardless, see schema_profiler.py).
+
+    SECURITY: get_owned_connection lets super_admin fetch a connection outside
+    their own org (metadata-level access — see user_can_access_connection's
+    docstring), but real sample VALUES are actual customer data, same category
+    as a query result. A cross-org caller (in practice, only super_admin can
+    reach this far) may profile structure only — no sample values.
     """
     conn = get_owned_connection(connection_id, current_user, db)
+    if payload.include_sample_values and conn.organization_id != current_user.organization_id:
+        raise HTTPException(403, "Sampling real data values across organizations isn't permitted.")
     engine = engine_for_connection(conn)
     schema = metadata_store.get_schema(db, connection_id, engine)
 
