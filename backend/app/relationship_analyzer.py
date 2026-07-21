@@ -52,9 +52,13 @@ def analyze_relationships(schema: dict) -> list[dict]:
 
     Two patterns detected, tried in order for each candidate column:
     A) a column named "<something>_id" (e.g. "patient_id") where a table
-       matching "<something>" (singular or plural) exists — the large majority
+       matching "<something>" (singular, plural, or a truncated abbreviation —
+       e.g. "cust_id" -> "Customers" — of it) exists — the large majority
        of real-world naming conventions, independent of what that target
-       table's real PK is actually called (see _primary_key_column).
+       table's real PK is actually called (see _primary_key_column). The
+       abbreviation fallback only fires when exactly one table's name starts
+       with the column's prefix, so an ambiguous abbreviation is safely
+       skipped rather than guessing the wrong table.
     B) a column named "<something>_<targetpk>" where <targetpk> is another
        table's REAL declared primary key column (from schema_fetcher's
        inspector.get_pk_constraint), for a PK that ISN'T literally "id" — e.g.
@@ -90,6 +94,25 @@ def analyze_relationships(schema: dict) -> list[dict]:
                     if cand in table_names_lower and table_names_lower[cand] != table:
                         target_table = table_names_lower[cand]
                         break
+
+                via_abbreviation = False
+                if not target_table and len(base) >= 3:
+                    # Abbreviation fallback: "cust_id" -> "Customers" even though
+                    # "cust" isn't a plural/singular form of "customer", just a
+                    # truncated prefix of it — a very common real-world naming
+                    # style (cust_id, emp_id, dept_id) that the exact singular/
+                    # plural check above can't catch. Only fires when exactly ONE
+                    # other table's singular name starts with this base, so an
+                    # ambiguous prefix (matching two tables) is safely skipped
+                    # rather than guessing which one was meant.
+                    abbrev_matches = [
+                        t for t_lower, t in table_names_lower.items()
+                        if t != table and _singularize(t_lower).startswith(base) and _singularize(t_lower) != base
+                    ]
+                    if len(abbrev_matches) == 1:
+                        target_table = abbrev_matches[0]
+                        via_abbreviation = True
+
                 if not target_table:
                     continue
 
@@ -98,11 +121,16 @@ def analyze_relationships(schema: dict) -> list[dict]:
                     continue
 
                 confidence = "high" if _singularize(base) == _singularize(target_table.lower()) else "medium"
+                if via_abbreviation:
+                    reason = (f'"{col_name}" looks like an abbreviated reference to "{target_table}.{pk_col}" '
+                               f'(the column\'s "{base}" prefix matches "{target_table}", no FK constraint declared in the DB).')
+                else:
+                    reason = f'"{col_name}" looks like it refers to "{target_table}.{pk_col}" by naming convention (no FK constraint declared in the DB).'
                 suggestions.append({
                     "from_table": table, "from_column": col_name,
                     "to_table": target_table, "to_column": pk_col,
                     "confidence": confidence,
-                    "reason": f'"{col_name}" looks like it refers to "{target_table}.{pk_col}" by naming convention (no FK constraint declared in the DB).',
+                    "reason": reason,
                 })
                 continue
 

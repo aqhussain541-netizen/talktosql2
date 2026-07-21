@@ -119,3 +119,53 @@ def test_pattern_b_does_not_double_suggest_with_pattern_a():
     results = analyze_relationships(schema)
     matches = [r for r in results if r["from_column"] == "patient_id" and r["to_table"] == "patients"]
     assert len(matches) == 1
+
+
+# --- Pattern A abbreviation fallback: "cust_id" -> "Customers" ---
+# Regression for a real gap found via live testing: "cust_id" doesn't
+# singularize/pluralize to "customers" (it's a truncated abbreviation of
+# "customer", not a plural form), so the exact singular/plural check alone
+# found zero candidates for an extremely common real-world naming style
+# (cust_id, emp_id, dept_id), even though the target table is unambiguous.
+
+def test_detects_abbreviated_id_column():
+    schema = _schema_with_pk(
+        orders=(["order_id", "cust_id", "amt"], ["order_id"]),
+        Customers=(["CustID", "Full_Name"], ["CustID"]),
+    )
+    results = analyze_relationships(schema)
+    assert any(r["from_table"] == "orders" and r["from_column"] == "cust_id"
+               and r["to_table"] == "Customers" for r in results)
+
+
+def test_abbreviated_id_column_gets_medium_confidence():
+    schema = _schema_with_pk(
+        orders=(["order_id", "cust_id", "amt"], ["order_id"]),
+        Customers=(["CustID", "Full_Name"], ["CustID"]),
+    )
+    results = analyze_relationships(schema)
+    match = next(r for r in results if r["from_column"] == "cust_id")
+    assert match["confidence"] == "medium"
+
+
+def test_abbreviation_fallback_skipped_when_ambiguous():
+    # Two tables' names start with the same prefix — safer to suggest nothing
+    # than to guess which one "cust_id" meant.
+    schema = _schema_with_pk(
+        orders=(["order_id", "cust_id", "amt"], ["order_id"]),
+        Customs=(["id", "duty_rate"], ["id"]),
+        Customers=(["CustID", "Full_Name"], ["CustID"]),
+    )
+    results = analyze_relationships(schema)
+    assert not any(r["from_column"] == "cust_id" for r in results)
+
+
+def test_abbreviation_fallback_requires_minimum_base_length():
+    # A 2-character base is too short to safely prefix-match — avoids noisy
+    # false positives on short, generic column names.
+    schema = _schema_with_pk(
+        orders=(["order_id", "ct_id", "amt"], ["order_id"]),
+        Customers=(["CustID", "Full_Name"], ["CustID"]),
+    )
+    results = analyze_relationships(schema)
+    assert not any(r["from_column"] == "ct_id" for r in results)
