@@ -1266,9 +1266,13 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
     # invisible during local development.
     #
     # queries -> chat_sessions -> connection, so the queries of this connection's
-    # sessions have to be cleared before the sessions themselves.
+    # sessions have to be cleared before the sessions themselves. LLMCallLog
+    # references query_log_id, so it must go before QueryLog for the same reason.
     session_ids = [row.id for row in db.query(ChatSession.id).filter(ChatSession.connection_id == connection_id).all()]
     if session_ids:
+        query_log_ids = [row.id for row in db.query(QueryLog.id).filter(QueryLog.session_id.in_(session_ids)).all()]
+        if query_log_ids:
+            db.query(LLMCallLog).filter(LLMCallLog.query_log_id.in_(query_log_ids)).delete(synchronize_session=False)
         db.query(QueryLog).filter(QueryLog.session_id.in_(session_ids)).delete(synchronize_session=False)
     db.query(ChatSession).filter(ChatSession.connection_id == connection_id).delete(synchronize_session=False)
     db.query(AccessRule).filter(AccessRule.connection_id == connection_id).delete(synchronize_session=False)
@@ -1282,6 +1286,18 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
     db.query(SchemaProfile).filter(SchemaProfile.connection_id == connection_id).delete(synchronize_session=False)
     db.query(QueryCache).filter(QueryCache.connection_id == connection_id).delete(synchronize_session=False)
     db.query(ConnectionAccess).filter(ConnectionAccess.connection_id == connection_id).delete(synchronize_session=False)
+    # ScheduledReportRun references scheduled_report_id, so it must go before
+    # ScheduledReport for the same reason as LLMCallLog/QueryLog above.
+    report_ids = [row.id for row in db.query(ScheduledReport.id).filter(ScheduledReport.connection_id == connection_id).all()]
+    if report_ids:
+        db.query(ScheduledReportRun).filter(ScheduledReportRun.scheduled_report_id.in_(report_ids)).delete(synchronize_session=False)
+    db.query(ScheduledReport).filter(ScheduledReport.connection_id == connection_id).delete(synchronize_session=False)
+    # Refreshable dashboard tiles carry a nullable connection_id (see
+    # DashboardTile docstring) — clear it so the tile survives as a frozen
+    # snapshot (no longer refreshable) rather than blocking the delete.
+    db.query(DashboardTile).filter(DashboardTile.connection_id == connection_id).update(
+        {DashboardTile.connection_id: None, DashboardTile.sql_text: None}, synchronize_session=False
+    )
 
     metadata_store.invalidate(db, connection_id)   # clears the SchemaCache row (also FK-bound)
     db.delete(conn)
