@@ -175,6 +175,37 @@ def test_refresh_returns_fresh_rows_without_llm(client, tmp_path, monkeypatch):
     assert len(after["rows"]) == 3
 
 
+def test_refresh_serializes_postgres_native_types(client, tmp_path, monkeypatch):
+    """Regression: on Postgres, execute_query returns Decimal / date / datetime
+    values that stdlib json.dumps can't serialize — the refresh endpoint used to
+    500 on these (chat never did, since its response goes through FastAPI's
+    encoder). Refresh must normalize them like the chat response does."""
+    import datetime
+    from decimal import Decimal
+
+    _, token = _admin()
+    conn_id, dash_id, tile_id, _, _ = _setup_refreshable_tile(client, token, tmp_path, monkeypatch)
+
+    pg_like = {
+        "columns": ["amount", "day", "created"],
+        "rows": [[Decimal("123.45"), datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5)]],
+        "row_count": 1, "truncated": False,
+    }
+    monkeypatch.setattr("app.main.execute_query", lambda engine, sql: pg_like)
+    monkeypatch.setattr("app.main.generate_sql", _boom)
+    monkeypatch.setattr("app.sql_generator.summarize_result", _boom)
+
+    r = client.post(f"/dashboards/{dash_id}/tiles/{tile_id}/refresh", headers=_auth(token))
+    assert r.status_code == 200, r.text
+    row = r.json()["rows"][0]
+    assert row[0] == 123.45                 # Decimal -> number
+    assert row[1] == "2024-01-02"            # date -> isoformat string
+    assert row[2].startswith("2024-01-02")   # datetime -> isoformat string
+    # And the stored snapshot is valid JSON that round-trips.
+    after = _tile(client, token, dash_id, tile_id)
+    assert after["rows"][0][0] == 123.45
+
+
 # ---------- refresh re-applies newly-added column block ----------
 
 def test_refresh_enforces_newly_added_blocked_column(client, tmp_path, monkeypatch):
