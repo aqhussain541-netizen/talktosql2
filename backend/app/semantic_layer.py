@@ -1,6 +1,6 @@
 import json
 from app.config import settings
-from app.llm_provider import generate_completion, LLMProviderError
+from app.llm_provider import generate_completion, LLMProviderError, extract_json_text
 
 DESCRIBER_SYSTEM_PROMPT = """You are a database documentation assistant. You are given a database schema
 (table names, columns, and known foreign keys/relationships). For EACH table, write one short sentence
@@ -58,7 +58,7 @@ def generate_table_descriptions(schema: dict, model: str = None, provider: str =
         raise SemanticLayerError(f"LLM call failed: {e}")
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(extract_json_text(raw))
         descriptions = parsed.get("descriptions", [])
     except (json.JSONDecodeError, AttributeError) as e:
         raise SemanticLayerError(f"LLM returned unparseable output: {e}")

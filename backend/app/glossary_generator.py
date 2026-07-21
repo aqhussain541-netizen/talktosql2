@@ -1,6 +1,6 @@
 import json
 from app.config import settings
-from app.llm_provider import generate_completion, LLMProviderError
+from app.llm_provider import generate_completion, LLMProviderError, extract_json_text
 
 GENERATOR_SYSTEM_PROMPT = """You are a database business-glossary assistant. You are given a database
 schema (table names, column names, types, and known foreign keys). Your job is to find columns whose
@@ -77,7 +77,7 @@ def suggest_term_from_unresolved_question(question: str, schema: dict, model: st
             max_tokens=300,
             response_format={"type": "json_object"},
         )
-        parsed = json.loads(response["content"])
+        parsed = json.loads(extract_json_text(response["content"]))
     except (LLMProviderError, json.JSONDecodeError):
         return None  # best-effort — a failure here should never break the chat response itself
 
@@ -138,7 +138,7 @@ def generate_glossary_suggestions(schema: dict, model: str = None, provider: str
         raise GlossaryGenerationError(f"LLM call failed: {e}")
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(extract_json_text(raw))
         suggestions = parsed.get("suggestions", [])
     except (json.JSONDecodeError, AttributeError) as e:
         raise GlossaryGenerationError(f"LLM returned unparseable output: {e}")

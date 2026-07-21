@@ -46,6 +46,32 @@ def _redact_secrets(text: str) -> str:
     return redacted
 
 
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL)
+
+
+def extract_json_text(raw: str) -> str:
+    """Strip a wrapping ```json ... ``` (or bare ``` ... ```) markdown fence
+    from an LLM response that is supposed to be a raw JSON object.
+
+    Every provider is instructed (and where supported, structurally forced via
+    response_format/JSON mode) to output ONLY JSON — but some models still wrap
+    an otherwise-correct answer in a code fence anyway. Found via real-world
+    testing: Gemini returned a perfectly correct SQL answer fenced in
+    ```json ... ```, which a strict json.loads() rejected outright, silently
+    discarding a right answer as "couldn't generate a valid query." This is a
+    defensive step BEFORE parsing, not a replacement for provider-side JSON
+    mode (see the gemini branch of _generate_once) — it's cheap, provider-
+    agnostic insurance for whichever model does this.
+    """
+    if raw is None:
+        return raw
+    text = raw.strip()
+    m = _JSON_FENCE_RE.match(text)
+    if m:
+        return m.group(1).strip()
+    return text
+
+
 def _normalize_provider(provider: str | None) -> str:
     value = (provider or settings.DEFAULT_LLM_PROVIDER or "groq").strip().lower()
     aliases = {
@@ -244,7 +270,16 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
                 parts.append({"text": f"System: {message.get('content', '')}"})
             else:
                 parts.append({"text": f"{message.get('role', 'user').title()}: {message.get('content', '')}"})
-        payload = {"contents": [{"parts": parts}]}
+        generation_config = {"temperature": temperature, "maxOutputTokens": max_tokens}
+        if response_format:
+            # Gemini's own structured-output mode — without this it only has the
+            # prompt's "output only JSON" instruction to go on, and readily wraps
+            # its (often perfectly correct) answer in a ```json ... ``` fence,
+            # which then fails a strict json.loads() and gets silently discarded
+            # by the caller as "couldn't generate a valid query" — throwing away
+            # a right answer because of a formatting quirk, not a real failure.
+            generation_config["responseMimeType"] = "application/json"
+        payload = {"contents": [{"parts": parts}], "generationConfig": generation_config}
         # Send the key in a header, NOT the URL query string — httpx embeds the
         # full URL in HTTPStatusError messages, so a "?key=..." would leak the
         # (possibly per-org) key into error strings that reach the client and
@@ -257,9 +292,13 @@ def _generate_once(provider_name: str, *, messages: list[dict], model: str, temp
         )
         response.raise_for_status()
         body = response.json()
+        usage = body.get("usageMetadata") or {}
         return {
             "content": _provider_response_to_text(provider_name, body),
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+            "usage": {
+                "prompt_tokens": usage.get("promptTokenCount", 0),
+                "completion_tokens": usage.get("candidatesTokenCount", 0),
+            },
             "model": model,
             "provider": provider_name,
         }

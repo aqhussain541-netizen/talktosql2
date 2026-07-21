@@ -1,7 +1,7 @@
 import json
 import re
 from app.config import settings
-from app.llm_provider import generate_completion, LLMProviderError
+from app.llm_provider import generate_completion, LLMProviderError, extract_json_text
 from app.prompt_builder import build_messages
 
 
@@ -211,7 +211,7 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
         })
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(extract_json_text(raw))
     except json.JSONDecodeError:
         parsed = {"sql": "", "needs_clarification": True,
                    "clarification_question": "Sorry, I couldn't generate a valid query. Could you rephrase your question?"}
