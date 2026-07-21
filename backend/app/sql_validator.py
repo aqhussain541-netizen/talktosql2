@@ -167,6 +167,74 @@ def check_no_blocked_tables(sql: str, blocked_tables: set) -> None:
             raise SQLValidationError(f"Query references a table this account isn't permitted to access: {table}")
 
 
+_STAR_RE = re.compile(r"\bSELECT\s+\*|\b\w+\s*\.\s*\*", re.IGNORECASE)
+
+
+def _enforce_blocked_columns(sql: str, blocked_columns: dict, full_schema=None) -> None:
+    """
+    SQL-LEVEL enforcement of column-block access rules — the missing gate.
+
+    Blocked COLUMNS are otherwise only stripped from the schema before the LLM
+    (prompt-omission), which is NOT enforcement: a stored/re-run query (a saved
+    dashboard tile), or an LLM that happens to guess a real column name, could
+    still smuggle a blocked column past every existing check. check_no_blocked_tables
+    covers whole-table blocks; this is its per-column counterpart and now runs on
+    the chat path too, not just refresh.
+
+    `blocked_columns` is {table_name: [column, ...]} from
+    access_rules.get_blocked_columns (the specific-column "block" rules for the
+    caller's group). `full_schema` is accepted for forward-compat (alias/precision
+    work) but the check is deliberately conservative and doesn't require it.
+
+    Fail-safe / reject-on-suspicion. For a tile refresh this keeps the old snapshot
+    (honest) rather than ever returning a newly-blocked column:
+      - Only tables that are BOTH referenced by the query AND have blocked columns
+        are considered — a block on a table this query never touches can't cause a
+        false rejection. "Referenced" is detected by scanning the WHOLE SQL for the
+        table name as a word-boundary token (exactly like check_no_blocked_tables),
+        NOT just the identifier right after FROM/JOIN — otherwise a comma/implicit
+        join (SELECT ... FROM a, blocked_table) would slip a blocked table past the
+        gate entirely.
+      - For each such table, if any of its blocked columns appears anywhere in the
+        SQL as a word-boundary token (case-insensitive, same style as the
+        capability loop), reject. This can over-reject a same-named unblocked
+        column elsewhere in the query — that's the intended conservative direction.
+      - Reject SELECT * / alias.* ONLY when at least one referenced table has
+        blocked columns (a star from such a query could expose the blocked column).
+        A star on a query touching NO blocked-column table is left alone, so normal
+        chat SELECT * queries on unrestricted tables are never over-rejected.
+    """
+    if not blocked_columns:
+        return
+
+    # Scan the whole SQL for each blocked-column table as a bounded token — the
+    # same whole-string approach check_no_blocked_tables uses — so an implicit
+    # comma join or a table appearing anywhere but right after FROM/JOIN is still
+    # caught (referenced_base_tables only sees the first table after FROM/JOIN).
+    relevant = {
+        table: cols
+        for table, cols in blocked_columns.items()
+        if re.search(rf"\b{re.escape(table)}\b", sql, re.IGNORECASE)
+    }
+    if not relevant:
+        return
+
+    for table, cols in relevant.items():
+        for col in cols:
+            if re.search(rf"\b{re.escape(col)}\b", sql, re.IGNORECASE):
+                raise SQLValidationError(
+                    f"Query references a column this account isn't permitted to access: {table}.{col}"
+                )
+
+    # A star projection on a query that touches a blocked-column table would
+    # smuggle the blocked column through without ever naming it — reject it.
+    if _STAR_RE.search(sql):
+        raise SQLValidationError(
+            "SELECT * isn't permitted on a query that reads a table with restricted "
+            "columns — list the specific columns you need instead."
+        )
+
+
 AGGREGATE_PATTERN = re.compile(
     r"\b(SUM|AVG|COUNT|MIN|MAX)\s*\(|\bGROUP\s+BY\b", re.IGNORECASE
 )

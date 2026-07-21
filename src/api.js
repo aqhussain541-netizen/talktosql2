@@ -186,9 +186,19 @@ export const api = {
   createDashboard: (name) => request("/dashboards", { method: "POST", body: JSON.stringify({ name }) }),
   getDashboard: (id) => request(`/dashboards/${id}`),
   deleteDashboard: (id) => request(`/dashboards/${id}`, { method: "DELETE" }),
-  addTile: (dashboardId, { title, columns, rows, visualization }) =>
-    request(`/dashboards/${dashboardId}/tiles`, { method: "POST", body: JSON.stringify({ title, columns, rows, visualization }) }),
+  addTile: (dashboardId, { title, columns, rows, visualization, query_log_id }) =>
+    request(`/dashboards/${dashboardId}/tiles`, { method: "POST", body: JSON.stringify({ title, columns, rows, visualization, query_log_id }) }),
   deleteTile: (dashboardId, tileId) => request(`/dashboards/${dashboardId}/tiles/${tileId}`, { method: "DELETE" }),
+  refreshTile: (dashboardId, tileId) => request(`/dashboards/${dashboardId}/tiles/${tileId}/refresh`, { method: "POST" }),
+  updateTileQuestion: (dashboardId, tileId, question) =>
+    request(`/dashboards/${dashboardId}/tiles/${tileId}/question`, { method: "PATCH", body: JSON.stringify({ question }) }),
+
+  // Scheduled reports (owner-scoped recurring email/WhatsApp delivery)
+  listScheduledReports: () => request("/scheduled-reports"),
+  createScheduledReport: (data) => request("/scheduled-reports", { method: "POST", body: JSON.stringify(data) }),
+  updateScheduledReport: (id, data) => request(`/scheduled-reports/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteScheduledReport: (id) => request(`/scheduled-reports/${id}`, { method: "DELETE" }),
+  runScheduledReportNow: (id) => request(`/scheduled-reports/${id}/run-now`, { method: "POST" }),
 
   // Organizations (super_admin only) — multi-tenant company management
   listOrganizations: () => request("/organizations"),

@@ -96,14 +96,16 @@ class Connection(Base):
     encrypted_extra_secret = Column(String, nullable=True)
     status = Column(String, default="unknown")      # connected | error | unknown
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
-    # Privacy control (per-tenant — a "tenant" in this app is a connection,
-    # i.e. one customer's database): when True (default), result rows are sent
-    # to the LLM provider to generate the plain-language summary. When False,
-    # summarize_result() is never called for this connection — a deterministic,
-    # non-LLM summary (row count + column names) is used instead, so actual
-    # customer data never leaves this backend for that step. Does NOT affect
-    # SQL generation itself, which only ever sends the question + schema, never
-    # row data — see PRIVACY.md.
+    # Privacy control — RETAINED FOR BACKWARD COMPATIBILITY, NOW MOOT. Historically
+    # this gated whether result rows were sent to the LLM provider to generate a
+    # plain-language summary. As of the "refreshable saved queries" change, NO code
+    # path sends result rows to the LLM anymore — the summary is always computed
+    # deterministically (row count + column names), client-side on the web and via
+    # _deterministic_summary() for WhatsApp. This column and its PATCH endpoint are
+    # kept so existing deployments/tests don't break, but the flag no longer changes
+    # any behavior: result rows never leave this backend for summarization either
+    # way. SQL generation itself only ever sends the question + schema, never row
+    # data — see PRIVACY.md.
     send_result_rows_to_llm = Column(Boolean, default=True)
 
 
@@ -169,7 +171,15 @@ class QueryLog(Base):
     session_id = Column(Integer, ForeignKey("chat_sessions.id"))
     user_id = Column(Integer, ForeignKey("users.id"))
     question = Column(Text, nullable=False)
-    generated_sql = Column(Text)
+    generated_sql = Column(Text)     # the POST-row-level-filter safe_sql that actually ran (audit)
+    # The RAW LLM-generated SQL BEFORE apply_row_level_filters — the honest,
+    # re-authorizable query. This is what a refreshable Dashboard tile captures
+    # (server-side, never from the client) so that a refresh re-runs the pipeline
+    # from scratch (re-validating blocked tables/columns, capabilities, and
+    # re-applying the CURRENT user's row-level filters) instead of replaying an
+    # already-filtered snapshot. On a successful repair, this holds the REPAIRED
+    # raw SQL (the one that actually ran), not the broken original.
+    raw_generated_sql = Column(Text, nullable=True)
     status = Column(String)          # ok | blocked | error
     error_message = Column(Text, nullable=True)
     row_count = Column(Integer, default=0)
@@ -398,12 +408,28 @@ class ApiKey(Base):
 
 
 class QueryCache(Base):
+    """
+    Repeat-question cache — ALWAYS-FRESH semantics. A cache HIT no longer replays
+    stored rows; it re-runs the cached RAW SQL (raw_generated_sql) through the same
+    authorize+execute pipeline as the current user, so every returned row set is
+    re-validated (blocked columns/tables, capabilities, row-level filters, row
+    limit, cost check) and reflects the live database. What the cache actually
+    saves is the LLM generate_sql call — the SQL is reused, the DATA is re-fetched.
+
+    result_json therefore no longer stores rows at rest (a privacy improvement —
+    empty {"columns": [], "rows": []} is written); the TTL (CACHE_TTL_MINUTES)
+    bounds how long the same generated SQL is reused before forced regeneration
+    (to pick up schema/glossary/semantic changes), NOT data staleness.
+    raw_generated_sql is the RAW pre-row-level-filter SQL re-run on a hit; a NULL/
+    empty value (pre-migration row) is treated as a cache MISS and never served.
+    """
     __tablename__ = "query_cache"
     id = Column(Integer, primary_key=True)
     connection_id = Column(Integer, ForeignKey("connections.id"))
     question_hash = Column(String, index=True)
     question_text = Column(Text)
     generated_sql = Column(Text)
+    raw_generated_sql = Column(Text, nullable=True)
     result_json = Column(Text)
     summary_text = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
@@ -467,14 +493,105 @@ class DashboardTile(Base):
 
     Privacy: rows_json holds actual result rows at rest — see the Dashboard
     docstring and PRIVACY.md.
+
+    Refreshable tiles: when a tile is saved from a chat result whose QueryLog
+    captured raw_generated_sql (status "ok"), we also store connection_id +
+    sql_text (the RAW pre-row-level-filter LLM SQL) + question. A refresh then
+    re-runs that RAW SQL through the FULL authorize+execute pipeline from scratch
+    for the CURRENT user (re-validating blocked tables/columns, capabilities, and
+    re-applying the user's own row-level filters), and overwrites the snapshot.
+    These three columns are nullable and ADD-COLUMN self-migrated — a legacy tile
+    (all NULL) is simply not refreshable and keeps its frozen snapshot. sql_text
+    is NEVER returned to any client (see get_dashboard's serializer).
     """
     __tablename__ = "dashboard_tiles"
     id = Column(Integer, primary_key=True)
     dashboard_id = Column(Integer, ForeignKey("dashboards.id"), index=True)
+    # Refreshability metadata — all nullable; NULL = legacy snapshot-only tile.
+    connection_id = Column(Integer, ForeignKey("connections.id"), nullable=True)
+    sql_text = Column(Text, nullable=True)       # RAW pre-row-level-filter LLM SQL (server-captured, never client-supplied)
+    question = Column(Text, nullable=True)       # the natural-language question that produced this tile
     title = Column(String, nullable=False)
     columns_json = Column(Text, nullable=False)
     rows_json = Column(Text, nullable=False)
     visualization_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class ScheduledReport(Base):
+    """
+    A saved natural-language QUESTION scheduled to run against a connection on a
+    recurring basis, with the result delivered out-of-band (email/WhatsApp). At
+    fire time the OWNER's identity is re-established and the FULL /chat/query
+    pipeline is re-invoked in-process as that owner (see app/scheduler.py) — so
+    every security gate (blocked tables/columns, capabilities, row-level
+    filters, cost estimator, SELECT-only, per-org LLM) applies exactly as if the
+    owner ran the question interactively. Nothing here can widen the query
+    surface; it only re-runs an already-authorized question on a timer.
+
+    Isolation: user_id is the OWNER; organization_id is STAMPED from the creating
+    user at write time (never taken from request input), same model as Dashboard/
+    LLMCallLog. Every CRUD path filters by user_id — a report is private to its
+    owner (404 for anyone else, even in the same org), same IDOR posture as
+    Dashboard/get_owned_connection.
+
+    Fire-time re-authorization (app/scheduler._run_one_report): the owner's
+    is_active flag, the org's is_active flag, connection ownership
+    (get_owned_connection) AND group-level access (user_can_access_connection)
+    are ALL re-checked at fire time, not create time — a disabled owner,
+    suspended org, deleted/cross-org connection, or a group that lost access
+    causes the run to be skipped without executing any query. This replaces the
+    is_active / access checks that get_current_user + the /chat/query preamble
+    normally perform but which the in-process call bypasses.
+
+    next_run_at is the double-fire guard: run_due_reports claims a due report by
+    a portable compare-and-set UPDATE (advance next_run_at WHERE next_run_at is
+    still due) and only proceeds if exactly one row was updated, so two
+    overlapping ticks (or two workers) can never both fire the same report.
+    """
+    __tablename__ = "scheduled_reports"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)  # OWNER — fired under this identity
+    # nullable=True for the same ADD-COLUMN-only migration reason as
+    # Dashboard.organization_id; always stamped from current_user at write time.
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
+    connection_id = Column(Integer, ForeignKey("connections.id"))
+    # Reserved for later "schedule a tile/dashboard" sources; today only
+    # "question" is ever written.
+    source_type = Column(String, default="question")
+    question = Column(Text, nullable=False)      # ≤2000, control-char stripped like ChatQueryIn.question
+    title = Column(String, nullable=False)
+    frequency = Column(String, nullable=False)   # "daily" | "weekly"
+    hour = Column(Integer, nullable=False)        # 0-23, UTC
+    minute = Column(Integer, nullable=False)      # 0-59, UTC
+    day_of_week = Column(Integer, nullable=True)  # 0=Mon..6=Sun (Python weekday()); required for weekly
+    channel = Column(String, nullable=False)      # "email" | "whatsapp" | "both"
+    recipient_email = Column(String, nullable=True)      # defaults to owner.email when channel includes email
+    recipient_whatsapp = Column(String, nullable=True)   # E.164, required when channel includes whatsapp
+    is_active = Column(Boolean, default=True)
+    next_run_at = Column(DateTime, index=True)    # UTC; the compare-and-set double-fire guard
+    last_run_at = Column(DateTime, nullable=True)
+    last_status = Column(String, nullable=True)   # ok | delivery_failed | query_failed | skipped_* | error
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class ScheduledReportRun(Base):
+    """
+    Append-only audit row per fire of a ScheduledReport (see app/scheduler.py).
+    organization_id is copied from the parent report (already stamped) purely so
+    a run is org-attributable on its own. Bounded retention sweep below
+    (_sweep_scheduled_report_runs), mirroring _sweep_llm_call_logs.
+    """
+    __tablename__ = "scheduled_report_runs"
+    id = Column(Integer, primary_key=True)
+    scheduled_report_id = Column(Integer, ForeignKey("scheduled_reports.id"), index=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
+    fired_at = Column(DateTime, default=datetime.datetime.utcnow)
+    status = Column(String)          # ok | delivery_failed | query_failed | skipped_* | error
+    row_count = Column(Integer, default=0)
+    channel = Column(String, nullable=True)
+    error = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
@@ -639,11 +756,40 @@ def _sweep_llm_call_logs():
         db.close()
 
 
+SCHEDULED_REPORT_RUN_RETENTION_DAYS = 90
+
+
+def _sweep_scheduled_report_runs():
+    """
+    Bounded retention for ScheduledReportRun audit rows, mirroring
+    _sweep_llm_call_logs' "never crash startup" posture: hard-delete any run row
+    older than SCHEDULED_REPORT_RUN_RETENTION_DAYS. Wrapped so a failure can
+    never propagate out of init_db() and block app startup.
+    """
+    import logging
+    db = SessionLocal()
+    try:
+        cutoff = datetime.datetime.utcnow() - datetime.timedelta(days=SCHEDULED_REPORT_RUN_RETENTION_DAYS)
+        db.query(ScheduledReportRun).filter(ScheduledReportRun.created_at < cutoff).delete(
+            synchronize_session=False
+        )
+        db.commit()
+    except Exception as e:
+        logging.getLogger("textsql").warning(f"ScheduledReportRun retention sweep failed (non-fatal): {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     _run_lightweight_migrations()
     _backfill_default_organization()
     _sweep_llm_call_logs()
+    _sweep_scheduled_report_runs()
 
 
 def get_db():

@@ -184,6 +184,35 @@ class Settings:
         and SAML_SP_ENTITY_ID and SAML_SP_ACS_URL
     )
 
+    # Scheduled Reports — recurring, unattended delivery of a saved question's
+    # result out via email/WhatsApp (see app/scheduler.py). Every piece is
+    # optional and off by default; NO new production hard-fail.
+    #
+    # Outbound email via stdlib smtplib (no new dependency). Email delivery is
+    # only attempted when EMAIL_ENABLED (both a host and a from-address set) —
+    # otherwise an email-channel report records a delivery failure instead of
+    # crashing. Mirrors the SSO/SAML *_ENABLED optional-config pattern above.
+    SMTP_HOST: str = os.getenv("SMTP_HOST", "")
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USER: str = os.getenv("SMTP_USER", "")
+    SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+    SMTP_FROM: str = os.getenv("SMTP_FROM", "")
+    SMTP_USE_TLS: bool = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
+    EMAIL_ENABLED: bool = bool(SMTP_HOST and SMTP_FROM)
+
+    # WhatsApp delivery reuses the existing Twilio credentials (§ TWILIO_* above).
+    WHATSAPP_ENABLED: bool = bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER)
+
+    # Shared secret the external scheduler/cron must present (X-Scheduler-Secret
+    # header) to POST /internal/run-scheduled. Compared with hmac.compare_digest.
+    # Unset => that endpoint fails closed under ENV=production (503).
+    SCHEDULER_TICK_SECRET: str = os.getenv("SCHEDULER_TICK_SECRET", "")
+
+    # Optional in-process scheduler loop. Left off by default and deliberately
+    # NOT started during tests — the recommended operational path is an external
+    # cron hitting /internal/run-scheduled, which needs no extra dependency.
+    SCHEDULER_IN_PROCESS: bool = os.getenv("SCHEDULER_IN_PROCESS", "false").lower() == "true"
+
 
 settings = Settings()
 

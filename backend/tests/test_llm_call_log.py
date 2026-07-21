@@ -51,15 +51,6 @@ def _fake_generate_sql_blocked(question, semantic_context, model=None, system_pr
             "clarification_question": "", "input_tokens": 7, "output_tokens": 3, "model": "fake"}
 
 
-def _fake_summarize(question, columns, rows, model=None, provider=None, channel="web",
-                    call_sink=None, **kwargs):
-    if call_sink is not None:
-        call_sink.append({"call_type": "summary", "provider": "fake", "model": "fake",
-                          "prompt_text": "SUMPROMPT", "response_text": "a short summary",
-                          "input_tokens": 3, "output_tokens": 2, "latency_ms": 4})
-    return "a short summary"
-
-
 def _run_query(client, token, tmp_path, dbname="cust.db", question="show widgets"):
     dbpath = _make_customer_db(tmp_path, dbname)
     cid = client.post("/connections", json={"name": dbname, "db_type": "sqlite", "database": dbpath},
@@ -70,9 +61,8 @@ def _run_query(client, token, tmp_path, dbname="cust.db", question="show widgets
     return resp, cid
 
 
-def test_records_two_calls_and_super_admin_can_read(client, super_admin_token, org_admin_a, tmp_path, monkeypatch):
+def test_records_sql_generation_call_and_super_admin_can_read(client, super_admin_token, org_admin_a, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     resp, _ = _run_query(client, org_admin_a["token"], tmp_path)
     assert resp.status_code == 200, resp.text
     qid = resp.json()["query_log_id"]
@@ -80,9 +70,11 @@ def test_records_two_calls_and_super_admin_can_read(client, super_admin_token, o
     r = client.get(f"/audit-log/{qid}/llm-calls", headers=_auth(super_admin_token))
     assert r.status_code == 200
     body = r.json()
-    assert body["count"] == 2  # sql_generation + summary
+    # Only the sql_generation call now — result rows are never sent to the LLM,
+    # so there is no separate summary call anymore.
+    assert body["count"] == 1
     types = {c["call_type"] for c in body["calls"]}
-    assert types == {"sql_generation", "summary"}
+    assert types == {"sql_generation"}
     gen = next(c for c in body["calls"] if c["call_type"] == "sql_generation")
     assert gen["prompt_text"].startswith("GENPROMPT::")
     assert gen["latency_ms"] == 11
@@ -90,7 +82,6 @@ def test_records_two_calls_and_super_admin_can_read(client, super_admin_token, o
 
 def test_llm_calls_endpoint_is_super_admin_only(client, super_admin_token, org_admin_a, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     resp, _ = _run_query(client, org_admin_a["token"], tmp_path)
     qid = resp.json()["query_log_id"]
 
@@ -105,7 +96,6 @@ def test_llm_calls_endpoint_is_super_admin_only(client, super_admin_token, org_a
 
 def test_no_summary_call_when_rows_not_sent(client, super_admin_token, org_admin_a, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     # connection with send_result_rows_to_llm off -> only the sql_generation call
     dbpath = _make_customer_db(tmp_path, "noflag.db")
     cid = client.post("/connections", json={"name": "noflag", "db_type": "sqlite", "database": dbpath,
@@ -121,7 +111,6 @@ def test_no_summary_call_when_rows_not_sent(client, super_admin_token, org_admin
 
 def test_capture_on_blocked_query_keeps_text(client, super_admin_token, org_admin_a, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql_blocked)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     resp, _ = _run_query(client, org_admin_a["token"], tmp_path, dbname="blocked.db")
     assert resp.status_code == 400  # validator blocked the DELETE
 
@@ -139,7 +128,6 @@ def test_capture_on_blocked_query_keeps_text(client, super_admin_token, org_admi
 
 def test_org_filter_narrows_to_one_org(client, super_admin_token, org_admin_a, org_admin_b, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     ra, _ = _run_query(client, org_admin_a["token"], tmp_path, dbname="a.db", question="qA")
     rb, _ = _run_query(client, org_admin_b["token"], tmp_path, dbname="b.db", question="qB")
     qa, qb = ra.json()["query_log_id"], rb.json()["query_log_id"]
@@ -170,7 +158,6 @@ def test_audit_log_list_never_exposes_raw_text(client, super_admin_token, org_ad
     # The light list must NEVER carry prompt/response text — that's the whole
     # point of gating it behind the separate super_admin /llm-calls endpoint.
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     _run_query(client, org_admin_a["token"], tmp_path)
     items = client.get("/audit-log", headers=_auth(super_admin_token)).json()["items"]
     assert items
@@ -214,7 +201,6 @@ def test_capture_all_skips_scrub(client, super_admin_token):
 
 def test_stamped_org_matches_querying_user(client, org_admin_a, tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql)
-    monkeypatch.setattr("app.main.summarize_result", _fake_summarize)
     resp, _ = _run_query(client, org_admin_a["token"], tmp_path)
     qid = resp.json()["query_log_id"]
     from app.models import SessionLocal, LLMCallLog

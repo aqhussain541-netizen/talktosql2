@@ -230,6 +230,15 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
 def summarize_result(question: str, columns: list[str], rows: list[list], model: str = None, provider: str = None, channel: str = "web", call_sink: list | None = None, api_key: str | None = None) -> str:
     """Second, cheap LLM call: turns the raw result rows into a one/two-line plain-language answer.
 
+    DEPRECATED / NO LONGER CALLED IN PRODUCTION. As of the "refreshable saved
+    queries" change, no code path sends result rows to the LLM at all — this
+    function (the only step that ever transmitted real row data) is not invoked
+    by the query pipeline anymore. The plain-language summary is now computed
+    deterministically instead: client-side (`summarizeResultClientSide` in
+    src/App.jsx) for the web UI, and via `_deterministic_summary` in app/main.py
+    for the WhatsApp reply. Kept only because the test suite still imports it;
+    do not wire it back into the pipeline without a deliberate PRIVACY.md review.
+
     `channel` distinguishes the two callers: "whatsapp" (plain text is the
     only UI, so small results get the full row-by-row dump from
     format_result_for_chat) vs "web" (the table already shows every row, so

@@ -13,17 +13,22 @@ replacement for it.
 ## 1. What gets sent to the LLM provider
 
 QueryFloor uses an LLM (configured via `GROQ_API_KEY`/`GROQ_MODEL` — see
-`backend/app/sql_generator.py`) for two distinct steps in the query pipeline,
-and they send different things:
+`backend/app/sql_generator.py`) in the query pipeline, and **only ever sends the
+question text plus schema context — never result row data**:
 
 | Step | What's sent | What's NOT sent |
 |---|---|---|
 | **SQL generation** (`generate_sql`) | The user's question text, plus the *schema context* — table/column names, business glossary terms, relationship descriptions, table-purpose descriptions | Actual row data. This step runs before any query executes — there is no result data yet to send. |
-| **Result summarization** (`summarize_result`) | The question, the result **column names**, and a sample of the actual **result rows** (up to 15) | Nothing beyond that — the raw HTTP response body of the LLM call is not stored anywhere except transiently by the LLM provider per their own policy |
+| **SQL repair** (`repair_sql`, only on an execution error) | The question, the failing SQL, the DB error message, and the same schema context as above | Actual row data. |
 
-**The result-summarization step is the one that sends real customer data** —
-whatever's actually in the rows a query returns. If that's sensitive to a
-customer, see §3 for how to turn it off per-connection.
+**No result rows are ever sent to the LLM.** The old "result summarization"
+step (`summarize_result`) that sent up to 15 real result rows to the provider
+has been removed from the pipeline entirely — the plain-language summary is now
+computed deterministically from data already in the browser
+(`summarizeResultClientSide` in `src/App.jsx`) or, for WhatsApp, by a local
+non-LLM helper (`_deterministic_summary` in `backend/app/main.py`). This is a
+strict privacy improvement: the one step that used to transmit real customer
+row data no longer exists.
 
 The LLM endpoint itself is configurable (`GROQ_BASE_URL` in `.env`) — nothing
 in this codebase assumes traffic must go to one fixed regional endpoint.
@@ -43,25 +48,20 @@ provider's API data-usage policy directly, and get that in writing (typically
 via their enterprise/business terms) before relying on it for any customer
 that cares about this.
 
-## 3. Per-connection control: `send_result_rows_to_llm`
+## 3. Per-connection control: `send_result_rows_to_llm` (retained but now MOOT)
 
-Every connection (each customer's own database, see §4) has a
-`send_result_rows_to_llm` setting, **default `true`**:
+Every connection (each customer's own database, see §4) still has a
+`send_result_rows_to_llm` setting (**default `true`**), and its
+`PATCH /connections/{id}/privacy-settings` endpoint still works — but as of the
+"refreshable saved queries" change it **no longer changes any behavior**.
+Because no code path sends result rows to the LLM at all anymore (§1), the flag
+is now a no-op either way: result rows never leave this backend for
+summarization regardless of its value. The column and endpoint are kept only for
+backward compatibility (existing deployments/integrations that set it) — you can
+safely ignore this setting.
 
-- **`true`** (default): result rows are sent to the LLM for the plain-language
-  summary, as described in §1.
-- **`false`**: `summarize_result()` is never called for this connection —
-  result rows never reach the LLM for that step. The frontend computes a
-  simple summary itself instead, purely from data already in the browser (row
-  count + column names — see `src/App.jsx`'s `summarizeResultClientSide`).
-
-This does **not** affect SQL generation (§1) — that step never sends row data
-regardless of this setting, since there's no result yet at that point in the
-pipeline.
-
-Toggle it per connection in the admin UI (Connections list — "Rows → LLM: on/off"),
-or via `PATCH /connections/{id}/privacy-settings`. Set the default at creation
-time with `send_result_rows_to_llm: false` in the `POST /connections` body.
+This never affected SQL generation (§1), and there is nothing left for it to
+gate.
 
 ## 4. Tenant isolation
 
@@ -86,14 +86,38 @@ several independent layers:
 - **Dashboard tiles** — the Dashboards feature saves a *snapshot* of a query
   result (columns + rows + visualization JSON) as a tile at save time
   (`dashboards`/`dashboard_tiles` tables). This stores actual result rows **at
-  rest** — the same row-data-at-rest class as `LLMCallLog`'s captured summary
-  rows. Dashboards are **private per-user**: every read and write filters by
-  `user_id` at the query level, so cross-user *and* cross-org access both
-  return 404 (same IDOR posture as chat history above), and the
-  `organization_id` on a dashboard is stamped from the owning user, never
-  trusted from request input. There is **no automatic retention/scrub sweep for
-  dashboard tiles yet** — a tile keeps its snapshotted rows until the owning
-  user deletes the tile or its dashboard.
+  rest** — the same row-data-at-rest class as before. Dashboards are **private
+  per-user**: every read and write filters by `user_id` at the query level, so
+  cross-user *and* cross-org access both return 404 (same IDOR posture as chat
+  history above), and the `organization_id` on a dashboard is stamped from the
+  owning user, never trusted from request input. There is **no automatic
+  retention/scrub sweep for dashboard tiles yet** — a tile keeps its snapshotted
+  rows until the owning user deletes the tile or its dashboard.
+  - **Refreshable tiles**: a tile saved from a chat result also stores the RAW
+    generated SQL (`dashboard_tiles.sql_text`) and its connection, captured
+    **server-side** from the user's own `QueryLog` (never supplied by the
+    client, which only ever sees the redacted post-filter SQL). This raw SQL is
+    **never returned to any client** — only a `refreshable` boolean is exposed.
+    A refresh re-runs that SQL through the full authorize+execute security gate
+    from scratch for the current user (re-checking blocked tables/columns,
+    capabilities, and re-applying the user's row-level filters), so a tile can
+    never surface data the current user isn't presently allowed to see, even if
+    access rules changed after the tile was saved.
+- **Query cache** (`query_cache`) — the repeat-question cache is now
+  **always-fresh** and **stores no result rows at rest** (a privacy
+  improvement: `result_json` is written empty). A cache HIT does **not** replay
+  stored rows; it re-runs the cached RAW SQL through the exact same
+  authorize+execute security gate as the current user — re-checking blocked
+  tables/columns, capabilities, and re-applying the user's row-level filters —
+  so a cached question can never surface data the current user isn't presently
+  allowed to see, even if access rules changed after it was cached. The cache
+  key still includes the `user_id`, so one user's cache entry can never be
+  served to another. `from_cache: true` in a chat response now means only "the
+  LLM (SQL generation) was skipped", **not** "these are stale stored rows". The
+  cache TTL (`CACHE_TTL_MINUTES`) bounds how long the same generated SQL is
+  reused before forced regeneration (to pick up schema/glossary/semantic
+  changes), **not** how stale the data can be — the data is always re-fetched
+  live.
 
 ## 5. Encryption
 
@@ -135,6 +159,36 @@ integration-ready for error tracking if you want that separately.
 - **Snowflake** gets a real session-level statement timeout
   (`STATEMENT_TIMEOUT_IN_SECONDS`), same 30s clamp as the other server DBs.
 - The BigQuery service-account credential JSON is encrypted at rest — see §5.
+
+## 6b. Scheduled Reports — recurring, unattended data EGRESS
+
+- Scheduled Reports (`app/scheduler.py`) re-run a saved question on a timer and
+  **push the result OUT of this backend** — as an HTML table + full-CSV
+  attachment by email, and/or a compact summary by WhatsApp. This is a genuine
+  new egress path: result rows leave the deployment on a recurring, unattended
+  basis, unlike an interactive query (which only ever returns rows to the
+  requesting browser). It is **owner-opt-in per report** — nothing is scheduled
+  unless a user explicitly creates a schedule.
+- **The delivered data is the SAME access-controlled result the owner would see
+  interactively.** At every fire the full pipeline is re-invoked *as the owner*
+  (`_run_one_report`): the owner's `is_active` flag, their org's `is_active`
+  flag, connection ownership, and group-level access are ALL re-checked at fire
+  time, and blocked tables/columns + row-level filters + capabilities are
+  re-applied. A disabled owner, suspended org, or lost access → the run is
+  skipped and nothing is sent. The CSV attachment therefore contains only rows
+  the owner is currently authorized to see — but it does leave the backend, so
+  treat the recipient email/WhatsApp number as a data-egress destination.
+- **Channels are disabled unless configured.** Email requires `SMTP_*`
+  (`EMAIL_ENABLED`); WhatsApp requires the `TWILIO_*` vars (`WHATSAPP_ENABLED`).
+  A report targeting an unconfigured channel records a delivery failure rather
+  than sending anything.
+- **This egress does NOT go to the LLM provider.** Result rows are never sent to
+  the LLM at any point (see §1/§3); scheduled delivery sends them straight to
+  the configured SMTP/Twilio destination. The question text still reaches the
+  LLM to generate SQL, exactly as for an interactive query.
+- The tick endpoint (`POST /internal/run-scheduled`) is guarded by a shared
+  secret (`SCHEDULER_TICK_SECRET`, constant-time compared) and fails closed
+  (503) when unset — an unauthenticated party can't trigger deliveries.
 
 ## 7. What this document does not cover
 
