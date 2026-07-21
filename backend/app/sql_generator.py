@@ -141,6 +141,17 @@ Rules:
   instead of silently fragmenting into duplicates. Do not apply this to columns
   that are numeric, dates, or true unique identifiers (ids, emails, SKUs) where
   case/whitespace differences are meaningful or don't occur.
+- If a column that holds a number for arithmetic (SUM, AVG, or any calculation)
+  is declared as a TEXT/VARCHAR/CHAR type rather than a real numeric type, its
+  values may be formatted as text — currency symbols ($, ₹, £, €), thousands-
+  separator commas, or surrounding whitespace (e.g. "$1,299.00", " 499 "). A
+  plain CAST on a value like that does not reliably error on every database —
+  on some it silently returns 0, which corrupts the aggregate with no warning.
+  Strip that formatting before casting: e.g.
+  CAST(REPLACE(REPLACE(TRIM(column), '$', ''), ',', '') AS REAL). Only do this
+  for columns that are actually TEXT-typed in the schema — never wrap a
+  column that is already a native numeric/decimal type, where this is
+  unnecessary and would be actively wrong for a legitimately negative value.
 """
 
 
