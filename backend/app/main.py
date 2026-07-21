@@ -2064,21 +2064,16 @@ class DashboardTileIn(BaseModel):
     columns: list
     rows: list
     visualization: dict | None = None
-    # Optional: the QueryLog this tile was saved from. When present (and owned by
-    # the caller, and the query succeeded), the tile becomes REFRESHABLE — we
-    # capture the connection + RAW pre-filter SQL + question SERVER-SIDE from that
-    # log (never from the client, which only ever sees the redacted post-filter
-    # safe_sql). Absent -> a snapshot-only tile, exactly as before.
-    query_log_id: int | None = None
+    # The QueryLog this tile was saved from — REQUIRED. Dashboards never store
+    # result data at rest (see DashboardTile docstring): a tile only ever holds
+    # its connection + RAW SQL + question, fetched live on every view/refresh.
+    # Without a valid, owned, successfully-executed query log there would be
+    # nothing to ever (re)load, so tile creation requires one.
+    query_log_id: int
 
 
 class TileQuestionIn(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
-
-
-# Ceiling on the serialized size of a single tile's snapshot, independent of the
-# row-count bound — guards against a small number of very wide/nested rows.
-_MAX_TILE_BYTES = 2_000_000
 
 
 def _get_owned_dashboard(dashboard_id: int, current_user: User, db: Session) -> Dashboard:
@@ -2177,64 +2172,54 @@ def delete_dashboard(dashboard_id: int, current_user: User = Depends(get_current
 
 @app.post("/dashboards/{dashboard_id}/tiles")
 def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Freeze a result snapshot (columns/rows/visualization) as a tile on a
-    dashboard the current user owns. Ownership of the parent authorizes the
-    write; the payload is bounded to protect the app DB.
+    """Save a tile on a dashboard the current user owns. Dashboards never store
+    RESULT DATA at rest — only the connection + the RAW pre-filter SQL + the
+    question are persisted (columns_json/rows_json are always written as an
+    empty placeholder). Every tile is therefore always refreshable, and the
+    frontend fetches live data on demand (on dashboard open, and via the
+    Refresh button) rather than displaying anything stored.
 
-    If `query_log_id` is supplied, the tile is made REFRESHABLE: we look up that
-    QueryLog (which must belong to the current user), derive its connection from
-    the ChatSession, verify the caller can still access that connection, and
-    capture connection_id + the RAW pre-row-level-filter SQL + the question
-    SERVER-SIDE. The client never supplies the SQL — it only ever sees the
-    redacted post-filter safe_sql. Only an "ok" query with a non-null
-    raw_generated_sql is stored as refreshable; anything else falls back to a
-    plain snapshot-only tile."""
+    We look up the given QueryLog (which must belong to the current user),
+    derive its connection from the ChatSession, verify the caller can still
+    access that connection, and capture connection_id + the RAW
+    pre-row-level-filter SQL + the question SERVER-SIDE. The client never
+    supplies the SQL — it only ever sees the redacted post-filter safe_sql.
+    Only a successful query with a captured raw_generated_sql can be saved;
+    anything else is rejected (there would be nothing to ever reload)."""
     dash = _get_owned_dashboard(dashboard_id, current_user, db)
     title = sanitize_free_text(payload.title)[:300]
     if not title:
         raise HTTPException(422, "Tile title cannot be empty")
     if len(payload.rows) > settings.MAX_ROWS:
         raise HTTPException(400, f"Too many rows to save ({len(payload.rows)} > {settings.MAX_ROWS})")
-    columns_json = json.dumps(payload.columns)
-    rows_json = json.dumps(payload.rows)
-    visualization_json = json.dumps(payload.visualization) if payload.visualization is not None else None
-    total_bytes = len(columns_json) + len(rows_json) + (len(visualization_json) if visualization_json else 0)
-    if total_bytes > _MAX_TILE_BYTES:
-        raise HTTPException(400, "Tile snapshot is too large to save")
 
-    # Refreshability capture (server-side only).
-    tile_connection_id = None
-    tile_sql_text = None
-    tile_question = None
-    if payload.query_log_id is not None:
-        qlog = db.query(QueryLog).filter(
-            QueryLog.id == payload.query_log_id,
-            QueryLog.user_id == current_user.id,   # IDOR: only the caller's own log
-        ).first()
-        if not qlog:
-            raise HTTPException(404, "Query not found")
-        session = db.query(ChatSession).get(qlog.session_id) if qlog.session_id else None
-        source_conn_id = session.connection_id if session else None
-        if source_conn_id is None:
-            raise HTTPException(404, "Query not found")
-        source_conn = db.query(Connection).get(source_conn_id)
-        if not source_conn or not user_can_access_connection(db, source_conn_id, current_user):
-            raise HTTPException(404, "Query not found")
-        # Only a successful query with a captured RAW SQL is safely re-runnable.
-        if qlog.status == "ok" and qlog.raw_generated_sql:
-            tile_connection_id = source_conn_id
-            tile_sql_text = qlog.raw_generated_sql
-            tile_question = qlog.question
+    qlog = db.query(QueryLog).filter(
+        QueryLog.id == payload.query_log_id,
+        QueryLog.user_id == current_user.id,   # IDOR: only the caller's own log
+    ).first()
+    if not qlog:
+        raise HTTPException(404, "Query not found")
+    session = db.query(ChatSession).get(qlog.session_id) if qlog.session_id else None
+    source_conn_id = session.connection_id if session else None
+    if source_conn_id is None:
+        raise HTTPException(404, "Query not found")
+    source_conn = db.query(Connection).get(source_conn_id)
+    if not source_conn or not user_can_access_connection(db, source_conn_id, current_user):
+        raise HTTPException(404, "Query not found")
+    if not (qlog.status == "ok" and qlog.raw_generated_sql):
+        raise HTTPException(400, "Only a successful query result can be saved to a dashboard.")
 
     tile = DashboardTile(
         dashboard_id=dash.id,
-        connection_id=tile_connection_id,
-        sql_text=tile_sql_text,
-        question=tile_question,
+        connection_id=source_conn_id,
+        sql_text=qlog.raw_generated_sql,
+        question=qlog.question,
         title=title,
-        columns_json=columns_json,
-        rows_json=rows_json,
-        visualization_json=visualization_json,
+        # Never persist the actual result — this is the whole point: a tile
+        # holds only what's needed to re-run the query, never its output.
+        columns_json="[]",
+        rows_json="[]",
+        visualization_json=None,
     )
     db.add(tile)
     db.commit()
@@ -2242,12 +2227,14 @@ def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user
     return {
         "id": tile.id,
         "title": tile.title,
+        # Echo back what the client already has (the result it just saw in
+        # chat) so the tile renders immediately — this is NOT persisted.
         "columns": payload.columns,
         "rows": payload.rows,
         "visualization": payload.visualization,
         "created_at": tile.created_at.isoformat(),
         "question": tile.question,
-        "refreshable": bool(tile.sql_text and tile.connection_id),
+        "refreshable": True,
     }
 
 
@@ -2270,7 +2257,10 @@ def delete_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User = 
 
 def _serialize_tile(tile: DashboardTile) -> dict:
     """Serialize a tile for a client response. NEVER includes sql_text (the raw,
-    un-redacted pre-filter SQL) — only the `refreshable` boolean derived from it."""
+    un-redacted pre-filter SQL) — only the `refreshable` boolean derived from it.
+    columns/rows are read from the stored JSON, which is always empty ("[]") for
+    any tile created after data-at-rest was removed — see DashboardTile
+    docstring — so a caller must (re)fetch live data via refresh to see rows."""
     return {
         "id": tile.id,
         "title": tile.title,
@@ -2283,20 +2273,38 @@ def _serialize_tile(tile: DashboardTile) -> dict:
     }
 
 
+def _ephemeral_tile_response(tile: DashboardTile, columns: list, rows: list, viz: dict | None) -> dict:
+    """Response shape for refresh/edit-question: the just-computed live result,
+    NEVER written back to the tile row — dashboards don't store result data at
+    rest, so every view/refresh re-executes the saved query fresh."""
+    return {
+        "id": tile.id,
+        "title": tile.title,
+        "columns": columns,
+        "rows": rows,
+        "visualization": viz,
+        "created_at": tile.created_at.isoformat(),
+        "question": tile.question,
+        "refreshable": bool(tile.sql_text and tile.connection_id),
+    }
+
+
 @app.post("/dashboards/{dashboard_id}/tiles/{tile_id}/refresh")
 def refresh_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """
-    Re-run a refreshable tile's saved RAW query FROM SCRATCH for the CURRENT user
-    and overwrite its snapshot. This does NOT replay the frozen result — it
-    re-generates nothing (no LLM), but re-runs the full authorize+execute security
-    gate (_authorize_filter_execute) on the stored RAW pre-filter SQL: SELECT-only
-    re-validated, blocked tables AND columns re-checked (a column blocked AFTER the
-    tile was saved is now enforced), capabilities re-checked, and the CURRENT
-    user's row-level ownership filters re-applied. No summarize_result, no repair.
+    Re-run a refreshable tile's saved RAW query FROM SCRATCH for the CURRENT
+    user and return the live result — NOTHING is written back to the tile.
+    Dashboards never store result data at rest (see DashboardTile docstring):
+    this re-runs the full authorize+execute security gate
+    (_authorize_filter_execute) on the stored RAW pre-filter SQL every time —
+    SELECT-only re-validated, blocked tables AND columns re-checked (a column
+    blocked AFTER the tile was saved is now enforced), capabilities re-checked,
+    and the CURRENT user's row-level ownership filters re-applied. No
+    summarize_result, no repair.
 
-    Any failure (validation/authorization/execution/risk, or the connection being
-    gone/moved/revoked) leaves the existing snapshot completely untouched — there
-    is no partial commit — and returns a clean 4xx.
+    Any failure (validation/authorization/execution/risk, or the connection
+    being gone/moved/revoked) leaves the tile completely untouched — there is
+    no write at all on this path — and returns a clean 4xx.
     """
     dash = _get_owned_dashboard(dashboard_id, current_user, db)
     tile = db.query(DashboardTile).filter(
@@ -2333,20 +2341,15 @@ def refresh_dashboard_tile(dashboard_id: int, tile_id: int, current_user: User =
             raise HTTPException(403, f"Access denied by the database: {e}")
         raise HTTPException(400, f"Query refresh failed: {e}")
 
-    # Success — overwrite the snapshot only now (single commit, no partial state).
+    # Success — return the live result directly. Nothing is written to the
+    # tile: dashboards never persist result data at rest. jsonable_encoder
+    # normalizes non-JSON-native DB types (Decimal, date/datetime, UUID —
+    # common on Postgres) the same way the chat response already does, so the
+    # response is consistent regardless of dialect.
     viz = plan_visualization(result["columns"], result["rows"])
-    # Rows come straight from the customer DB and can hold non-JSON-native types
-    # (Decimal, date/datetime, UUID) — especially on Postgres — which stdlib
-    # json.dumps can't serialize (it raised a 500 on refresh where the chat path
-    # never did, because chat's rows go through FastAPI's response encoder).
-    # jsonable_encoder normalizes them exactly like the chat response does
-    # (Decimal->number, date->isoformat), keeping refreshed snapshots consistent.
-    tile.columns_json = json.dumps(jsonable_encoder(result["columns"]))
-    tile.rows_json = json.dumps(jsonable_encoder(result["rows"]))
-    tile.visualization_json = json.dumps(viz) if viz is not None else None
-    db.commit()
-    db.refresh(tile)
-    return _serialize_tile(tile)
+    columns = jsonable_encoder(result["columns"])
+    rows = jsonable_encoder(result["rows"])
+    return _ephemeral_tile_response(tile, columns, rows, viz)
 
 
 @app.patch("/dashboards/{dashboard_id}/tiles/{tile_id}/question")
@@ -2355,8 +2358,9 @@ def update_dashboard_tile_question(dashboard_id: int, tile_id: int, payload: Til
     Change a refreshable tile's question: the LLM regenerates SQL for the new
     question, which is then run through the SAME authorize+execute gate as chat
     (_run_generation_and_execute -> _authorize_filter_execute) — no summarize. On
-    success the tile's question, RAW sql_text (pre-filter), and snapshot are all
-    updated in one commit. Any failure leaves the tile completely unchanged.
+    success the tile's question and RAW sql_text (pre-filter) are updated — the
+    result data itself is returned live and NEVER persisted (dashboards don't
+    store result data at rest). Any failure leaves the tile completely unchanged.
     """
     dash = _get_owned_dashboard(dashboard_id, current_user, db)
     tile = db.query(DashboardTile).filter(
@@ -2395,18 +2399,13 @@ def update_dashboard_tile_question(dashboard_id: int, tile_id: int, payload: Til
     viz = plan_visualization(result["columns"], result["rows"])
     tile.question = question
     tile.sql_text = raw_sql   # RAW pre-row-level-filter SQL, server-side only
-    # Rows come straight from the customer DB and can hold non-JSON-native types
-    # (Decimal, date/datetime, UUID) — especially on Postgres — which stdlib
-    # json.dumps can't serialize (it raised a 500 on refresh where the chat path
-    # never did, because chat's rows go through FastAPI's response encoder).
-    # jsonable_encoder normalizes them exactly like the chat response does
-    # (Decimal->number, date->isoformat), keeping refreshed snapshots consistent.
-    tile.columns_json = json.dumps(jsonable_encoder(result["columns"]))
-    tile.rows_json = json.dumps(jsonable_encoder(result["rows"]))
-    tile.visualization_json = json.dumps(viz) if viz is not None else None
     db.commit()
     db.refresh(tile)
-    return _serialize_tile(tile)
+    # The live result is returned but never persisted — same jsonable_encoder
+    # normalization as refresh, for the same non-JSON-native-DB-type reason.
+    columns = jsonable_encoder(result["columns"])
+    rows = jsonable_encoder(result["rows"])
+    return _ephemeral_tile_response(tile, columns, rows, viz)
 
 
 class CapabilityIn(BaseModel):

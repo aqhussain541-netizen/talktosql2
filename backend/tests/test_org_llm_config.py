@@ -192,6 +192,20 @@ def _fake_generate_once_factory(captured):
 
 
 def _run_query(client, token, conn_id):
+    # Test-isolation guard (same landmine test_tile_refresh.py/test_dashboards.py
+    # already guard against): test_metadata_store.py seeds SchemaCache for
+    # hardcoded connection_ids 101/102 without a real Connection, which can
+    # collide with whatever id this freshly-created connection is assigned in
+    # the full suite. Drop any such stale cache row so this connection fetches
+    # its own (widgets) schema, not another test's orphaned one.
+    from app.models import SessionLocal
+    from app import metadata_store
+    _db = SessionLocal()
+    try:
+        metadata_store.invalidate(_db, conn_id)
+    finally:
+        _db.close()
+
     session = client.post(f"/chat/sessions?connection_id={conn_id}", headers=_auth(token))
     session_id = session.json()["id"]
     return client.post("/chat/query", json={

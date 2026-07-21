@@ -1,24 +1,31 @@
 """
 Refreshable saved dashboard tiles.
 
-A refreshable tile stores (server-side only) the RAW pre-row-level-filter LLM SQL
-plus its connection, captured from a QueryLog the user owns. A refresh re-runs
-that RAW SQL through the FULL authorize+execute security gate FROM SCRATCH for the
-CURRENT user — re-validating SELECT-only, re-checking blocked tables AND columns
-(a column blocked AFTER the tile was saved is now enforced at SQL level), and
-re-applying the current user's row-level ownership filters — and overwrites the
-snapshot. No LLM SQL generation, no summary, no repair on refresh.
+Dashboards store NO result data at rest: a tile holds only its connection + the
+RAW pre-row-level-filter LLM SQL + the question (captured server-side, only for
+the OWNER's own QueryLog). columns_json/rows_json are always persisted empty
+("[]") and are NEVER written to by refresh or edit-question either — every view
+re-executes the query fresh and returns it directly in the response, never
+storing it. A refresh re-runs the RAW SQL through the FULL authorize+execute
+security gate FROM SCRATCH for the CURRENT user — re-validating SELECT-only,
+re-checking blocked tables AND columns (a column blocked AFTER the tile was
+saved is now enforced at SQL level), and re-applying the current user's
+row-level ownership filters.
 
 Critical invariants under test:
-- fresh rows replace the snapshot; generate_sql / summarize_result are NOT called
-- a newly-added blocked-COLUMN rule rejects the refresh (400) and PRESERVES the
-  old snapshot (the whole point of the new SQL-level column gate)
+- fresh rows are returned live; generate_sql / summarize_result are NOT called
+- the PERSISTED tile never gains rows, on success OR failure (no data-at-rest)
+- a newly-added blocked-COLUMN rule rejects the refresh (400) and executes
+  nothing (the whole point of the new SQL-level column gate)
 - a newly-added own_row rule scopes the refreshed rows to the current user
 - deleted connection / legacy NULL tile / tampered non-SELECT sql_text all fail
-  cleanly and leave the snapshot untouched
+  cleanly with nothing executed and nothing persisted
 - cross-user and cross-org refresh/edit -> 404 (IDOR posture)
-- edit-question regenerates SQL (LLM), never summarizes, updates raw sql + snapshot
-- add-tile captures the query server-side only for the OWNER's query_log
+- edit-question regenerates SQL (LLM), never summarizes, persists only the new
+  question + raw sql (never the result data)
+- add-tile REQUIRES an owned, successfully-executed query_log_id — there is no
+  more snapshot-only fallback, since a tile with no way to re-run would be
+  permanently blank
 """
 import json
 import sqlite3
@@ -141,14 +148,44 @@ def test_add_tile_with_someone_elses_query_log_is_404(client, tmp_path, monkeypa
     assert r.status_code == 404
 
 
-def test_add_tile_without_query_log_is_snapshot_only(client, tmp_path, monkeypatch):
+def test_add_tile_without_query_log_id_is_422(client, tmp_path, monkeypatch):
+    """query_log_id is now required — a tile with no way to ever re-run its
+    query would be permanently blank, since no result data is stored at rest."""
     _, token = _admin()
     dash_id = client.post("/dashboards", json={"name": "Board"}, headers=_auth(token)).json()["id"]
     r = client.post(f"/dashboards/{dash_id}/tiles", json={
         "title": "plain", "columns": ["a"], "rows": [[1]],
     }, headers=_auth(token))
-    assert r.status_code == 200
-    assert r.json()["refreshable"] is False
+    assert r.status_code == 422
+
+
+def test_add_tile_with_unsuccessful_query_log_is_400(client, tmp_path, monkeypatch):
+    """A query_log_id that didn't capture a successful, re-runnable SQL (e.g. a
+    clarification or an error) is rejected rather than silently accepted with
+    nothing to ever refresh."""
+    uid, token = _admin()
+    conn_id = client.post("/connections", json={
+        "name": "unsuccessful_log_conn", "db_type": "sqlite", "database": str(tmp_path / "u.db"),
+    }, headers=_auth(token)).json()["id"]
+    dash_id = client.post("/dashboards", json={"name": "Board"}, headers=_auth(token)).json()["id"]
+
+    from app.models import ChatSession, QueryLog
+    db = SessionLocal()
+    try:
+        sess = ChatSession(connection_id=conn_id, user_id=uid, title="t")
+        db.add(sess)
+        db.flush()
+        log = QueryLog(session_id=sess.id, user_id=uid, question="q", status="error")
+        db.add(log)
+        db.commit()
+        log_id = log.id
+    finally:
+        db.close()
+
+    r = client.post(f"/dashboards/{dash_id}/tiles", json={
+        "title": "plain", "columns": ["a"], "rows": [[1]], "query_log_id": log_id,
+    }, headers=_auth(token))
+    assert r.status_code == 400
 
 
 # ---------- refresh: fresh rows, no LLM ----------
@@ -157,8 +194,9 @@ def test_refresh_returns_fresh_rows_without_llm(client, tmp_path, monkeypatch):
     _, token = _admin()
     conn_id, dash_id, tile_id, _, _ = _setup_refreshable_tile(client, token, tmp_path, monkeypatch)
 
-    before = _tile(client, token, dash_id, tile_id)
-    assert len(before["rows"]) == 2
+    # No result data is ever persisted, on creation or otherwise.
+    stored = _tile(client, token, dash_id, tile_id)
+    assert stored["rows"] == []
 
     changed = {"columns": ["id", "name"], "rows": [[1, "foo"], [2, "bar"], [3, "baz"]],
                "row_count": 3, "truncated": False}
@@ -169,10 +207,13 @@ def test_refresh_returns_fresh_rows_without_llm(client, tmp_path, monkeypatch):
 
     r = client.post(f"/dashboards/{dash_id}/tiles/{tile_id}/refresh", headers=_auth(token))
     assert r.status_code == 200, r.text
+    # The fresh rows are returned live in the response...
     assert r.json()["rows"] == [[1, "foo"], [2, "bar"], [3, "baz"]]
 
+    # ...but NEVER written back to the tile — a reload still shows nothing
+    # stored, proving the whole point of removing data-at-rest.
     after = _tile(client, token, dash_id, tile_id)
-    assert len(after["rows"]) == 3
+    assert after["rows"] == []
 
 
 def test_refresh_serializes_postgres_native_types(client, tmp_path, monkeypatch):
@@ -201,9 +242,9 @@ def test_refresh_serializes_postgres_native_types(client, tmp_path, monkeypatch)
     assert row[0] == 123.45                 # Decimal -> number
     assert row[1] == "2024-01-02"            # date -> isoformat string
     assert row[2].startswith("2024-01-02")   # datetime -> isoformat string
-    # And the stored snapshot is valid JSON that round-trips.
+    # Nothing persisted — the stored tile still has no rows.
     after = _tile(client, token, dash_id, tile_id)
-    assert after["rows"][0][0] == 123.45
+    assert after["rows"] == []
 
 
 # ---------- refresh re-applies newly-added column block ----------
@@ -228,9 +269,9 @@ def test_refresh_enforces_newly_added_blocked_column(client, tmp_path, monkeypat
     r = client.post(f"/dashboards/{dash_id}/tiles/{tile_id}/refresh", headers=_auth(token))
     assert r.status_code == 400
 
-    # OLD snapshot preserved intact.
+    # Nothing was persisted (there's no snapshot to preserve or overwrite).
     after = _tile(client, token, dash_id, tile_id)
-    assert after["rows"] == [[1, "foo"], [2, "bar"]]
+    assert after["rows"] == []
 
 
 # ---------- refresh re-applies newly-added own_row rule ----------
@@ -285,19 +326,29 @@ def test_refresh_on_deleted_connection_is_404_snapshot_preserved(client, tmp_pat
     assert r.status_code == 404
 
     after = _tile(client, token, dash_id, tile_id)
-    assert after["rows"] == [[1, "foo"], [2, "bar"]]
+    assert after["rows"] == []
 
 
 def test_refresh_legacy_tile_without_sql_is_400(client, tmp_path, monkeypatch):
+    """query_log_id is required by the API now, so a non-refreshable tile
+    (connection_id/sql_text NULL) can only exist as a genuinely pre-existing
+    row from before the refresh feature — seed one directly, matching what
+    such a legacy row looks like."""
     _, token = _admin()
     dash_id = client.post("/dashboards", json={"name": "Board"}, headers=_auth(token)).json()["id"]
-    tile_id = client.post(f"/dashboards/{dash_id}/tiles", json={
-        "title": "legacy", "columns": ["a"], "rows": [[1]],
-    }, headers=_auth(token)).json()["id"]
+
+    db = SessionLocal()
+    try:
+        tile = DashboardTile(dashboard_id=dash_id, title="legacy", columns_json="[1]", rows_json="[[1]]")
+        db.add(tile)
+        db.commit()
+        tile_id = tile.id
+    finally:
+        db.close()
 
     r = client.post(f"/dashboards/{dash_id}/tiles/{tile_id}/refresh", headers=_auth(token))
     assert r.status_code == 400
-    # unchanged
+    # unchanged — this genuinely-legacy tile still has its original frozen data.
     after = _tile(client, token, dash_id, tile_id)
     assert after["rows"] == [[1]]
 
@@ -320,7 +371,7 @@ def test_refresh_rejects_tampered_non_select_sql(client, tmp_path, monkeypatch):
     assert r.status_code == 400
 
     after = _tile(client, token, dash_id, tile_id)
-    assert after["rows"] == [[1, "foo"], [2, "bar"]]
+    assert after["rows"] == []
 
 
 # ---------- isolation ----------
