@@ -243,14 +243,30 @@ def test_delete_nonexistent_organization_returns_404(client, super_admin_token):
     assert r.status_code == 404
 
 
-def test_super_admin_sees_connections_across_every_org(client, super_admin_token, org_admin_a, org_admin_b):
-    conn_a = _create_connection(client, org_admin_a["token"], "sees_a")
-    conn_b = _create_connection(client, org_admin_b["token"], "sees_b")
+def test_super_admin_gets_empty_list_by_default_not_every_connection(client, super_admin_token, org_admin_a, org_admin_b):
+    """
+    With many organizations/connections on the platform, an unconditional
+    cross-org query on every page load doesn't scale and returns an unusably
+    huge list for no benefit — so with no organization_id, super_admin now
+    gets an empty list rather than everything (an org-switcher UI picks a
+    specific org on demand instead — see the test below).
+    """
+    _create_connection(client, org_admin_a["token"], "sees_a")
+    _create_connection(client, org_admin_b["token"], "sees_b")
     r = client.get("/connections", headers=_auth(super_admin_token))
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_super_admin_can_load_one_organizations_connections_on_demand(client, super_admin_token, org_admin_a, org_admin_b):
+    conn_a = _create_connection(client, org_admin_a["token"], "sees_a2")
+    conn_b = _create_connection(client, org_admin_b["token"], "sees_b2")
+
+    r = client.get(f"/connections?organization_id={org_admin_a['org_id']}", headers=_auth(super_admin_token))
     assert r.status_code == 200
     ids = [c["id"] for c in r.json()]
     assert conn_a in ids
-    assert conn_b in ids
+    assert conn_b not in ids
 
 
 # ---------- super_admin must NOT be able to reach a customer's actual DATA ----------
