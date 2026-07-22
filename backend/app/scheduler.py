@@ -226,7 +226,7 @@ def _run_one_report(db: Session, report: ScheduledReport, now: datetime.datetime
             errors.append(f"email: {e}")
     if report.channel in ("whatsapp", "both"):
         try:
-            _deliver_whatsapp(report, columns, rows, summary_text)
+            _deliver_whatsapp(db, report, columns, rows, summary_text)
         except Exception as e:
             errors.append(f"whatsapp: {e}")
 
@@ -259,12 +259,22 @@ def _deliver_email(report: ScheduledReport, owner: User, columns, rows, summary_
     )
 
 
-def _deliver_whatsapp(report: ScheduledReport, columns, rows, summary_text) -> None:
+def _deliver_whatsapp(db: Session, report: ScheduledReport, columns, rows, summary_text) -> None:
     from app.whatsapp_sender import send_whatsapp
     from app.report_formatting import to_whatsapp_summary
 
     body = f"{report.title}\n" + to_whatsapp_summary(columns, rows, summary_text)
-    send_whatsapp(report.recipient_whatsapp, body)
+    # Send from THIS report's own organization's dedicated WhatsApp number when
+    # one is configured (same number _resolve_whatsapp_connection expects
+    # inbound replies on) rather than always the platform-wide default — see
+    # send_whatsapp's docstring for why that matters once per-org routing is
+    # in use (a reply to the wrong number gets fail-safe rejected, not
+    # misrouted, but it does silently never reach this org).
+    from_number = None
+    if report.organization_id:
+        org = db.query(Organization).get(report.organization_id)
+        from_number = org.whatsapp_number if org else None
+    send_whatsapp(report.recipient_whatsapp, body, from_number=from_number)
 
 
 def _finish(db: Session, report: ScheduledReport, now: datetime.datetime,
