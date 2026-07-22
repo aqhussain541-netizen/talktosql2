@@ -3551,6 +3551,7 @@ function DashboardDetail({ dashboardId, onBack, isMobile }) {
   async function removeTile(tileId) {
     try {
       await api.deleteTile(dashboardId, tileId);
+      tileDataCache.delete(tileId);
       await refresh();
     } catch (e) {
       setError(e.message);
@@ -3588,6 +3589,14 @@ function DashboardDetail({ dashboardId, onBack, isMobile }) {
   );
 }
 
+// In-memory only (module-level, not localStorage/backend) — survives a tile
+// card unmounting when you navigate away from Boards and back (the view
+// switch above unmounts DashboardsView entirely), so a tile you already
+// clicked Refresh on doesn't ask you to click it again just for having left
+// the page. Cleared only by an actual browser page reload, and explicitly on
+// tile removal below — never treated as authoritative data at rest.
+const tileDataCache = new Map();
+
 function DashboardTileCard({ dashboardId, tile, onRemove }) {
   // Dashboards store no result data at rest — the parent's tile object always
   // has empty columns/rows for a refreshable tile. This component fetches its
@@ -3597,9 +3606,10 @@ function DashboardTileCard({ dashboardId, tile, onRemove }) {
   // and holds it locally, applying the API response DIRECTLY rather than
   // triggering a parent board reload — a reload would just show the
   // (always-empty) stored snapshot again and wipe out the data just fetched.
-  const [data, setData] = useState({ columns: tile.columns, rows: tile.rows, visualization: tile.visualization, question: tile.question });
+  const cached = tileDataCache.get(tile.id);
+  const [data, setData] = useState(cached || { columns: tile.columns, rows: tile.rows, visualization: tile.visualization, question: tile.question });
   const [busy, setBusy] = useState(false);
-  const [loadedOnce, setLoadedOnce] = useState(false);
+  const [loadedOnce, setLoadedOnce] = useState(!!cached);
   const [tileError, setTileError] = useState("");
   const [editing, setEditing] = useState(false);
   const [questionDraft, setQuestionDraft] = useState(tile.question || "");
@@ -3609,7 +3619,9 @@ function DashboardTileCard({ dashboardId, tile, onRemove }) {
     setTileError("");
     try {
       const fresh = await api.refreshTile(dashboardId, tile.id);
-      setData({ columns: fresh.columns, rows: fresh.rows, visualization: fresh.visualization, question: fresh.question });
+      const next = { columns: fresh.columns, rows: fresh.rows, visualization: fresh.visualization, question: fresh.question };
+      setData(next);
+      tileDataCache.set(tile.id, next);
     } catch (e) {
       // Nothing is persisted, so there's no stale snapshot to fall back to —
       // just surface the error; whatever was last successfully loaded stays shown.
@@ -3629,12 +3641,15 @@ function DashboardTileCard({ dashboardId, tile, onRemove }) {
     setTileError("");
     try {
       const fresh = await api.updateTileQuestion(dashboardId, tile.id, questionDraft.trim());
-      setData({ columns: fresh.columns, rows: fresh.rows, visualization: fresh.visualization, question: fresh.question });
+      const next = { columns: fresh.columns, rows: fresh.rows, visualization: fresh.visualization, question: fresh.question };
+      setData(next);
+      tileDataCache.set(tile.id, next);
       setEditing(false);
     } catch (e) {
       setTileError(e.message);
     } finally {
       setBusy(false);
+      setLoadedOnce(true);
     }
   }
 
