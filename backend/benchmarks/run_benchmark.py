@@ -10,8 +10,9 @@ numbers.
 WHAT THIS DOES NOT DO
 ----------------------
 - Does not modify anything under app/. It imports generate_sql,
-  validate_select_only, and execute_query from the real application code
-  and calls them exactly as chat_query does, but never edits them.
+  validate_select_only, enforce_null_safe_ranking, and execute_query from
+  the real application code and calls them exactly as
+  app/main.py::_validate_and_authorize does, but never edits them.
 - Does not touch any customer database. Every question runs against either
   the synthetic fixture database in fixture_schema.py (rebuilt fresh every
   invocation) or, for an external-dataset question (--source spider/bird/
@@ -23,7 +24,7 @@ WHAT THIS DOES NOT DO
 
 EXTERNAL DATASETS (--source)
 -----------------------------
-By default this runs the synthetic dataset only (dataset.py, 211
+By default this runs the synthetic dataset only (dataset.py, 213
 questions), exactly as before external-dataset support existed. Pass
 --source to run some mix of the external adapters instead or as well:
     --source synthetic              (default)
@@ -35,6 +36,22 @@ real data vs. a labeled synthetic sample per dataset, and why (Spider/BIRD
 don't have real row data reachable in every environment -- their entries
 run with has_execution_data=False, so result_correctness is left None for
 them rather than comparing two queries against empty tables).
+
+NULL-SAFE RANKING (Layer 2 of a defense-in-depth fix)
+-------------------------------------------------------
+Every generated query that passes validate_select_only is also run through
+app/sql_validator.py::enforce_null_safe_ranking before execution -- the
+same deterministic check app/main.py applies in production, which catches
+a ranking query (ORDER BY .../LIMIT/TOP/FETCH FIRST, or a RANK/DENSE_RANK/
+ROW_NUMBER window isolated to one row) that orders by a column the real
+schema says can be NULL, with no existing NULL exclusion. This means a REAL
+model run through this harness gets the exact same protection production
+does: a naive/regressed generation that reverts to an unguarded ranking
+pattern is silently corrected (`result["executed_sql"]` differs from
+`result["generated_sql"]` when this happens) rather than scored as if the
+raw generation had run unmodified. dataset.py's RANK-16/RANK-17/RANK-06/
+WIN-03 entries specifically seed a NULL in employees.salary to exercise
+this -- see benchmarks/fixture_schema.py and the audit this fix came from.
 
 HOW CORRECTNESS IS MEASURED
 ----------------------------
@@ -88,8 +105,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sqlalchemy import create_engine
 
 from app.sql_generator import generate_sql, LLMGenerationError
-from app.sql_validator import validate_select_only, SQLValidationError
+from app.sql_validator import validate_select_only, enforce_null_safe_ranking, SQLValidationError
 from app.query_executor import execute_query, QueryExecutionError
+from app.schema_fetcher import fetch_schema
 
 from benchmarks.fixture_schema import build_fixture, SCHEMA_TEXT
 from benchmarks.comparator import results_match
@@ -120,11 +138,11 @@ def _make_mock_generate_sql(entries):
     return _mock_generate_sql
 
 
-def run_one(entry, engine, schema_text, generate_fn, provider, model):
+def run_one(entry, engine, full_schema, schema_text, generate_fn, provider, model):
     result = {
         "id": entry["id"], "category": entry["category"], "question": entry["question"],
         "source": entry.get("source", "synthetic"), "has_execution_data": entry.get("has_execution_data", True),
-        "expected_sql": entry["expected_sql"], "generated_sql": None,
+        "expected_sql": entry["expected_sql"], "generated_sql": None, "executed_sql": None,
         "sql_validity": None, "execution_success": None, "result_correctness": None,
         "clarification_expected": entry["expects_clarification"], "clarification_actual": None,
         "clarification_correct": None, "input_tokens": None, "output_tokens": None,
@@ -172,8 +190,27 @@ def run_one(entry, engine, schema_text, generate_fn, provider, model):
         result["error"] = f"Blocked by validator: {e}"
         return result
 
+    # NULL-safe ranking (Layer 2 of the defense-in-depth fix for the
+    # reported production bug -- see app/sql_validator.py). Applied here,
+    # not just in the real app, so a REAL model run through this harness
+    # actually exercises the same protection production gets: a naive
+    # unguarded ranking query is silently corrected before execution (the
+    # rewrite path) exactly as app/main.py's _validate_and_authorize does,
+    # or -- for a shape too complex to safely auto-correct (see that
+    # function's docstring) -- scored as a miss here, the harness's
+    # equivalent of "this would have gone to SQL Repair in production".
     try:
-        generated_result = execute_query(engine, generated_sql)
+        executed_sql = enforce_null_safe_ranking(generated_sql, full_schema)
+    except SQLValidationError as e:
+        result["sql_validity"] = False
+        result["execution_success"] = False
+        result["result_correctness"] = False
+        result["error"] = f"Blocked by NULL-safe-ranking validator: {e}"
+        return result
+    result["executed_sql"] = executed_sql
+
+    try:
+        generated_result = execute_query(engine, executed_sql)
         result["execution_success"] = True
     except QueryExecutionError as e:
         result["execution_success"] = False
@@ -227,8 +264,12 @@ def run_benchmark(limit=None, category=None, provider=None, model=None, mock=Fal
     # once for this run; external entries each carry their own db_path
     # (already-built by their adapter's load()), cached here by path so
     # entries sharing a database don't rebuild/reopen it per question.
+    # full_schema (per engine) feeds enforce_null_safe_ranking (Layer 2) --
+    # introspected once per engine via the exact same dialect-agnostic
+    # fetch_schema() the real app uses, then cached alongside its engine.
     synthetic_engine = None
     engine_cache = {}
+    schema_cache = {}
 
     def resolve_engine(entry):
         nonlocal synthetic_engine
@@ -243,13 +284,20 @@ def run_benchmark(limit=None, category=None, provider=None, model=None, mock=Fal
             engine_cache[key] = create_engine(f"sqlite:///{key}")
         return engine_cache[key]
 
+    def resolve_schema(engine):
+        key = id(engine)
+        if key not in schema_cache:
+            schema_cache[key] = fetch_schema(engine)
+        return schema_cache[key]
+
     results = []
     for i, entry in enumerate(entries):
         if i > 0 and delay:
             time.sleep(delay)
         engine = resolve_engine(entry)
+        full_schema = resolve_schema(engine)
         schema_text = entry.get("schema_text") or SCHEMA_TEXT
-        r = run_one(entry, engine, schema_text, generate_fn, provider, model)
+        r = run_one(entry, engine, full_schema, schema_text, generate_fn, provider, model)
         results.append(r)
         if r["clarification_expected"]:
             status = "OK" if r["clarification_correct"] else "MISS"
@@ -287,7 +335,7 @@ def main():
     parser.add_argument("--source", nargs="+", default=None,
                          choices=["synthetic", "spider", "bird", "wikisql", "public", "all"],
                          help="Which dataset(s) to run (default: synthetic only, i.e. this suite's "
-                              "original 211-question dataset). 'public' = spider+bird+wikisql. "
+                              "original, now 213-question, dataset). 'public' = spider+bird+wikisql. "
                               "'all' = synthetic+public. Pass multiple names to mix specific ones, "
                               "e.g. --source synthetic wikisql.")
     args = parser.parse_args()

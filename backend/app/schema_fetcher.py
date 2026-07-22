@@ -5,21 +5,30 @@ from sqlalchemy.engine import Engine
 def fetch_schema(engine: Engine) -> dict:
     """
     Introspects the client DB structure only — table names, column names, types,
-    and foreign keys. Never touches actual row data.
+    nullability, and foreign keys. Never touches actual row data.
     Returns a dict shaped like:
     {
         "employees": {
-            "columns": [{"name": "id", "type": "INTEGER"}, ...],
+            "columns": [{"name": "id", "type": "INTEGER", "nullable": False}, ...],
             "foreign_keys": [{"column": "dept_id", "references": "departments.id"}]
         },
         ...
     }
+
+    "nullable" comes straight from SQLAlchemy's Inspector, which already
+    normalizes this across every dialect this app supports (Postgres/MySQL/
+    SQLite/MSSQL/Snowflake/BigQuery) — no per-database branching needed here.
+    Defaults to True (assume nullable) on the rare column where the dialect
+    driver doesn't report it, since app/sql_validator.py's null-safe-ranking
+    check treats "nullable" as the reason to guard a ranking query, and
+    silently skipping that guard on an unknown case would be the unsafe
+    direction to default toward.
     """
     inspector = inspect(engine)
     schema = {}
     for table_name in inspector.get_table_names():
         columns = [
-            {"name": col["name"], "type": str(col["type"])}
+            {"name": col["name"], "type": str(col["type"]), "nullable": col.get("nullable", True)}
             for col in inspector.get_columns(table_name)
         ]
         fks = []

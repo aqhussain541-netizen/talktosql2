@@ -258,3 +258,41 @@ def test_generate_sql_wires_few_shot_examples_into_the_actual_llm_call(monkeypat
 
     system_message = next(m["content"] for m in captured["messages"] if m["role"] == "system")
     assert "highest salary employee" in system_message
+
+
+# --------------------------------------------------------------------------
+# NULL-safe ranking rule (Layer 1 of the defense-in-depth fix for the
+# reported production bug: "Who has the highest salary?" returning a
+# NULL-salary row). Layer 2 (the deterministic validator backstop) is
+# tested in tests/test_sql_validator.py::enforce_null_safe_ranking.
+# --------------------------------------------------------------------------
+
+def test_prompt_instructs_null_safe_ranking():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "NULL-safe ranking" in prompt
+    assert "IS NOT NULL" in prompt.split("NULL-safe ranking")[1][:600]
+
+
+def test_prompt_mentions_every_requested_ranking_construct():
+    # The audit's scope: MAX/MIN, ORDER BY, LIMIT, TOP, FETCH FIRST,
+    # ROW_NUMBER, RANK, DENSE_RANK -- the rule must actually name the
+    # constructs it applies to, not just ORDER BY/LIMIT.
+    rule_text = sql_generator_module.DEFAULT_SYSTEM_PROMPT.split("NULL-safe ranking")[1][:600]
+    for construct in ("ORDER BY", "TOP", "FETCH FIRST", "ROW_NUMBER", "RANK", "DENSE_RANK"):
+        assert construct in rule_text, f"NULL-safe ranking rule doesn't mention {construct}"
+
+
+def test_prompt_example_is_corrected_to_the_null_safe_form():
+    # Regression pin for the exact reported bug: the worked example that
+    # used to teach the vulnerable pattern verbatim must now show the guard.
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "WHERE salary IS NOT NULL ORDER BY salary DESC LIMIT 1" in prompt
+    # The old, unguarded form must no longer appear anywhere as "the" answer.
+    assert '"sql": "SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1"' not in prompt
+
+
+def test_generate_sql_passes_through_null_safe_ranking_query(monkeypatch):
+    fake_sql = "SELECT name, salary FROM employees WHERE salary IS NOT NULL ORDER BY salary DESC LIMIT 1"
+    monkeypatch.setattr(sql_generator_module, "generate_completion", _fake_response(fake_sql))
+    result = generate_sql("who has the highest salary", "TABLE employees (id, name, salary)")
+    assert result["sql"] == fake_sql

@@ -19,7 +19,7 @@ LLM/network dependency, which is a normal part of the `tests/` suite).
 | File | Purpose |
 |---|---|
 | `fixture_schema.py` | Builds a small, realistic, fully-deterministic SQLite database (8 tables: departments, employees, customers, categories, products, orders, order_items, reviews) with real NULLs, real dates, real multi-table relationships — everything the dataset needs to have a genuine right answer. |
-| `dataset.py` | 211 synthetic questions across all 14 required categories. Every `expected_sql` is checked to actually execute against the fixture via `verify_dataset()` — run `python3 -m benchmarks.dataset` any time to re-check this. |
+| `dataset.py` | 213 synthetic questions across all 14 required categories. Every `expected_sql` is checked to actually execute against the fixture via `verify_dataset()` — run `python3 -m benchmarks.dataset` any time to re-check this. |
 | `external/` | Adapters that convert three public text-to-SQL benchmark datasets (Spider, BIRD, WikiSQL) into this suite's own entry format — see "External public benchmarks" below. |
 | `loader.py` | Combines `dataset.py`'s synthetic entries with whichever `external/` adapters are requested into one list, behind `load_entries(sources)` — this is what `run_benchmark.py`'s `--source` flag drives. |
 | `comparator.py` | Execution-based correctness — compares what two queries **return**, not their SQL text (the same principle Spider/BIRD-style text-to-SQL benchmarks use). Column order and row order are both treated as insignificant unless the question is a ranking question, where row order **is** the answer. |

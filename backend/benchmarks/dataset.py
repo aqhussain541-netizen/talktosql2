@@ -263,7 +263,12 @@ DATASET += [
     _q("RANK-05", "ranking", "Which product has the highest average rating?",
        "SELECT p.name, AVG(r.rating) AS avg_rating FROM products p JOIN reviews r ON r.product_id = p.id GROUP BY p.id ORDER BY avg_rating DESC LIMIT 1", order_matters=True),
     _q("RANK-06", "ranking", "Who is the lowest paid employee?",
-       "SELECT name, salary FROM employees ORDER BY salary ASC LIMIT 1", order_matters=True),
+       # Guarded against employees.salary's NULL row (Zoya, salary not yet
+       # recorded) -- an unguarded ASC ranking query would otherwise return
+       # her NULL as "the lowest salary", the exact bug class this dataset
+       # exists to catch (see RANK-16/RANK-17 below and the NULL-ranking
+       # regression tests in tests/test_sql_validator.py).
+       "SELECT name, salary FROM employees WHERE salary IS NOT NULL ORDER BY salary ASC LIMIT 1", order_matters=True),
     _q("RANK-07", "ranking", "What are the top 3 departments by budget?",
        "SELECT name, budget FROM departments ORDER BY budget DESC LIMIT 3", order_matters=True),
     _q("RANK-08", "ranking", "Which sales rep has generated the most total revenue from completed orders?",
@@ -282,6 +287,22 @@ DATASET += [
        "SELECT p.name, AVG(r.rating) AS avg_rating FROM products p JOIN reviews r ON r.product_id = p.id GROUP BY p.id ORDER BY avg_rating ASC LIMIT 3", order_matters=True),
     _q("RANK-15", "ranking", "Which customer has written the most reviews?",
        "SELECT c.name, COUNT(*) AS cnt FROM customers c JOIN reviews r ON r.customer_id = c.id GROUP BY c.id ORDER BY cnt DESC LIMIT 1", order_matters=True),
+
+    # -- NULL-ranking regression cases -----------------------------------
+    # Direct pins for the reported production bug ("Who has the highest
+    # salary?" returning a NULL-salary row instead of a real one). Both use
+    # the exact literal question phrasing from the report. employees.salary
+    # is NULL for one row (Zoya, see fixture_schema.py) specifically so
+    # these have a real, meaningful gold answer rather than an empty/trivial
+    # one -- if app/sql_validator.py::enforce_null_safe_ranking (or the
+    # DEFAULT_SYSTEM_PROMPT rule backing it) ever regresses, a model that
+    # reverts to the naive unguarded pattern will get corrected before
+    # execution and this should keep scoring correct; if the fix itself
+    # regresses, these are the first entries that will start failing.
+    _q("RANK-16", "ranking", "Who has the highest salary?",
+       "SELECT name, salary FROM employees WHERE salary IS NOT NULL ORDER BY salary DESC LIMIT 1", order_matters=True),
+    _q("RANK-17", "ranking", "Who has the lowest salary?",
+       "SELECT name, salary FROM employees WHERE salary IS NOT NULL ORDER BY salary ASC LIMIT 1", order_matters=True),
 ]
 
 # ------------------------------------------------------------------- GROUP BY
@@ -353,7 +374,13 @@ DATASET += [
     _q("WIN-02", "window_function", "Show the running total of order revenue ordered by order date.",
        "SELECT o.order_date, oi.quantity * oi.unit_price AS line_total, SUM(oi.quantity * oi.unit_price) OVER (ORDER BY o.order_date, o.id) AS running_total FROM orders o JOIN order_items oi ON oi.order_id = o.id ORDER BY o.order_date, o.id"),
     _q("WIN-03", "window_function", "For each department, show the employee with the highest salary using a ranking window function.",
-       "SELECT name, department_id, salary FROM (SELECT name, department_id, salary, RANK() OVER (PARTITION BY department_id ORDER BY salary DESC) AS rnk FROM employees) WHERE rnk = 1"),
+       # Guarded (WHERE salary IS NOT NULL before ranking): this isolates one
+       # row per department via `WHERE rnk = 1`, the window-function form of
+       # the same NULL-ranking bug ORDER BY ... LIMIT 1 has -- Marketing's
+       # partition includes Zoya (NULL salary, see fixture_schema.py), and
+       # an unguarded version would be one accidental sort-order default
+       # away from surfacing her instead of Neha as "the top earner" there.
+       "SELECT name, department_id, salary FROM (SELECT name, department_id, salary, RANK() OVER (PARTITION BY department_id ORDER BY salary DESC) AS rnk FROM employees WHERE salary IS NOT NULL) WHERE rnk = 1"),
     _q("WIN-04", "window_function", "Show each product's price rank within its own category.",
        "SELECT name, category_id, price, RANK() OVER (PARTITION BY category_id ORDER BY price DESC) AS rnk FROM products"),
     _q("WIN-05", "window_function", "For each customer, number their orders in chronological order.",

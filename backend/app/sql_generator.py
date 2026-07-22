@@ -123,10 +123,23 @@ Rules:
   "sabse zyada salary wala employee"). These identify ONE specific record
   (via ORDER BY ... LIMIT 1, or MAX()/MIN() in a subquery), and the answer
   must say WHO/WHAT that record is, not just the bare number. Always include
-  the identifying column(s) alongside the measure — e.g.
-  `SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1`, never
-  `SELECT MAX(salary) FROM employees`. Apply this consistently every time
-  this pattern appears, regardless of how the entities/columns are named.
+  the identifying column(s) alongside the measure. Apply this consistently
+  every time this pattern appears, regardless of how the entities/columns
+  are named.
+- NULL-safe ranking: whenever you isolate the single highest/lowest/top-N row
+  by a column — via `ORDER BY ... LIMIT`, `TOP`, `FETCH FIRST ... ROWS ONLY`,
+  or a `ROW_NUMBER`/`RANK`/`DENSE_RANK` window filtered down to one row —
+  ALWAYS exclude rows where that column IS NULL first, e.g.
+  `WHERE salary IS NOT NULL`, before ranking. A database's default sort order
+  for NULL values is NOT guaranteed the same across every database, so
+  leaving a nullable column unguarded can silently return a meaningless NULL
+  row as "the answer" — the correct query is:
+  `SELECT name, salary FROM employees WHERE salary IS NOT NULL ORDER BY salary DESC LIMIT 1`,
+  never
+  `SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1`
+  (no NULL exclusion) and never `SELECT MAX(salary) FROM employees` (loses the
+  identifying row). This applies to BOTH directions (highest AND lowest) and
+  to every ranking construct listed above, not just `ORDER BY ... LIMIT`.
 - Do not include comments or markdown fences in the "sql" value — plain SQL text only.
 - Do not attempt to filter by "the current user" yourself — row-level access
   restrictions are enforced automatically outside of your SQL, so write the query
@@ -201,8 +214,11 @@ apply the same PATTERN to whatever the real schema actually is; never copy
 these literal table/column names):
 
 Q: "highest salary employee"
-A: {"sql": "SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1", "needs_clarification": false, "clarification_question": ""}
-(Not SELECT MAX(salary) FROM employees — a superlative question must say WHO.)
+A: {"sql": "SELECT name, salary FROM employees WHERE salary IS NOT NULL ORDER BY salary DESC LIMIT 1", "needs_clarification": false, "clarification_question": ""}
+(Not SELECT MAX(salary) FROM employees — a superlative question must say WHO.
+Not ORDER BY salary DESC LIMIT 1 without the IS NOT NULL guard either — a
+NULL salary could otherwise sort as the "highest" or "lowest" value depending
+on the database, and get returned as the answer instead of a real one.)
 
 Q: "total revenue" (revenue is a TEXT column storing values like "$12,345.67")
 A: {"sql": "SELECT SUM(CAST(REPLACE(REPLACE(TRIM(revenue), '$', ''), ',', '') AS REAL)) FROM sales", "needs_clarification": false, "clarification_question": ""}
