@@ -64,7 +64,14 @@ export const api = {
   exchangeSsoCode: (code) => request("/auth/sso/exchange", { method: "POST", body: JSON.stringify({ code }) }),
 
   // Connections
-  listConnections: () => request("/connections"),
+  // organizationId is only meaningful for a super_admin caller (org-switcher —
+  // see AdminView's connections org-picker): with none, super_admin gets an
+  // empty list rather than an unbounded cross-org load; org_admin/member are
+  // always scoped to their own org regardless of this param.
+  listConnections: (organizationId) => {
+    const qs = organizationId != null ? `?organization_id=${organizationId}` : "";
+    return request(`/connections${qs}`);
+  },
   createConnection: (data) =>
     request("/connections", { method: "POST", body: JSON.stringify(data) }),
   testConnection: (id) => request(`/connections/${id}/test`, { method: "POST" }),

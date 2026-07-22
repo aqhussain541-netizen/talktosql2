@@ -2836,6 +2836,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
   const [users, setUsers] = useState([]);
   const [auditLog, setAuditLog] = useState([]);
   const [auditOrgFilter, setAuditOrgFilter] = useState("");
+  const [connOrgFilter, setConnOrgFilter] = useState("");
   const [captureAll, setCaptureAll] = useState(false);
   const [expandedAudit, setExpandedAudit] = useState({});
   const [llmCallsById, setLlmCallsById] = useState({});
@@ -2853,7 +2854,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
       await api.deleteConnection(deleteConnTarget.id);
       setDeleteConnTarget(null);
       setDeleteConnInput("");
-      await refreshConnections();
+      await loadConnections();
     } catch (e) {
       setDeleteConnError(e.message);
     } finally {
@@ -2936,15 +2937,20 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auditOrgFilter]);
 
+  // Re-loads with whatever organization is currently picked in the org-switcher
+  // below — only meaningful for super_admin (see refreshConnections/api.listConnections);
+  // for org_admin/member this is just a plain reload of their own org.
+  const loadConnections = () => refreshConnections(connOrgFilter ? Number(connOrgFilter) : undefined);
+
   const testConn = async (id) => {
     const res = await api.testConnection(id);
     setTestResults({ ...testResults, [id]: res });
-    refreshConnections();
+    loadConnections();
   };
 
   const togglePrivacy = async (c) => {
     await api.updateConnectionPrivacySettings(c.id, !c.send_result_rows_to_llm);
-    refreshConnections();
+    loadConnections();
   };
 
   return (
@@ -2973,14 +2979,41 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
         </SectionCard>
 
         <SectionCard title="Connections" icon={<Database size={14} color={palette.amber} />} action={<PillButton tone="amber" onClick={() => setShowAddConn(!showAddConn)}><span data-testid="toggle-add-connection"><Plus size={12} /> Add connection</span></PillButton>}>
-          {showAddConn && <AddConnectionForm onSaved={() => { setShowAddConn(false); refreshConnections(); }} onCancel={() => setShowAddConn(false)} />}
-          {connections.length === 0 && <div style={{ fontSize: 12, color: palette.textSecondary }}>No connections yet — add one above.</div>}
+          {isSuperAdminUser(currentUser) && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+              <select
+                data-testid="connections-org-filter"
+                value={connOrgFilter}
+                onChange={(e) => setConnOrgFilter(e.target.value)}
+                style={{ fontSize: 11, padding: "4px 8px", background: palette.inputBg, color: palette.textPrimary, border: `1px solid ${palette.border}`, borderRadius: 6 }}
+              >
+                <option value="">Pick an organization…</option>
+                {organizations.map((o) => (
+                  <option key={o.id} value={o.id}>{o.name}</option>
+                ))}
+              </select>
+              <PillButton tone="amber" onClick={loadConnections} disabled={!connOrgFilter}>
+                <span data-testid="load-org-connections">Load connections</span>
+              </PillButton>
+              <span style={{ fontSize: 10.5, color: palette.textSecondary }}>
+                Nothing loads across every organization at once — pick one to view its connections.
+              </span>
+            </div>
+          )}
+          {showAddConn && <AddConnectionForm onSaved={() => { setShowAddConn(false); loadConnections(); }} onCancel={() => setShowAddConn(false)} />}
+          {connections.length === 0 && (
+            <div style={{ fontSize: 12, color: palette.textSecondary }}>
+              {isSuperAdminUser(currentUser)
+                ? "No connections loaded — pick an organization above and click \"Load connections\"."
+                : "No connections yet — add one above."}
+            </div>
+          )}
           {connections.map((c) => (
             editingConnId === c.id ? (
               <AddConnectionForm
                 key={c.id}
                 editingConnection={c}
-                onSaved={() => { setEditingConnId(null); refreshConnections(); }}
+                onSaved={() => { setEditingConnId(null); loadConnections(); }}
                 onCancel={() => setEditingConnId(null)}
               />
             ) : (
@@ -3856,9 +3889,9 @@ export default function App() {
     api.getAuthConfig().then((c) => setVoiceEnabled(!!c.voice_input_enabled)).catch(() => {});
   }, [user]);
 
-  const refreshConnections = async () => {
+  const refreshConnections = async (organizationId) => {
     try {
-      const list = await api.listConnections();
+      const list = await api.listConnections(organizationId);
       setConnections(list);
       if (!activeConnectionId && list.length > 0) setActiveConnectionId(list[0].id);
       setLoadError(null);
