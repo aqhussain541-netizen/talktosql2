@@ -4,10 +4,20 @@ from sqlparse.sql import Statement
 
 BLOCKED_KEYWORDS = {
     "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE",
-    "CREATE", "GRANT", "REVOKE", "EXEC", "EXECUTE", "MERGE", "REPLACE",
+    "CREATE", "GRANT", "REVOKE", "EXEC", "EXECUTE", "MERGE",
+    # Deliberately NOT here: "REPLACE" — SQLite/MySQL's write statement is
+    # always "REPLACE INTO ...", which the "INTO" entry below already blocks
+    # on its own. REPLACE is also a completely safe, ordinary read-only
+    # string function (REPLACE(col, '$', '')) with no write form of its own
+    # in Postgres/MSSQL/Snowflake/BigQuery — blocking the bare keyword only
+    # produced false positives on legitimate SELECTs that clean up messy
+    # text/currency-formatted values, with zero actual security benefit since
+    # "INTO" already covers the one write statement this could have caught.
+    #
     # Read-that-writes / statement forms that a bare "must start with SELECT"
     # check doesn't stop on its own:
     "INTO",        # SELECT ... INTO <newtable> / INTO OUTFILE / INTO DUMPFILE = a write
+                   # (also covers "REPLACE INTO ..." / "INSERT INTO ..." forms)
     "COPY",        # Postgres COPY ... TO/FROM (incl. COPY ... TO PROGRAM = RCE)
     "CALL", "DO", "VACUUM", "ANALYZE", "SET", "RESET", "LOCK",
     "WAITFOR",     # MSSQL time-delay DoS

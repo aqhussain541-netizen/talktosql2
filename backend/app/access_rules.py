@@ -211,7 +211,15 @@ def apply_row_level_filters(sql: str, rules: list[AccessRule], db: Session,
     if _is_scalar_aggregate(sql):
         for table_name, match_column, match_value in mappings:
             escaped_value = _escape_sql_literal(match_value)
-            condition = f"LOWER({table_name}.{match_column}) = LOWER('{escaped_value}')"
+            # TRIM alongside LOWER: an identity match_value or a stored column
+            # value can carry stray leading/trailing whitespace (a common
+            # real-world data-entry artifact — see e.g. schema_fetcher/
+            # relationship_analyzer's own case/whitespace handling for the same
+            # class of issue). Without it, a legitimate user can be silently
+            # denied their own rows just because the DB has "user@x.com " with
+            # a trailing space stored somewhere. Fails safe either way (denies
+            # rather than leaks), but this makes the common case actually work.
+            condition = f"LOWER(TRIM({table_name}.{match_column})) = LOWER(TRIM('{escaped_value}'))"
             sql = _inject_where(sql, condition)
         return sql
 
@@ -220,7 +228,7 @@ def apply_row_level_filters(sql: str, rules: list[AccessRule], db: Session,
         filter_alias = f"__row_filter_{idx}"
         sql, effective_column = _ensure_column_in_select(sql, table_name, match_column, filter_alias)
         escaped_value = _escape_sql_literal(match_value)
-        filters.append(f"LOWER({effective_column}) = LOWER('{escaped_value}')")
+        filters.append(f"LOWER(TRIM({effective_column})) = LOWER(TRIM('{escaped_value}'))")
 
     where_clause = " AND ".join(filters)
     wrapped = f"SELECT * FROM ({sql.rstrip(';')}) AS restricted_result WHERE {where_clause}"

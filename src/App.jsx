@@ -899,7 +899,7 @@ function SectionCard({ title, icon, children, action }) {
   );
 }
 
-function PillButton({ children, onClick, tone = "default", disabled }) {
+function PillButton({ children, onClick, tone = "default", disabled, ...rest }) {
   const tones = {
     default: { border: palette.border, color: palette.textSecondary },
     amber: { border: `${palette.amber}66`, color: palette.amber },
@@ -908,7 +908,7 @@ function PillButton({ children, onClick, tone = "default", disabled }) {
   };
   const t = tones[tone];
   return (
-    <button onClick={onClick} disabled={disabled} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: t.color, background: "transparent", border: `1px solid ${t.border}`, borderRadius: 6, padding: "5px 10px", cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1 }}>
+    <button onClick={onClick} disabled={disabled} {...rest} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: t.color, background: "transparent", border: `1px solid ${t.border}`, borderRadius: 6, padding: "5px 10px", cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1 }}>
       {children}
     </button>
   );
@@ -2840,6 +2840,26 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
   const [expandedAudit, setExpandedAudit] = useState({});
   const [llmCallsById, setLlmCallsById] = useState({});
   const [testResults, setTestResults] = useState({});
+  const [deleteConnTarget, setDeleteConnTarget] = useState(null);
+  const [deleteConnInput, setDeleteConnInput] = useState("");
+  const [deleteConnError, setDeleteConnError] = useState("");
+  const [deleteConnBusy, setDeleteConnBusy] = useState(false);
+
+  async function confirmDeleteConnection() {
+    if (!deleteConnTarget || deleteConnInput !== deleteConnTarget.name) return;
+    setDeleteConnBusy(true);
+    setDeleteConnError("");
+    try {
+      await api.deleteConnection(deleteConnTarget.id);
+      setDeleteConnTarget(null);
+      setDeleteConnInput("");
+      await refreshConnections();
+    } catch (e) {
+      setDeleteConnError(e.message);
+    } finally {
+      setDeleteConnBusy(false);
+    }
+  }
 
   const loadRules = async () => {
     if (!activeConnectionId) return setRules([]);
@@ -2984,7 +3004,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                 </PillButton>
                 <PillButton onClick={() => testConn(c.id)}>Test</PillButton>
                 <PillButton onClick={() => { setShowAddConn(false); setEditingConnId(c.id); }}><Pencil size={11} /></PillButton>
-                <PillButton tone="danger" onClick={async () => { await api.deleteConnection(c.id); refreshConnections(); }}><Trash2 size={11} /></PillButton>
+                <PillButton data-testid="delete-connection-button" tone="danger" onClick={() => { setDeleteConnTarget(c); setDeleteConnInput(""); setDeleteConnError(""); }}><Trash2 size={11} /></PillButton>
               </div>
             </div>
             )
@@ -3308,6 +3328,48 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
           ))}
         </SectionCard>
       </div>
+      {deleteConnTarget && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 60, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <div data-testid="delete-connection-confirm" style={{ background: palette.surface, border: `1px solid ${palette.border}`, borderRadius: 10, padding: 20, width: "min(420px, 90vw)", boxShadow: "0 10px 40px rgba(0,0,0,0.5)" }}>
+            <div style={{ fontSize: 14, fontWeight: 600, color: palette.danger, marginBottom: 8 }}>Delete this database connection?</div>
+            <div style={{ fontSize: 12, color: palette.textSecondary, marginBottom: 12 }}>
+              This removes the connection and everything tied to it (access rules, glossary, chat history, saved metrics). This cannot be undone.
+              To confirm, type the connection's name — <strong style={{ color: palette.textPrimary, fontFamily: "'JetBrains Mono', monospace" }}>{deleteConnTarget.name}</strong> — below.
+            </div>
+            <input
+              data-testid="delete-connection-input"
+              autoFocus
+              value={deleteConnInput}
+              onChange={(e) => setDeleteConnInput(e.target.value)}
+              placeholder={deleteConnTarget.name}
+              style={{ width: "100%", boxSizing: "border-box", background: palette.surfaceAlt, border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 9px", color: palette.textPrimary, fontSize: 12.5, marginBottom: 10, fontFamily: "'JetBrains Mono', monospace" }}
+            />
+            {deleteConnError && <div style={{ fontSize: 11.5, color: palette.danger, marginBottom: 10 }}>{deleteConnError}</div>}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                onClick={() => { setDeleteConnTarget(null); setDeleteConnInput(""); setDeleteConnError(""); }}
+                style={{ background: "transparent", border: `1px solid ${palette.border}`, borderRadius: 6, padding: "7px 14px", color: palette.textSecondary, fontSize: 12, cursor: "pointer" }}
+              >
+                Cancel
+              </button>
+              <button
+                data-testid="delete-connection-confirm-button"
+                onClick={confirmDeleteConnection}
+                disabled={deleteConnInput !== deleteConnTarget.name || deleteConnBusy}
+                style={{
+                  background: deleteConnInput === deleteConnTarget.name ? palette.danger : palette.surfaceAlt,
+                  border: "none", borderRadius: 6, padding: "7px 14px", color: deleteConnInput === deleteConnTarget.name ? "#fff" : palette.textSecondary,
+                  fontSize: 12, fontWeight: 600,
+                  cursor: deleteConnInput === deleteConnTarget.name && !deleteConnBusy ? "pointer" : "not-allowed",
+                  opacity: deleteConnBusy ? 0.6 : 1,
+                }}
+              >
+                {deleteConnBusy ? "Deleting…" : "Delete permanently"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3455,7 +3517,6 @@ function DashboardDetail({ dashboardId, onBack, isMobile }) {
                 dashboardId={dashboardId}
                 tile={t}
                 onRemove={() => removeTile(t.id)}
-                onChanged={refresh}
               />
             ))}
           </div>
@@ -3465,8 +3526,16 @@ function DashboardDetail({ dashboardId, onBack, isMobile }) {
   );
 }
 
-function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
+function DashboardTileCard({ dashboardId, tile, onRemove }) {
+  // Dashboards store no result data at rest — the parent's tile object always
+  // has empty columns/rows for a refreshable tile. This component fetches its
+  // OWN live data (on mount, and on every manual refresh/edit) and holds it
+  // locally, applying the API response DIRECTLY rather than triggering a
+  // parent board reload — a reload would just show the (always-empty) stored
+  // snapshot again and wipe out the data just fetched.
+  const [data, setData] = useState({ columns: tile.columns, rows: tile.rows, visualization: tile.visualization, question: tile.question });
   const [busy, setBusy] = useState(false);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [tileError, setTileError] = useState("");
   const [editing, setEditing] = useState(false);
   const [questionDraft, setQuestionDraft] = useState(tile.question || "");
@@ -3475,15 +3544,25 @@ function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
     setBusy(true);
     setTileError("");
     try {
-      await api.refreshTile(dashboardId, tile.id);
-      await onChanged();
+      const fresh = await api.refreshTile(dashboardId, tile.id);
+      setData({ columns: fresh.columns, rows: fresh.rows, visualization: fresh.visualization, question: fresh.question });
     } catch (e) {
-      // Snapshot is preserved server-side on any failure — just surface the error.
+      // Nothing is persisted, so there's no stale snapshot to fall back to —
+      // just surface the error; whatever was last successfully loaded stays shown.
       setTileError(e.message);
     } finally {
       setBusy(false);
+      setLoadedOnce(true);
     }
   }
+
+  useEffect(() => {
+    // Auto-load on open: fetch live data the moment a refreshable tile is
+    // shown, instead of requiring a manual click every time the board opens.
+    // The manual Refresh button below still works for an on-demand re-fetch.
+    if (tile.refreshable) doRefresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tile.id]);
 
   async function saveQuestion() {
     if (!questionDraft.trim()) {
@@ -3493,9 +3572,9 @@ function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
     setBusy(true);
     setTileError("");
     try {
-      await api.updateTileQuestion(dashboardId, tile.id, questionDraft.trim());
+      const fresh = await api.updateTileQuestion(dashboardId, tile.id, questionDraft.trim());
+      setData({ columns: fresh.columns, rows: fresh.rows, visualization: fresh.visualization, question: fresh.question });
       setEditing(false);
-      await onChanged();
     } catch (e) {
       setTileError(e.message);
     } finally {
@@ -3516,11 +3595,11 @@ function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
             </button>
           )}
           {tile.refreshable && (
-            <button data-testid="tile-edit-question" onClick={() => { setEditing((v) => !v); setQuestionDraft(tile.question || ""); }} disabled={busy} title="Edit question" style={iconBtn}>
+            <button data-testid="tile-edit-question" onClick={() => { setEditing((v) => !v); setQuestionDraft(data.question || ""); }} disabled={busy} title="Edit question" style={iconBtn}>
               <Pencil size={13} color={palette.textSecondary} />
             </button>
           )}
-          <button data-testid="tile-csv-button" onClick={() => downloadResultAsCsv(tile.columns, tile.rows)} title="Download CSV" style={iconBtn}>
+          <button data-testid="tile-csv-button" onClick={() => downloadResultAsCsv(data.columns, data.rows)} title="Download CSV" style={iconBtn}>
             <Download size={13} color={palette.textSecondary} />
           </button>
           <button data-testid="delete-tile-button" onClick={onRemove} title="Remove tile" style={iconBtn}>
@@ -3540,7 +3619,11 @@ function DashboardTileCard({ dashboardId, tile, onRemove, onChanged }) {
         </div>
       )}
       {tileError && <div style={{ fontSize: 10.5, color: palette.danger, marginBottom: 8 }}>{tileError}</div>}
-      <ResultTable columns={tile.columns} rows={tile.rows} visualization={tile.visualization} />
+      {tile.refreshable && busy && !loadedOnce ? (
+        <div style={{ color: palette.textSecondary, fontSize: 12, padding: "8px 0" }}>Loading…</div>
+      ) : (
+        <ResultTable columns={data.columns} rows={data.rows} visualization={data.visualization} />
+      )}
       <div style={{ fontSize: 10, color: palette.textSecondary, marginTop: 8 }}>saved {new Date(tile.created_at).toLocaleDateString()}</div>
     </div>
   );

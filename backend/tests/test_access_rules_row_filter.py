@@ -54,6 +54,7 @@ def test_row_filter_works_when_identity_column_is_aliased(db_session):
     # the bug: the old code produced `WHERE LOWER(email) = ...` here).
     assert "__row_filter_0" in result
     assert "WHERE LOWER(email)" not in result
+    assert "WHERE LOWER(TRIM(email))" not in result
     # The original aliased select is preserved, plus our own injected column.
     assert "AS contact_email" in result
     assert "employees.email AS __row_filter_0" in result
@@ -66,4 +67,25 @@ def test_row_filter_select_star_uses_real_column_name_directly(db_session):
     # SELECT * genuinely exposes the real column name in the outer query —
     # no injected alias needed or added.
     assert "__row_filter_0" not in result
-    assert "WHERE LOWER(email)" in result
+    assert "WHERE LOWER(TRIM(email))" in result
+
+
+# --- Whitespace tolerance: identity match must not be defeated by stray
+# leading/trailing spaces in either the stored column value or the admin-
+# configured match_value — a common real-world data-entry artifact. Fails
+# safe either way if unhandled (denies access rather than leaking another
+# user's rows), but should not need an admin to notice and manually clean
+# the data just for a legitimate user to see their own rows.
+
+def test_row_filter_condition_trims_both_sides_on_wrapped_query(db_session):
+    user, rule = _setup_identity_mapping(db_session, match_value=" fatima@company.sa ")
+    sql = "SELECT email, name FROM employees"
+    result = apply_row_level_filters(sql, [rule], db_session, user.id, connection_id=1)
+    assert "LOWER(TRIM(__row_filter_0)) = LOWER(TRIM(' fatima@company.sa '))" in result
+
+
+def test_row_filter_condition_trims_both_sides_on_scalar_aggregate(db_session):
+    user, rule = _setup_identity_mapping(db_session, match_value=" fatima@company.sa ")
+    sql = "SELECT SUM(salary) FROM employees"
+    result = apply_row_level_filters(sql, [rule], db_session, user.id, connection_id=1)
+    assert "LOWER(TRIM(employees.email)) = LOWER(TRIM(' fatima@company.sa '))" in result

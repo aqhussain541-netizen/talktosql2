@@ -83,26 +83,28 @@ several independent layers:
 - **Credential isolation** — each connection's database credentials are
   encrypted independently (§5) and only decrypted in-memory for that specific
   connection's own queries.
-- **Dashboard tiles** — the Dashboards feature saves a *snapshot* of a query
-  result (columns + rows + visualization JSON) as a tile at save time
-  (`dashboards`/`dashboard_tiles` tables). This stores actual result rows **at
-  rest** — the same row-data-at-rest class as before. Dashboards are **private
-  per-user**: every read and write filters by `user_id` at the query level, so
-  cross-user *and* cross-org access both return 404 (same IDOR posture as chat
-  history above), and the `organization_id` on a dashboard is stamped from the
-  owning user, never trusted from request input. There is **no automatic
-  retention/scrub sweep for dashboard tiles yet** — a tile keeps its snapshotted
-  rows until the owning user deletes the tile or its dashboard.
-  - **Refreshable tiles**: a tile saved from a chat result also stores the RAW
-    generated SQL (`dashboard_tiles.sql_text`) and its connection, captured
-    **server-side** from the user's own `QueryLog` (never supplied by the
-    client, which only ever sees the redacted post-filter SQL). This raw SQL is
-    **never returned to any client** — only a `refreshable` boolean is exposed.
-    A refresh re-runs that SQL through the full authorize+execute security gate
-    from scratch for the current user (re-checking blocked tables/columns,
-    capabilities, and re-applying the user's row-level filters), so a tile can
-    never surface data the current user isn't presently allowed to see, even if
-    access rules changed after the tile was saved.
+- **Dashboard tiles** — a dashboard tile stores only what's needed to RE-RUN a
+  query — its connection + the RAW generated SQL (`dashboard_tiles.sql_text`)
+  + the question — captured **server-side** from the user's own `QueryLog`
+  (never supplied by the client, which only ever sees the redacted post-filter
+  SQL). **Result rows are never stored at rest**: `columns_json`/`rows_json`
+  are always written empty and are never populated by save, refresh, or
+  edit-question — every view fetches live data on demand instead, and nothing
+  is written back after a refresh. (A tile saved by an earlier version of this
+  feature may still hold its original frozen snapshot; that existing data
+  isn't retroactively cleared, but no new tile ever stores result data.) The
+  raw SQL itself is **never returned to any client** — only a `refreshable`
+  boolean is exposed. Dashboards are **private per-user**: every read and
+  write filters by `user_id` at the query level, so cross-user *and* cross-org
+  access both return 404 (same IDOR posture as chat history above), and the
+  `organization_id` on a dashboard is stamped from the owning user, never
+  trusted from request input.
+  - **Refresh/edit-question** re-run that SQL through the full
+    authorize+execute security gate from scratch for the current user
+    (re-checking blocked tables/columns, capabilities, and re-applying the
+    user's row-level filters) every single time a tile is viewed or refreshed,
+    so a tile can never surface data the current user isn't presently allowed
+    to see, even if access rules changed after the tile was saved.
 - **Query cache** (`query_cache`) — the repeat-question cache is now
   **always-fresh** and **stores no result rows at rest** (a privacy
   improvement: `result_json` is written empty). A cache HIT does **not** replay

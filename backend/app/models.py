@@ -484,25 +484,32 @@ class Dashboard(Base):
 
 class DashboardTile(Base):
     """
-    One saved tile on a Dashboard — a frozen SNAPSHOT of a query result
-    (columns + rows + optional visualization spec), captured as JSON text at save
-    time so the tile keeps rendering the same thing even if the underlying data
-    later changes. Scoped transitively via dashboard_id: it's only ever reachable
-    through a Dashboard the current user owns, so there's no separate user_id
-    here — authorization happens on the parent (see main._get_owned_dashboard).
+    One saved tile on a Dashboard. A tile stores only what's needed to RE-RUN a
+    query — connection_id + sql_text (the RAW pre-row-level-filter LLM SQL) +
+    question — it does NOT store the result data at rest: columns_json/
+    rows_json are always written as an empty placeholder ("[]") and are never
+    populated by refresh or edit-question either (see those endpoints in
+    main.py) — every view fetches live data on demand instead. Scoped
+    transitively via dashboard_id: it's only ever reachable through a Dashboard
+    the current user owns, so there's no separate user_id here — authorization
+    happens on the parent (see main._get_owned_dashboard).
 
-    Privacy: rows_json holds actual result rows at rest — see the Dashboard
-    docstring and PRIVACY.md.
+    Privacy: no result data is persisted here at all — see PRIVACY.md. (A tile
+    created by an earlier version of this feature, before this change, may
+    still hold its original frozen snapshot in columns_json/rows_json; that
+    existing data is not retroactively cleared, but no NEW data is ever written
+    to these columns going forward.)
 
-    Refreshable tiles: when a tile is saved from a chat result whose QueryLog
-    captured raw_generated_sql (status "ok"), we also store connection_id +
-    sql_text (the RAW pre-row-level-filter LLM SQL) + question. A refresh then
-    re-runs that RAW SQL through the FULL authorize+execute pipeline from scratch
-    for the CURRENT user (re-validating blocked tables/columns, capabilities, and
-    re-applying the user's own row-level filters), and overwrites the snapshot.
-    These three columns are nullable and ADD-COLUMN self-migrated — a legacy tile
-    (all NULL) is simply not refreshable and keeps its frozen snapshot. sql_text
-    is NEVER returned to any client (see get_dashboard's serializer).
+    Refreshability: connection_id/sql_text/question are captured SERVER-SIDE
+    from the owning QueryLog at save time (raw_generated_sql, status "ok") —
+    the client never supplies the SQL. A refresh re-runs that RAW SQL through
+    the FULL authorize+execute pipeline from scratch for the CURRENT user
+    (re-validating blocked tables/columns, capabilities, and re-applying the
+    user's own row-level filters) and returns the live result WITHOUT writing
+    it back. These three columns are nullable and ADD-COLUMN self-migrated — a
+    legacy tile from before the refresh feature (all NULL) is simply not
+    refreshable. sql_text is NEVER returned to any client (see
+    get_dashboard's serializer).
     """
     __tablename__ = "dashboard_tiles"
     id = Column(Integer, primary_key=True)
@@ -512,6 +519,8 @@ class DashboardTile(Base):
     sql_text = Column(Text, nullable=True)       # RAW pre-row-level-filter LLM SQL (server-captured, never client-supplied)
     question = Column(Text, nullable=True)       # the natural-language question that produced this tile
     title = Column(String, nullable=False)
+    # Always "[]" for a tile created after data-at-rest was removed — kept
+    # NOT NULL (no schema migration needed) purely as an empty placeholder.
     columns_json = Column(Text, nullable=False)
     rows_json = Column(Text, nullable=False)
     visualization_json = Column(Text, nullable=True)

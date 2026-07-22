@@ -42,6 +42,25 @@ def test_blocks_empty_sql():
         validate_select_only("   ")
 
 
+# --- REPLACE: dual-use keyword — a write statement (SQLite/MySQL "REPLACE
+# INTO") vs. an ordinary read-only string function (REPLACE(col, from, to)).
+# Regression for a real false positive found via live testing: a legitimately
+# generated SELECT that cleans up messy currency-formatted text
+# (CAST(REPLACE(col, '$', '') AS REAL)) was rejected outright, discarding a
+# correct answer with no way for the LLM to ever produce a working query for
+# that case. "INTO" is already separately blocked, so it alone stops the one
+# genuine write form ("REPLACE INTO ...") with no loss of coverage.
+
+def test_allows_replace_string_function_in_select():
+    sql = "SELECT SUM(CAST(REPLACE(price_text, '$', '') AS REAL)) FROM products"
+    assert validate_select_only(sql) == sql
+
+
+def test_still_blocks_replace_into_via_the_into_keyword():
+    with pytest.raises(SQLValidationError):
+        validate_select_only("REPLACE INTO claims (id, amount) VALUES (1, 0)")
+
+
 def test_check_no_blocked_tables_raises_on_blocked_table():
     with pytest.raises(SQLValidationError):
         check_no_blocked_tables("SELECT * FROM salaries", blocked_tables={"salaries"})

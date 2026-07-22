@@ -1,6 +1,6 @@
 import json
 from app.config import settings
-from app.llm_provider import generate_completion, LLMProviderError
+from app.llm_provider import generate_completion, LLMProviderError, extract_json_text
 
 REPAIR_SYSTEM_PROMPT = """You are a SQL repair assistant. You are given a SQL SELECT statement that failed
 to execute against the real database, the exact database error message, and the schema. Fix the SQL so it
@@ -96,7 +96,7 @@ DATABASE ERROR:
         })
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(extract_json_text(raw))
     except (json.JSONDecodeError, AttributeError) as e:
         raise SqlRepairError(f"LLM returned unparseable repair output: {e}")
 

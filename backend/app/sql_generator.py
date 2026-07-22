@@ -1,7 +1,7 @@
 import json
 import re
 from app.config import settings
-from app.llm_provider import generate_completion, LLMProviderError
+from app.llm_provider import generate_completion, LLMProviderError, extract_json_text
 from app.prompt_builder import build_messages
 
 
@@ -131,6 +131,27 @@ Rules:
 - Do not attempt to filter by "the current user" yourself — row-level access
   restrictions are enforced automatically outside of your SQL, so write the query
   as if it applies to everyone; the system will narrow it down afterward.
+- Real-world data is often messy: the same category/status/label can appear with
+  different casing or stray whitespace across rows (e.g. "Electronics",
+  "electronics", "Electronic " all meaning the same thing). When grouping or
+  aggregating by a free-text column (GROUP BY, COUNT/SUM ... GROUP BY, DISTINCT
+  on a label-like column), normalize it with LOWER(TRIM(column)) — both in the
+  GROUP BY/SELECT expression and in any equality filter on that column — so rows
+  that differ only by case or surrounding whitespace are treated as one group/match
+  instead of silently fragmenting into duplicates. Do not apply this to columns
+  that are numeric, dates, or true unique identifiers (ids, emails, SKUs) where
+  case/whitespace differences are meaningful or don't occur.
+- If a column that holds a number for arithmetic (SUM, AVG, or any calculation)
+  is declared as a TEXT/VARCHAR/CHAR type rather than a real numeric type, its
+  values may be formatted as text — currency symbols ($, ₹, £, €), thousands-
+  separator commas, or surrounding whitespace (e.g. "$1,299.00", " 499 "). A
+  plain CAST on a value like that does not reliably error on every database —
+  on some it silently returns 0, which corrupts the aggregate with no warning.
+  Strip that formatting before casting: e.g.
+  CAST(REPLACE(REPLACE(TRIM(column), '$', ''), ',', '') AS REAL). Only do this
+  for columns that are actually TEXT-typed in the schema — never wrap a
+  column that is already a native numeric/decimal type, where this is
+  unnecessary and would be actively wrong for a legitimately negative value.
 """
 
 
@@ -211,7 +232,7 @@ def generate_sql(question: str, semantic_context: str, model: str = None, provid
         })
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(extract_json_text(raw))
     except json.JSONDecodeError:
         parsed = {"sql": "", "needs_clarification": True,
                    "clarification_question": "Sorry, I couldn't generate a valid query. Could you rephrase your question?"}

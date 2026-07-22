@@ -27,7 +27,19 @@ def fetch_schema(engine: Engine) -> dict:
             for local_col, remote_col in zip(fk.get("constrained_columns", []), fk.get("referred_columns", [])):
                 fks.append({"column": local_col, "references": f"{fk['referred_table']}.{remote_col}"})
 
-        schema[table_name] = {"columns": columns, "foreign_keys": fks}
+        # The real declared primary key (may be empty for a PK-less table, or
+        # multi-column for a composite key — relationship_analyzer.py only acts
+        # on the single-column case, same "safer to under-suggest" posture as
+        # everything else there). Lets join detection recognize a foreign key
+        # column that names the real PK (e.g. "product_sku" -> products.sku)
+        # instead of only ever assuming the target's PK is literally "id".
+        try:
+            pk_constraint = inspector.get_pk_constraint(table_name)
+            primary_key = list(pk_constraint.get("constrained_columns") or [])
+        except Exception:
+            primary_key = []
+
+        schema[table_name] = {"columns": columns, "foreign_keys": fks, "primary_key": primary_key}
     return schema
 
 
