@@ -1109,8 +1109,23 @@ def create_connection(payload: ConnectionIn, current_user: User = Depends(requir
 
 
 @app.get("/connections")
-def list_connections(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    conns = org_scoped(db.query(Connection), Connection, current_user).all()
+def list_connections(organization_id: int | None = None, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    For org_admin/member this always returns just their own organization's
+    connections (org_scoped ignores organization_id for anyone but
+    super_admin, same as stamp_organization_id elsewhere).
+
+    For super_admin: with NO organization_id, returns an empty list rather
+    than eagerly loading every connection across every organization on the
+    platform — with many organizations/connections that unconditional
+    cross-org query gets slow and returns an unusably huge list for no
+    benefit. Pass organization_id (an org-switcher UI — see GET
+    /organizations for the picker source) to load just that one
+    organization's connections on demand.
+    """
+    if current_user.role == "super_admin" and organization_id is None:
+        return []
+    conns = org_scoped(db.query(Connection), Connection, current_user, requested_org_id=organization_id).all()
     is_admin = current_user.role in {"org_admin", "super_admin"}
     restricted = _restricted_connection_groups(db)
     out = []
