@@ -1,0 +1,72 @@
+[
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "Which district has the highest total budget across its schools?",
+    "evidence": "total budget refers to SUM(budget)",
+    "SQL": "SELECT district FROM schools GROUP BY district ORDER BY SUM(budget) DESC LIMIT 1",
+    "category": "ranking"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "How many students have a high GPA?",
+    "evidence": "high GPA refers to gpa > 3.5",
+    "SQL": "SELECT COUNT(*) FROM students WHERE gpa > 3.5",
+    "category": "aggregation"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "What is the average payment amount for maintenance category payments?",
+    "evidence": "maintenance category refers to category = 'maintenance'",
+    "SQL": "SELECT AVG(amount) FROM payments WHERE category = 'maintenance'",
+    "category": "aggregation"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "List the names of schools located in the Northside district.",
+    "evidence": "",
+    "SQL": "SELECT school_name FROM schools WHERE district = 'Northside'",
+    "category": "text_search"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "How many payments has each school received?",
+    "evidence": "count of payments per school",
+    "SQL": "SELECT school_id, COUNT(*) FROM payments GROUP BY school_id",
+    "category": "group_by"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "Which students attend a school with a budget over 1000000?",
+    "evidence": "over 1000000 refers to budget > 1000000",
+    "SQL": "SELECT s.name FROM students s JOIN schools sc ON s.school_id = sc.school_id WHERE sc.budget > 1000000",
+    "category": "join"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "What is the total amount paid to each school for the supplies category?",
+    "evidence": "supplies category refers to category = 'supplies'",
+    "SQL": "SELECT school_id, SUM(amount) FROM payments WHERE category = 'supplies' GROUP BY school_id",
+    "category": "group_by"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "Find the grade level with the most students enrolled.",
+    "evidence": "",
+    "SQL": "SELECT grade_level, COUNT(*) FROM students GROUP BY grade_level ORDER BY COUNT(*) DESC LIMIT 1",
+    "category": "ranking"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "Which schools have never received a payment?",
+    "evidence": "",
+    "SQL": "SELECT school_name FROM schools WHERE school_id NOT IN (SELECT school_id FROM payments)",
+    "category": "nested_query"
+  },
+  {
+    "db_id": "school_finance_synthetic",
+    "question": "What is the average GPA of students, per school, only for schools with more than 5 students?",
+    "evidence": "more than 5 students is a HAVING condition on COUNT(student_id) > 5",
+    "SQL": "SELECT school_id, AVG(gpa) FROM students GROUP BY school_id HAVING COUNT(student_id) > 5",
+    "category": "having"
+  }
+]

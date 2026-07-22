@@ -59,7 +59,7 @@ def _user_from_api_key(raw_key: str, db: Session) -> User:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or revoked API key")
     row.last_used_at = datetime.datetime.utcnow()
     db.commit()
-    user = db.query(User).get(row.user_id)
+    user = db.get(User, row.user_id)
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User no longer exists")
     return user
@@ -80,7 +80,7 @@ def get_current_user(
     """
     if credentials:
         payload = decode_access_token(credentials.credentials)
-        user = db.query(User).get(int(payload["sub"]))
+        user = db.get(User, int(payload["sub"]))
         if not user:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User no longer exists")
     elif api_key:
@@ -95,7 +95,7 @@ def get_current_user(
     # disabled user account. super_admin (platform owner) is never blocked by an
     # org suspension; users with no organization_id are unaffected.
     if user.organization_id is not None and user.role != "super_admin":
-        org = db.query(Organization).get(user.organization_id)
+        org = db.get(Organization, user.organization_id)
         if org is not None and org.is_active is False:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "This organization has been suspended")
 

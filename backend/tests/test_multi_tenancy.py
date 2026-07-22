@@ -247,15 +247,38 @@ def test_super_admin_gets_empty_list_by_default_not_every_connection(client, sup
     """
     With many organizations/connections on the platform, an unconditional
     cross-org query on every page load doesn't scale and returns an unusably
-    huge list for no benefit — so with no organization_id, super_admin now
-    gets an empty list rather than everything (an org-switcher UI picks a
-    specific org on demand instead — see the test below).
+    huge list for no benefit — so with no organization_id, super_admin's
+    default view excludes every REAL organization's connections (an
+    org-switcher UI picks a specific org on demand instead — see the test
+    below). It's not literally always an empty list, though — see
+    test_super_admin_sees_their_own_no_org_connections_by_default.
     """
-    _create_connection(client, org_admin_a["token"], "sees_a")
-    _create_connection(client, org_admin_b["token"], "sees_b")
+    conn_a = _create_connection(client, org_admin_a["token"], "sees_a")
+    conn_b = _create_connection(client, org_admin_b["token"], "sees_b")
     r = client.get("/connections", headers=_auth(super_admin_token))
     assert r.status_code == 200
-    assert r.json() == []
+    # Real per-org connections must not appear in the default (no
+    # organization_id) view — not a blanket "list is empty" assertion, since
+    # this test DB is shared across the suite and a NULL-org connection from
+    # an unrelated test may legitimately also be in the response.
+    ids = [c["id"] for c in r.json()]
+    assert conn_a not in ids
+    assert conn_b not in ids
+
+
+def test_super_admin_sees_their_own_no_org_connections_by_default(client, super_admin_token):
+    """
+    Regression: the simple single-tenant bootstrap flow (sign up as the
+    first account -> add a connection directly, no separate Organization
+    ever created) must keep working — a connection with organization_id
+    NULL (created directly by super_admin, not stamped to a real customer
+    org) must still show up in the default view, or it becomes permanently
+    unreachable through the normal list endpoint the moment it's created.
+    """
+    conn_id = _create_connection(client, super_admin_token, "bootstrap_conn")
+    r = client.get("/connections", headers=_auth(super_admin_token))
+    assert r.status_code == 200
+    assert conn_id in [c["id"] for c in r.json()]
 
 
 def test_super_admin_can_load_one_organizations_connections_on_demand(client, super_admin_token, org_admin_a, org_admin_b):

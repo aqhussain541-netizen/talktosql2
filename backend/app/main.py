@@ -498,7 +498,7 @@ def sso_exchange(payload: SsoExchangeIn, db: Session = Depends(get_db)):
     user_id = sso_code_store.consume(payload.code)
     if not user_id:
         raise HTTPException(400, "Invalid or expired SSO login code — please try logging in again.")
-    user = db.query(User).get(user_id)
+    user = db.get(User, user_id)
     if not user or not user.is_active:
         raise HTTPException(403, "This account is not available.")
     token = create_access_token(user.id, user.group, user.role, user.organization_id)
@@ -846,7 +846,7 @@ def _resolve_whatsapp_connection(db: Session, to_number_raw: str, explicit_conne
     any_routing_configured = db.query(Organization).filter(Organization.whatsapp_number.isnot(None)).first() is not None
 
     if explicit_connection_id is not None:
-        connection = db.query(Connection).get(explicit_connection_id)
+        connection = db.get(Connection, explicit_connection_id)
         if connection is None:
             return None
         # Cross-org guard: once per-org routing is configured, an explicit
@@ -871,7 +871,7 @@ def _resolve_whatsapp_connection(db: Session, to_number_raw: str, explicit_conne
 
 
 def _get_whatsapp_user_mapping(db: Session, organization_id: int | None) -> dict[str, int]:
-    row = db.query(AppSetting).get(org_scoped_key(organization_id, "whatsapp_user_map"))
+    row = db.get(AppSetting, org_scoped_key(organization_id, "whatsapp_user_map"))
     if not row:
         return {}
     try:
@@ -885,7 +885,7 @@ def _set_whatsapp_user_mapping(db: Session, organization_id: int | None, sender:
     mapping = _get_whatsapp_user_mapping(db, organization_id)
     mapping[sender.lower()] = user_id
     key = org_scoped_key(organization_id, "whatsapp_user_map")
-    row = db.query(AppSetting).get(key)
+    row = db.get(AppSetting, key)
     value = json.dumps(mapping)
     if row:
         row.value = value
@@ -901,7 +901,7 @@ def _resolve_whatsapp_user(db: Session, form, sender: str, organization_id: int 
         except ValueError:
             user_id = None
         if user_id is not None:
-            user = db.query(User).get(user_id)
+            user = db.get(User, user_id)
             # Never bridge into a user outside the org this number/connection
             # resolved to — an explicit user_id can't be used to cross a
             # tenant boundary.
@@ -911,7 +911,7 @@ def _resolve_whatsapp_user(db: Session, form, sender: str, organization_id: int 
 
     mapping = _get_whatsapp_user_mapping(db, organization_id)
     if sender.lower() in mapping:
-        user = db.query(User).get(mapping[sender.lower()])
+        user = db.get(User, mapping[sender.lower()])
         if user and user.organization_id == organization_id:
             return user
 
@@ -1021,7 +1021,7 @@ def user_can_access_connection(db: Session, connection_id: int, user: User) -> b
     allowed if it has no access rows (unrestricted) or one matching the user's
     group.
     """
-    conn = db.query(Connection).get(connection_id)
+    conn = db.get(Connection, connection_id)
     if not conn:
         return False
     if conn.organization_id != user.organization_id:
@@ -1115,17 +1115,21 @@ def list_connections(organization_id: int | None = None, current_user: User = De
     connections (org_scoped ignores organization_id for anyone but
     super_admin, same as stamp_organization_id elsewhere).
 
-    For super_admin: with NO organization_id, returns an empty list rather
-    than eagerly loading every connection across every organization on the
-    platform — with many organizations/connections that unconditional
-    cross-org query gets slow and returns an unusably huge list for no
+    For super_admin: with NO organization_id, returns only connections with
+    NO organization (organization_id IS NULL) — the platform owner's own
+    directly-created connections from a simple single-tenant bootstrap that
+    never created a separate Organization (the classic "just signed up and
+    added a connection" flow, still fully supported) — rather than eagerly
+    loading every connection across every REAL CUSTOMER organization on the
+    platform, which gets slow and returns an unusably huge list for no
     benefit. Pass organization_id (an org-switcher UI — see GET
-    /organizations for the picker source) to load just that one
-    organization's connections on demand.
+    /organizations for the picker source) to load one specific
+    organization's connections on demand instead.
     """
     if current_user.role == "super_admin" and organization_id is None:
-        return []
-    conns = org_scoped(db.query(Connection), Connection, current_user, requested_org_id=organization_id).all()
+        conns = db.query(Connection).filter(Connection.organization_id.is_(None)).all()
+    else:
+        conns = org_scoped(db.query(Connection), Connection, current_user, requested_org_id=organization_id).all()
     is_admin = current_user.role in {"org_admin", "super_admin"}
     restricted = _restricted_connection_groups(db)
     out = []
@@ -1377,7 +1381,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
 
     profile = profile_schema(engine, schema, include_sample_values=payload.include_sample_values)
 
-    existing = db.query(SchemaProfile).get(connection_id)
+    existing = db.get(SchemaProfile, connection_id)
     profile_json = json.dumps(profile)
     if existing:
         existing.profile_json = profile_json
@@ -1393,7 +1397,7 @@ def profile_schema_endpoint(connection_id: int, payload: ProfileSchemaIn = Profi
 @app.get("/connections/{connection_id}/schema-profile")
 def get_schema_profile(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     get_owned_connection(connection_id, current_user, db)  # 404 on cross-org / missing (super_admin bypasses)
-    row = db.query(SchemaProfile).get(connection_id)
+    row = db.get(SchemaProfile, connection_id)
     if not row:
         return {"profiled": False}
     return {
@@ -1466,7 +1470,7 @@ class RelationshipReviewIn(BaseModel):
 def review_relationship(relationship_id: int, payload: RelationshipReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     if payload.status not in ("confirmed", "rejected", "suggested"):
         raise HTTPException(400, "status must be confirmed, rejected, or suggested")
-    r = db.query(InferredRelationship).get(relationship_id)
+    r = db.get(InferredRelationship, relationship_id)
     if not r:
         raise HTTPException(404, "Relationship not found")
     get_owned_connection(r.connection_id, current_user, db)
@@ -1534,7 +1538,7 @@ class TableDescriptionReviewIn(BaseModel):
 def review_table_description(description_id: int, payload: TableDescriptionReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     if payload.status not in ("confirmed", "rejected", "suggested"):
         raise HTTPException(400, "status must be confirmed, rejected, or suggested")
-    td = db.query(TableDescription).get(description_id)
+    td = db.get(TableDescription, description_id)
     if not td:
         raise HTTPException(404, "Table description not found")
     get_owned_connection(td.connection_id, current_user, db)
@@ -1574,7 +1578,7 @@ def list_access_rules(connection_id: int, current_user: User = Depends(get_curre
 
 @app.patch("/access-rules/{rule_id}")
 def update_access_rule(rule_id: int, payload: AccessRuleIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    rule = db.query(AccessRule).get(rule_id)
+    rule = db.get(AccessRule, rule_id)
     if not rule:
         raise HTTPException(404, "Rule not found")
     get_owned_connection(rule.connection_id, current_user, db)
@@ -1589,7 +1593,7 @@ def update_access_rule(rule_id: int, payload: AccessRuleIn, current_user: User =
 
 @app.delete("/access-rules/{rule_id}")
 def delete_access_rule(rule_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    rule = db.query(AccessRule).get(rule_id)
+    rule = db.get(AccessRule, rule_id)
     if not rule:
         raise HTTPException(404, "Rule not found")
     get_owned_connection(rule.connection_id, current_user, db)
@@ -1830,7 +1834,7 @@ def list_organizations(current_user: User = Depends(require_super_admin), db: Se
 @app.patch("/organizations/{organization_id}")
 def update_organization(organization_id: int, payload: OrganizationUpdateIn,
                          current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
-    org = db.query(Organization).get(organization_id)
+    org = db.get(Organization, organization_id)
     if not org:
         raise HTTPException(404, "Organization not found")
     if payload.name is not None:
@@ -1864,7 +1868,7 @@ class CreateOrgAdminIn(BaseModel):
 def create_org_admin(organization_id: int, payload: CreateOrgAdminIn,
                       current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
     """Provision the first org_admin for a newly-created organization."""
-    org = db.query(Organization).get(organization_id)
+    org = db.get(Organization, organization_id)
     if not org:
         raise HTTPException(404, "Organization not found")
     if db.query(User).filter(User.email == payload.email).first():
@@ -1888,7 +1892,7 @@ def delete_organization(organization_id: int, current_user: User = Depends(requi
     rows pointing at a deleted organization_id. To suspend a company without
     losing its data, use PATCH /organizations/{id} with is_active=False
     instead."""
-    org = db.query(Organization).get(organization_id)
+    org = db.get(Organization, organization_id)
     if not org:
         raise HTTPException(404, "Organization not found")
     user_count = db.query(User).filter(User.organization_id == organization_id).count()
@@ -1940,7 +1944,7 @@ def get_llm_config(current_user: User = Depends(require_org_admin), db: Session 
     if current_user.organization_id is None:
         # e.g. a super_admin with no org — an all-empty config, global default in use.
         return _llm_config_out(None)
-    org = db.query(Organization).get(current_user.organization_id)
+    org = db.get(Organization, current_user.organization_id)
     return _llm_config_out(org)
 
 
@@ -1952,7 +1956,7 @@ def update_llm_config(payload: OrganizationLlmConfigIn,
     validation/semantics super_admin gets via PATCH /organizations/{id}."""
     if current_user.organization_id is None:
         raise HTTPException(400, "Your account is not attached to an organization")
-    org = db.query(Organization).get(current_user.organization_id)
+    org = db.get(Organization, current_user.organization_id)
     if not org:
         raise HTTPException(404, "Organization not found")
     _apply_org_llm_config(org, payload)
@@ -2247,11 +2251,11 @@ def add_dashboard_tile(dashboard_id: int, payload: DashboardTileIn, current_user
     ).first()
     if not qlog:
         raise HTTPException(404, "Query not found")
-    session = db.query(ChatSession).get(qlog.session_id) if qlog.session_id else None
+    session = db.get(ChatSession, qlog.session_id) if qlog.session_id else None
     source_conn_id = session.connection_id if session else None
     if source_conn_id is None:
         raise HTTPException(404, "Query not found")
-    source_conn = db.query(Connection).get(source_conn_id)
+    source_conn = db.get(Connection, source_conn_id)
     if not source_conn or not user_can_access_connection(db, source_conn_id, current_user):
         raise HTTPException(404, "Query not found")
     if not (qlog.status == "ok" and qlog.raw_generated_sql):
@@ -2512,7 +2516,7 @@ def my_capabilities(connection_id: int, table_name: str, current_user: User = De
 
 @app.delete("/capabilities/{capability_id}")
 def delete_capability(capability_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    cap = db.query(RoleCapability).get(capability_id)
+    cap = db.get(RoleCapability, capability_id)
     if not cap:
         raise HTTPException(404, "Capability rule not found")
     get_owned_connection(cap.connection_id, current_user, db)
@@ -2559,7 +2563,7 @@ def list_capability_overrides(connection_id: int, current_user: User = Depends(r
     overrides = db.query(UserCapabilityOverride).filter(UserCapabilityOverride.connection_id == connection_id).all()
     result = []
     for o in overrides:
-        user = db.query(User).get(o.user_id)
+        user = db.get(User, o.user_id)
         result.append({
             "id": o.id, "user_id": o.user_id, "user_name": user.name if user else "?",
             "table_name": o.table_name, "can_view_reports": o.can_view_reports,
@@ -2570,7 +2574,7 @@ def list_capability_overrides(connection_id: int, current_user: User = Depends(r
 
 @app.delete("/capability-overrides/{override_id}")
 def delete_capability_override(override_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    override = db.query(UserCapabilityOverride).get(override_id)
+    override = db.get(UserCapabilityOverride, override_id)
     if not override:
         raise HTTPException(404, "Override not found")
     get_owned_connection(override.connection_id, current_user, db)
@@ -2598,7 +2602,7 @@ def list_identity_maps(connection_id: int, current_user: User = Depends(require_
     maps = db.query(UserIdentityMap).filter(UserIdentityMap.connection_id == connection_id).all()
     result = []
     for m in maps:
-        user = db.query(User).get(m.user_id)
+        user = db.get(User, m.user_id)
         result.append({
             "id": m.id, "user_id": m.user_id, "user_name": user.name if user else "?",
             "table_name": m.table_name, "match_column": m.match_column, "match_value": m.match_value,
@@ -2608,7 +2612,7 @@ def list_identity_maps(connection_id: int, current_user: User = Depends(require_
 
 @app.patch("/identity-map/{map_id}")
 def update_identity_map(map_id: int, payload: IdentityMapIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    mapping = db.query(UserIdentityMap).get(map_id)
+    mapping = db.get(UserIdentityMap, map_id)
     if not mapping:
         raise HTTPException(404, "Mapping not found")
     get_owned_connection(mapping.connection_id, current_user, db)
@@ -2623,7 +2627,7 @@ def update_identity_map(map_id: int, payload: IdentityMapIn, current_user: User 
 
 @app.delete("/identity-map/{map_id}")
 def delete_identity_map(map_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    mapping = db.query(UserIdentityMap).get(map_id)
+    mapping = db.get(UserIdentityMap, map_id)
     if not mapping:
         raise HTTPException(404, "Mapping not found")
     get_owned_connection(mapping.connection_id, current_user, db)
@@ -2680,7 +2684,7 @@ def generate_glossary_endpoint(connection_id: int, current_user: User = Depends(
     schema = fetch_schema(engine)
 
     profile = None
-    profile_row = db.query(SchemaProfile).get(connection_id)
+    profile_row = db.get(SchemaProfile, connection_id)
     if profile_row and profile_row.included_sample_values:
         profile = json.loads(profile_row.profile_json)
 
@@ -2724,7 +2728,7 @@ def add_glossary_term(payload: GlossaryTermIn, current_user: User = Depends(requ
 
 @app.patch("/glossary/{term_id}")
 def update_glossary_term(term_id: int, payload: GlossaryTermIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    gt = db.query(BusinessGlossaryTerm).get(term_id)
+    gt = db.get(BusinessGlossaryTerm, term_id)
     if not gt:
         raise HTTPException(404, "Glossary term not found")
     get_owned_connection(gt.connection_id, current_user, db)
@@ -2746,7 +2750,7 @@ class GlossaryReviewIn(BaseModel):
 def review_glossary_term(term_id: int, payload: GlossaryReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     if payload.status not in ("confirmed", "rejected", "suggested"):
         raise HTTPException(400, "status must be confirmed, rejected, or suggested")
-    gt = db.query(BusinessGlossaryTerm).get(term_id)
+    gt = db.get(BusinessGlossaryTerm, term_id)
     if not gt:
         raise HTTPException(404, "Glossary term not found")
     get_owned_connection(gt.connection_id, current_user, db)
@@ -2758,7 +2762,7 @@ def review_glossary_term(term_id: int, payload: GlossaryReviewIn, current_user: 
 
 @app.delete("/glossary/{term_id}")
 def delete_glossary_term(term_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    gt = db.query(BusinessGlossaryTerm).get(term_id)
+    gt = db.get(BusinessGlossaryTerm, term_id)
     if not gt:
         raise HTTPException(404, "Glossary term not found")
     get_owned_connection(gt.connection_id, current_user, db)
@@ -2861,7 +2865,7 @@ def list_metrics(connection_id: int, current_user: User = Depends(require_admin)
 
 @app.patch("/metrics/{metric_id}")
 def update_metric(metric_id: int, payload: MetricIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    m = db.query(BusinessMetric).get(metric_id)
+    m = db.get(BusinessMetric, metric_id)
     if not m:
         raise HTTPException(404, "Metric not found")
     get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership: never trust a bare metric_id
@@ -2881,7 +2885,7 @@ def update_metric(metric_id: int, payload: MetricIn, current_user: User = Depend
 def review_metric(metric_id: int, payload: MetricReviewIn, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     if payload.status not in ("confirmed", "rejected", "suggested"):
         raise HTTPException(400, "status must be confirmed, rejected, or suggested")
-    m = db.query(BusinessMetric).get(metric_id)
+    m = db.get(BusinessMetric, metric_id)
     if not m:
         raise HTTPException(404, "Metric not found")
     get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
@@ -2893,7 +2897,7 @@ def review_metric(metric_id: int, payload: MetricReviewIn, current_user: User = 
 
 @app.delete("/metrics/{metric_id}")
 def delete_metric(metric_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    m = db.query(BusinessMetric).get(metric_id)
+    m = db.get(BusinessMetric, metric_id)
     if not m:
         raise HTTPException(404, "Metric not found")
     get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
@@ -3112,7 +3116,7 @@ def _resolve_llm_for_user(db: Session, current_user: User, requested_model=None)
     """Resolve (provider, model, api_key) for this user's org — an active
     per-organization LLM override wins over any caller-requested model. Shared by
     chat and edit-question so both bill the org's own account identically."""
-    org = db.query(Organization).get(current_user.organization_id) if current_user.organization_id else None
+    org = db.get(Organization, current_user.organization_id) if current_user.organization_id else None
     org_provider, org_model, org_api_key = resolve_org_llm(org)
     if org_api_key:
         provider_name, resolved_model = resolve_provider_and_model(org_provider, org_model)
@@ -3184,7 +3188,7 @@ def _build_generation_context(db: Session, conn: Connection, current_user: User,
 
     table_description_lines = [f"- {t}: {description_by_table[t]}" for t in relevant_tables if t in description_by_table]
 
-    profile_row = db.query(SchemaProfile).get(conn.id)
+    profile_row = db.get(SchemaProfile, conn.id)
     if profile_row:
         lookup_tables = set(lookup_table_names(json.loads(profile_row.profile_json)))
         for t in relevant_tables:
@@ -3255,7 +3259,7 @@ def chat_query(payload: ChatQueryIn, current_user: User = Depends(get_current_us
     except RateLimitExceeded as e:
         raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after_seconds)})
 
-    conn = db.query(Connection).get(payload.connection_id)
+    conn = db.get(Connection, payload.connection_id)
     if not conn:
         raise HTTPException(404, "Connection not found")
     if not user_can_access_connection(db, payload.connection_id, current_user):
@@ -3518,7 +3522,7 @@ def list_whatsapp_mappings(current_user: User = Depends(require_org_admin), db: 
     mapping = _get_whatsapp_user_mapping(db, current_user.organization_id)
     rows = []
     for sender, user_id in sorted(mapping.items()):
-        user = db.query(User).get(user_id)
+        user = db.get(User, user_id)
         rows.append({"sender": sender, "user_id": user_id, "user_name": user.name if user else None, "user_email": user.email if user else None})
     return rows
 
@@ -3538,7 +3542,7 @@ def delete_whatsapp_mapping(sender: str, current_user: User = Depends(require_or
         raise HTTPException(404, "Mapping not found")
     mapping.pop(sender.lower(), None)
     key = org_scoped_key(current_user.organization_id, "whatsapp_user_map")
-    row = db.query(AppSetting).get(key)
+    row = db.get(AppSetting, key)
     value = json.dumps(mapping)
     if row:
         row.value = value
@@ -3560,11 +3564,11 @@ def submit_feedback(query_log_id: int, payload: FeedbackIn, current_user: User =
     """
     if payload.feedback not in ("up", "down"):
         raise HTTPException(400, "feedback must be 'up' or 'down'")
-    log = db.query(QueryLog).get(query_log_id)
+    log = db.get(QueryLog, query_log_id)
     if not log:
         raise HTTPException(404, "Query not found")
     if log.user_id != current_user.id:
-        log_owner = db.query(User).get(log.user_id)
+        log_owner = db.get(User, log.user_id)
         same_org = log_owner is not None and log_owner.organization_id == current_user.organization_id
         is_admin_over_it = current_user.role == "super_admin" or (current_user.role == "org_admin" and same_org)
         if not is_admin_over_it:
@@ -3644,7 +3648,7 @@ def get_voice_enabled(db: Session) -> bool:
     """Whether the mic / speech-to-text button shows in the chat input. Admin-
     controlled global toggle, defaults to enabled. Stored in app_settings as the
     string "true"/"false" (AppSetting.value is text)."""
-    row = db.query(AppSetting).get(VOICE_SETTING_KEY)
+    row = db.get(AppSetting, VOICE_SETTING_KEY)
     return row.value != "false" if row else True
 
 
@@ -3657,7 +3661,7 @@ def update_voice_setting(payload: VoiceSettingIn, current_user: User = Depends(r
     # Voice is an intentional platform-global cosmetic toggle (single app_settings
     # key, read globally incl. by the unauthenticated /auth/config) — so the WRITE
     # is restricted to the platform owner (super_admin), not per-org admins.
-    row = db.query(AppSetting).get(VOICE_SETTING_KEY)
+    row = db.get(AppSetting, VOICE_SETTING_KEY)
     if row:
         row.value = "true" if payload.enabled else "false"
     else:
@@ -3670,13 +3674,13 @@ SQL_PROMPT_SETTING_KEY = "sql_generation_system_prompt"
 
 
 def get_active_sql_prompt(db: Session, organization_id: int | None) -> str:
-    row = db.query(AppSetting).get(org_scoped_key(organization_id, SQL_PROMPT_SETTING_KEY))
+    row = db.get(AppSetting, org_scoped_key(organization_id, SQL_PROMPT_SETTING_KEY))
     return row.value if row else DEFAULT_SYSTEM_PROMPT
 
 
 @app.get("/settings/sql-prompt")
 def get_sql_prompt(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    row = db.query(AppSetting).get(org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY))
+    row = db.get(AppSetting, org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY))
     return {
         "prompt": row.value if row else DEFAULT_SYSTEM_PROMPT,
         "is_default": row is None,
@@ -3694,7 +3698,7 @@ def update_sql_prompt(payload: SqlPromptIn, current_user: User = Depends(require
     if not payload.prompt.strip():
         raise HTTPException(400, "Prompt can't be empty.")
     key = org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY)
-    row = db.query(AppSetting).get(key)
+    row = db.get(AppSetting, key)
     if row:
         row.value = payload.prompt
     else:
@@ -3706,7 +3710,7 @@ def update_sql_prompt(payload: SqlPromptIn, current_user: User = Depends(require
 
 @app.post("/settings/sql-prompt/reset")
 def reset_sql_prompt(current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    row = db.query(AppSetting).get(org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY))
+    row = db.get(AppSetting, org_scoped_key(current_user.organization_id, SQL_PROMPT_SETTING_KEY))
     if row:
         db.delete(row)
         db.commit()
@@ -3731,7 +3735,7 @@ def get_capture_all_llm_calls(db: Session) -> bool:
     globally rather than scrubbed after the grace window (see
     _sweep_llm_call_logs). Plain AppSetting key — NOT org-scoped — since it's a
     platform-owner decision, read/written only by super_admin."""
-    row = db.query(AppSetting).get(CAPTURE_ALL_LLM_CALLS_KEY)
+    row = db.get(AppSetting, CAPTURE_ALL_LLM_CALLS_KEY)
     return row is not None and row.value == "true"
 
 
@@ -3747,7 +3751,7 @@ def get_capture_all_llm_calls_setting(current_user: User = Depends(require_super
 @app.patch("/settings/capture-all-llm-calls")
 def update_capture_all_llm_calls_setting(payload: CaptureAllLlmCallsIn, current_user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
     value = "true" if payload.enabled else "false"
-    row = db.query(AppSetting).get(CAPTURE_ALL_LLM_CALLS_KEY)
+    row = db.get(AppSetting, CAPTURE_ALL_LLM_CALLS_KEY)
     if row:
         row.value = value
     else:
@@ -3834,7 +3838,7 @@ def audit_log_llm_calls(query_log_id: int, current_user: User = Depends(require_
     raw prompt/response text at all. prompt_text may contain schema and, for the
     summary call, sample result rows — see PRIVACY.md.
     """
-    log = db.query(QueryLog).get(query_log_id)
+    log = db.get(QueryLog, query_log_id)
     if not log:
         raise HTTPException(404, "Query not found")
     calls = (

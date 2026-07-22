@@ -1,0 +1,15 @@
+{"table_id": "1-10015132-11", "question": "What position does the player who played for butler cc (ks) play?", "sql": {"sel": 3, "conds": [[5, 0, "Butler CC (KS)"]], "agg": 0}}
+{"table_id": "1-10015132-11", "question": "How many schools did player number 3 play at?", "sql": {"sel": 5, "conds": [[1, 0, "3"]], "agg": 3}}
+{"table_id": "1-10295819-2", "question": "Name the minimum tiesplayed for 6 years", "sql": {"sel": 5, "conds": [[4, 0, 6]], "agg": 2}}
+{"table_id": "1-10706961-2", "question": "What is the highest Rd that Tom Sneva had the pole position in?", "sql": {"sel": 0, "conds": [[2, 0, "Tom Sneva"]], "agg": 1}}
+{"table_id": "2-10298595-1", "question": "Tell me the sum of year for 5th result", "sql": {"sel": 0, "conds": [[3, 0, "5th"]], "agg": 4}}
+{"table_id": "2-10776330-10", "question": "What was the average crowd size of games held at Glenferrie Oval?", "sql": {"sel": 5, "conds": [[4, 0, "glenferrie oval"]], "agg": 5}}
+{"table_id": "1-1046170-5", "question": "what's the\u00a0u.s. open cup status\u00a0for regular season\u00a0of 4th, atlantic division ", "sql": {"sel": 5, "conds": [[3, 0, "4th, Atlantic Division"]], "agg": 0}}
+{"table_id": "1-11214772-2", "question": "Which team was the second semi finalist in 2007?", "sql": {"sel": 6, "conds": [[0, 0, 2007]], "agg": 0}}
+{"table_id": "1-1132600-3", "question": "Which round had Michael Schumacher in the pole position, David Coulthard with the fastest lap, and McLaren - Mercedes as the winning constructor?", "sql": {"sel": 0, "conds": [[2, 0, "Michael Schumacher"], [3, 0, "David Coulthard"], [5, 0, "McLaren - Mercedes"]], "agg": 3}}
+{"table_id": "1-10812293-3", "question": "What was the score of the game on November 12?", "sql": {"sel": 3, "conds": [[1, 0, "November 12"]], "agg": 0}}
+{"table_id": "1-11542215-3", "question": "What is the vault score for the total of 56.635?", "sql": {"sel": 5, "conds": [[8, 0, "56.635"]], "agg": 0}}
+{"table_id": "1-11609814-1", "question": "what is the total number of\u00a0constancy\u00a0where\u00a0purity\u00a0is falling", "sql": {"sel": 4, "conds": [[5, 0, "falling"]], "agg": 3}}
+{"table_id": "1-11727969-1", "question": "what's the total number of\u00a0species in the peruvian amazon\u00a0with\u00a08411 species in the world\u00a0", "sql": {"sel": 3, "conds": [[1, 0, 8411]], "agg": 3}}
+{"table_id": "2-10098068-6", "question": "Tell me the average Rank for lossess less than 6 and wins less than 11 for michigan state", "sql": {"sel": 0, "conds": [[4, 2, 6], [3, 2, 11], [1, 0, "michigan state"]], "agg": 5}}
+{"table_id": "1-10975034-2", "question": "Which player from the 2004 CFL draft attended Wilfrid Laurier?", "sql": {"sel": 2, "conds": [[4, 0, "Wilfrid Laurier"]], "agg": 0}}

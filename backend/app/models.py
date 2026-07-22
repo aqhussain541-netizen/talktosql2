@@ -727,7 +727,7 @@ def _sweep_llm_call_logs():
             synchronize_session=False
         )
 
-        capture_all_row = db.query(AppSetting).get("capture_all_llm_calls")
+        capture_all_row = db.get(AppSetting, "capture_all_llm_calls")
         capture_all = capture_all_row is not None and capture_all_row.value == "true"
 
         if not capture_all:

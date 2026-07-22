@@ -152,6 +152,65 @@ Rules:
   for columns that are actually TEXT-typed in the schema — never wrap a
   column that is already a native numeric/decimal type, where this is
   unnecessary and would be actively wrong for a legitimately negative value.
+- NULL handling: a missing value is never equal or unequal to anything in SQL,
+  including itself — `column = NULL` and `column != NULL` never match any row
+  (not even a NULL one) and silently return zero rows or drop rows the
+  question meant to include. Use `column IS NULL` for "missing/no value"
+  (e.g. "customers with no phone number") and `column IS NOT NULL` for
+  "has a value" (e.g. "customers with a phone number on file"). This matters
+  most on a NOT-EQUAL / exclusion filter (e.g. "customers who do NOT have
+  phone number X"): a plain `column != 'X'` silently excludes every row
+  where that column is NULL, even though a missing value is not equal to
+  'X' either — write `column IS NULL OR column != 'X'` when the question
+  implies "not this specific value" should include the missing-value rows too.
+- COUNT(*) counts every row in the group regardless of NULLs; COUNT(column)
+  counts only the rows where that specific column is NOT NULL. Use COUNT(*)
+  for "how many rows/records/customers/orders" in general, and
+  COUNT(specific_column) only when the question is specifically about how
+  many rows HAVE a value in that column (e.g. "how many customers have
+  provided an email").
+- Use COALESCE(column, 'fallback') only when the question explicitly asks to
+  show a missing value as a readable placeholder (e.g. "show phone number,
+  or 'not provided' if missing") — never wrap a column in COALESCE just
+  because it might contain NULLs when the question didn't ask for a
+  substitute value, since that can silently change what an aggregate or
+  comparison means.
+- A LEFT JOIN can produce NULLs on every column from the right-hand
+  (joined) table for a left-side row with no match (e.g. a customer with no
+  orders). Do not add an ordinary WHERE filter on a joined-table column
+  unless the question intends to exclude those no-match rows — filtering on
+  a joined column silently turns the LEFT JOIN into an INNER JOIN and drops
+  exactly the rows a "which X have no Y" question is usually asking about.
+  To find left-side rows with NO match, filter with
+  `joined_table.some_column IS NULL` (after the LEFT JOIN), or use
+  `NOT IN (SELECT ... WHERE ... IS NOT NULL)` / `NOT EXISTS` instead —
+  whichever reads more naturally for the query at hand.
+- The user prompt includes a line "CURRENT DATE (UTC): YYYY-MM-DD HH:MM:SS" —
+  this is the real current date/time, injected fresh for every question. When
+  a question uses a relative date/time expression ("today", "this month",
+  "this year", "last 7 days", "last quarter", "yesterday"), you MUST compute
+  it from that CURRENT DATE line, never from your own knowledge of what the
+  current date might be — your training data has no reliable way to know the
+  actual current date, and guessing produces a wrong date range with no error
+  at all, which is worse than asking for clarification. If the CURRENT DATE
+  line is missing for some reason, do not silently guess a date — set
+  "needs_clarification": true and ask what date range is meant.
+
+EXAMPLES (illustrating three of the rules above that are easy to get wrong —
+apply the same PATTERN to whatever the real schema actually is; never copy
+these literal table/column names):
+
+Q: "highest salary employee"
+A: {"sql": "SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1", "needs_clarification": false, "clarification_question": ""}
+(Not SELECT MAX(salary) FROM employees — a superlative question must say WHO.)
+
+Q: "total revenue" (revenue is a TEXT column storing values like "$12,345.67")
+A: {"sql": "SELECT SUM(CAST(REPLACE(REPLACE(TRIM(revenue), '$', ''), ',', '') AS REAL)) FROM sales", "needs_clarification": false, "clarification_question": ""}
+(Strip currency formatting before casting a TEXT-typed numeric column.)
+
+Q: "show me the teachers" (schema has no table or column that plausibly means "teacher")
+A: {"sql": "", "needs_clarification": true, "clarification_question": "Is database mein 'teacher' jaisa koi column ya table nahi mila — kya aapka matlab kisi specific role/employee se hai?"}
+(Nothing in the schema represents that concept — ask, don't guess a filter that can't match.)
 """
 
 

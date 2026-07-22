@@ -11,7 +11,7 @@ import random
 import sqlite3
 
 from app.models import (
-    SessionLocal, User, Connection, ScheduledReport, ScheduledReportRun,
+    SessionLocal, User, Connection, Organization, ScheduledReport, ScheduledReportRun,
     AccessRule, UserIdentityMap, ConnectionAccess,
 )
 from app.auth import hash_password
@@ -392,7 +392,7 @@ def test_channel_both_partial_failure(client, tmp_path, monkeypatch):
 
     from app.whatsapp_sender import WhatsAppDeliveryError
 
-    def _wa(to_number, body):
+    def _wa(to_number, body, from_number=None):
         raise WhatsAppDeliveryError("twilio down")
 
     monkeypatch.setattr("app.whatsapp_sender.send_whatsapp", _wa)
@@ -407,3 +407,65 @@ def test_channel_both_partial_failure(client, tmp_path, monkeypatch):
     assert email_sent == ["ok@x.com"]
     assert summary["failed"] == 1
     assert _report_row(rid).last_status == "delivery_failed"
+
+
+def test_whatsapp_delivery_uses_reports_own_org_number(client, tmp_path, monkeypatch):
+    """
+    Regression: an org that has registered its own dedicated Twilio number
+    (Organization.whatsapp_number, used to route INBOUND messages to the right
+    connection — see main._resolve_whatsapp_connection) must have its
+    scheduled reports sent OUT from that same number, not the platform-wide
+    default. Otherwise a customer who replies to the report gets fail-safe
+    rejected instead of routed back to their own org.
+    """
+    db = SessionLocal()
+    try:
+        org = Organization(name="Acme", slug=f"acme-{random.randint(1, 10**9)}", whatsapp_number="+19998887777")
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+        org_id = org.id
+    finally:
+        db.close()
+
+    path = _mk_customer_db(tmp_path)
+    uid, _ = _mk_user(org_id=org_id)
+    cid = _mk_connection(uid, path, org_id=org_id)
+    now = datetime.datetime.utcnow()
+    rid = _mk_report(uid, cid, org_id=org_id, next_run_at=now - datetime.timedelta(minutes=1),
+                     channel="whatsapp", recipient_whatsapp="+15550009999")
+
+    monkeypatch.setattr("app.main.generate_sql", _fake_generate_sql_factory("SELECT id, amount FROM sales"))
+    calls = []
+
+    def _wa(to_number, body, from_number=None):
+        calls.append((to_number, from_number))
+
+    monkeypatch.setattr("app.whatsapp_sender.send_whatsapp", _wa)
+
+    db = SessionLocal()
+    try:
+        summary = scheduler.run_due_reports(db, now)
+    finally:
+        db.close()
+
+    try:
+        assert summary["delivered"] == 1
+        assert calls == [("+15550009999", "+19998887777")]
+    finally:
+        # This is the only test in the suite that gives an Organization a real
+        # whatsapp_number — leaving it in the shared test DB would flip
+        # _resolve_whatsapp_connection's any_routing_configured to True for
+        # every test that runs after this one in the same pytest session
+        # (including unrelated tests in test_whatsapp.py that assume no org
+        # has configured routing yet), so clean it up rather than leak it.
+        db = SessionLocal()
+        try:
+            db.query(ScheduledReportRun).filter(ScheduledReportRun.scheduled_report_id == rid).delete(synchronize_session=False)
+            db.query(ScheduledReport).filter(ScheduledReport.id == rid).delete(synchronize_session=False)
+            db.query(Connection).filter(Connection.id == cid).delete(synchronize_session=False)
+            db.query(User).filter(User.id == uid).delete(synchronize_session=False)
+            db.query(Organization).filter(Organization.id == org_id).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
