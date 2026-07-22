@@ -21,7 +21,7 @@ def get_schema(db: Session, connection_id: int, engine, force_refresh: bool = Fa
     """
     from app.schema_fetcher import fetch_schema  # local import: avoids a circular import at module load time
 
-    cached = db.query(SchemaCache).get(connection_id)
+    cached = db.get(SchemaCache, connection_id)
     if cached and not force_refresh:
         age_minutes = (datetime.datetime.utcnow() - cached.fetched_at).total_seconds() / 60
         if age_minutes < settings.METADATA_CACHE_TTL_MINUTES:
@@ -47,7 +47,7 @@ def get_row_counts(db: Session, connection_id: int, engine, force_refresh: bool 
     """
     from app.query_executor import estimate_table_row_counts
 
-    cached = db.query(SchemaCache).get(connection_id)
+    cached = db.get(SchemaCache, connection_id)
     if cached and cached.row_counts_json and not force_refresh:
         age_minutes = (datetime.datetime.utcnow() - cached.fetched_at).total_seconds() / 60
         if age_minutes < settings.METADATA_CACHE_TTL_MINUTES:
@@ -68,7 +68,7 @@ def get_row_counts(db: Session, connection_id: int, engine, force_refresh: bool 
 def invalidate(db: Session, connection_id: int):
     """Called when a connection is deleted, or when an admin wants to force a
     clean re-fetch on the next query without waiting for the TTL to expire."""
-    cached = db.query(SchemaCache).get(connection_id)
+    cached = db.get(SchemaCache, connection_id)
     if cached:
         db.delete(cached)
         db.commit()

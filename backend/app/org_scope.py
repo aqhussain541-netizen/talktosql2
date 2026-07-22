@@ -19,7 +19,7 @@ def get_owned_connection(connection_id: int, current_user: User, db: Session) ->
     to another org exists, same IDOR posture used elsewhere in this codebase
     (see tests/test_idor.py).
     """
-    connection = db.query(Connection).get(connection_id)
+    connection = db.get(Connection, connection_id)
     if not connection:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Connection not found")
     if current_user.role != "super_admin" and connection.organization_id != current_user.organization_id:
@@ -29,7 +29,7 @@ def get_owned_connection(connection_id: int, current_user: User, db: Session) ->
 
 def get_owned_user(user_id: int, current_user: User, db: Session) -> User:
     """Same pattern as get_owned_connection, for endpoints that manage another user's account."""
-    user = db.query(User).get(user_id)
+    user = db.get(User, user_id)
     if not user:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
     if current_user.role != "super_admin" and user.organization_id != current_user.organization_id:

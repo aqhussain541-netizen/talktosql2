@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard, RefreshCw, Clock } from "lucide-react";
+import { Database, ChevronDown, ChevronRight, Table2, Lock, Send, Download, BarChart3, LineChart, PieChart, Table as TableIcon, Circle, CheckCircle2, Plus, MessageSquare, ShieldCheck, Cpu, SlidersHorizontal, FileClock, Trash2, Loader2, AlertCircle, Users, Pencil, ThumbsUp, ThumbsDown, Menu, X, Mic, KeyRound, LogOut, LayoutDashboard, RefreshCw, Clock, Sparkles } from "lucide-react";
 import { api, getToken, setToken, getStoredUser, setStoredUser, API_BASE } from "./api";
 
 const palette = {
@@ -2842,6 +2842,78 @@ function OrganizationRow({ org, onUpdated }) {
   );
 }
 
+// Lightweight guided setup nudge for a brand-new admin — reuses data other
+// cards already fetch independently (relationships/glossary are per-
+// connection, so this makes its own small read-only calls rather than lifting
+// that state up). Purely a nudge: never blocks anything, dismissible, and
+// hides itself once every step is done or the admin dismisses it.
+function OnboardingChecklist({ connections, activeConnectionId, onAddConnection }) {
+  const [relCount, setRelCount] = useState(null);
+  const [glossaryCount, setGlossaryCount] = useState(null);
+  const [dismissed, setDismissed] = useState(() => localStorage.getItem("qf_onboarding_dismissed") === "1");
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeConnectionId) { setRelCount(0); setGlossaryCount(0); return; }
+    (async () => {
+      try {
+        const [rels, terms] = await Promise.all([
+          api.listRelationships(activeConnectionId),
+          api.listGlossaryTerms(activeConnectionId),
+        ]);
+        if (!cancelled) { setRelCount(rels.length); setGlossaryCount(terms.length); }
+      } catch {
+        if (!cancelled) { setRelCount(0); setGlossaryCount(0); }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeConnectionId]);
+
+  if (dismissed) return null;
+
+  const hasConnection = connections.length > 0;
+  const hasRelationships = (relCount || 0) > 0;
+  const hasGlossary = (glossaryCount || 0) > 0;
+  if (hasConnection && hasRelationships && hasGlossary) return null;
+
+  const scrollTo = (id) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+
+  const steps = [
+    { done: hasConnection, label: "Connect your database", onGo: onAddConnection },
+    { done: hasRelationships, label: "Analyze table relationships (free, no LLM call)", onGo: () => scrollTo("onboard-relationships"), disabled: !hasConnection },
+    { done: hasGlossary, label: "Build your business glossary", onGo: () => scrollTo("onboard-glossary"), disabled: !hasConnection },
+  ];
+
+  return (
+    <SectionCard
+      title="Get started"
+      icon={<Sparkles size={14} color={palette.amber} />}
+      action={
+        <button
+          onClick={() => { localStorage.setItem("qf_onboarding_dismissed", "1"); setDismissed(true); }}
+          style={{ background: "transparent", border: "none", color: palette.textSecondary, fontSize: 11, cursor: "pointer" }}
+        >
+          Dismiss
+        </button>
+      }
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+        {steps.map((s, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: s.done ? palette.textSecondary : palette.textPrimary }}>
+              {s.done ? <CheckCircle2 size={14} color={palette.teal} /> : <Circle size={14} color={palette.textSecondary} />}
+              <span style={{ textDecoration: s.done ? "line-through" : "none" }}>{s.label}</span>
+            </div>
+            {!s.done && (
+              <PillButton tone="amber" disabled={s.disabled} onClick={s.onGo}>Go</PillButton>
+            )}
+          </div>
+        ))}
+      </div>
+    </SectionCard>
+  );
+}
+
 function AdminView({ connections, refreshConnections, activeConnectionId, activeSchema, voiceEnabled, setVoiceEnabled, currentUser }) {
   const [showAddConn, setShowAddConn] = useState(false);
   const [showAddUser, setShowAddUser] = useState(false);
@@ -2984,6 +3056,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
       <div style={{ maxWidth: 860, margin: "0 auto" }}>
         <div style={{ fontSize: 18, fontWeight: 600, color: palette.textPrimary, marginBottom: 2, fontFamily: "'JetBrains Mono', monospace" }}>Admin</div>
         <div style={{ fontSize: 12.5, color: palette.textSecondary, marginBottom: 20 }}>Connections, users and rules — all from here, live.</div>
+
+        <OnboardingChecklist connections={connections} activeConnectionId={activeConnectionId} onAddConnection={() => setShowAddConn(true)} />
 
         <SectionCard title="Features" icon={<Mic size={14} color={palette.amber} />}>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: palette.textPrimary, cursor: "pointer" }}>
@@ -3305,9 +3379,13 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
 
         <SemanticLayerCard activeConnectionId={activeConnectionId} />
 
-        <RelationshipAnalyzerCard activeConnectionId={activeConnectionId} />
+        <div id="onboard-relationships">
+          <RelationshipAnalyzerCard activeConnectionId={activeConnectionId} />
+        </div>
 
-        <BusinessGlossaryCard activeConnectionId={activeConnectionId} schema={activeSchema} />
+        <div id="onboard-glossary">
+          <BusinessGlossaryCard activeConnectionId={activeConnectionId} schema={activeSchema} />
+        </div>
 
         <BusinessMetricsCard activeConnectionId={activeConnectionId} schema={activeSchema} />
 
