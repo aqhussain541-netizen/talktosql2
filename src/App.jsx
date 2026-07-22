@@ -462,7 +462,7 @@ function SaveToDashboard({ msg }) {
   const [dashboards, setDashboards] = useState([]);
   const [selectedId, setSelectedId] = useState("");
   const [newName, setNewName] = useState("");
-  const [title, setTitle] = useState((msg.text || "Saved result").slice(0, 120));
+  const [title, setTitle] = useState((msg.question || msg.text || "Saved result").slice(0, 120));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [savedNote, setSavedNote] = useState("");
@@ -1541,11 +1541,27 @@ function LoginScreen({ onAuthed, notice }) {
   );
 }
 
-function UserRoleRow({ user, onUpdated, canGrantOrgAdmin, orgName, showOrgColumn }) {
+function UserRoleRow({ user, onUpdated, canGrantOrgAdmin, orgName, showOrgColumn, currentUserId, currentUserRole }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(user.group);
   const [savingRole, setSavingRole] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingStatus, setSavingStatus] = useState(false);
+
+  const isSelf = user.id === currentUserId;
+  // Mirrors the backend's own rule (main.py update_user_status): only a
+  // super_admin may disable another super_admin's account.
+  const canToggleStatus = !isSelf && (user.role !== "super_admin" || currentUserRole === "super_admin");
+
+  const toggleStatus = async () => {
+    setSavingStatus(true);
+    try {
+      await api.updateUserStatus(user.id, !user.is_active);
+      onUpdated();
+    } finally {
+      setSavingStatus(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -1613,6 +1629,16 @@ function UserRoleRow({ user, onUpdated, canGrantOrgAdmin, orgName, showOrgColumn
         ) : (
           <span style={{ fontSize: 10.5, color: palette.amber }}>super_admin</span>
         )}
+      </td>
+      <td style={{ padding: "9px 10px" }}>
+        <PillButton
+          tone={user.is_active ? "default" : "amber"}
+          onClick={canToggleStatus ? toggleStatus : undefined}
+          disabled={!canToggleStatus || savingStatus}
+          title={isSelf ? "You can't disable your own account" : undefined}
+        >
+          {savingStatus ? "…" : user.is_active ? "Active" : "Disabled"}
+        </PillButton>
       </td>
       <td style={{ padding: "9px 10px", textAlign: "right" }}>
         {!editing && <PillButton onClick={() => setEditing(true)}><Pencil size={11} /></PillButton>}
@@ -3067,6 +3093,7 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                   {isSuperAdminUser(currentUser) && <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Organization</th>}
                   <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Group</th>
                   <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Role</th>
+                  <th style={{ textAlign: "left", padding: "6px 10px", fontSize: 10.5, color: palette.textSecondary, fontWeight: 500 }}>Status</th>
                   <th></th>
                 </tr>
               </thead>
@@ -3079,6 +3106,8 @@ function AdminView({ connections, refreshConnections, activeConnectionId, active
                     onUpdated={loadUsers}
                     orgName={orgById[u.organization_id]}
                     showOrgColumn={isSuperAdminUser(currentUser)}
+                    currentUserId={currentUser.id}
+                    currentUserRole={currentUser.role}
                   />
                 ))}
               </tbody>
@@ -3562,10 +3591,12 @@ function DashboardDetail({ dashboardId, onBack, isMobile }) {
 function DashboardTileCard({ dashboardId, tile, onRemove }) {
   // Dashboards store no result data at rest — the parent's tile object always
   // has empty columns/rows for a refreshable tile. This component fetches its
-  // OWN live data (on mount, and on every manual refresh/edit) and holds it
-  // locally, applying the API response DIRECTLY rather than triggering a
-  // parent board reload — a reload would just show the (always-empty) stored
-  // snapshot again and wipe out the data just fetched.
+  // OWN live data (only on an explicit Refresh/edit-question click, never
+  // automatically on open — a board with many tiles would otherwise fire that
+  // many live queries against the customer's database just from being viewed)
+  // and holds it locally, applying the API response DIRECTLY rather than
+  // triggering a parent board reload — a reload would just show the
+  // (always-empty) stored snapshot again and wipe out the data just fetched.
   const [data, setData] = useState({ columns: tile.columns, rows: tile.rows, visualization: tile.visualization, question: tile.question });
   const [busy, setBusy] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
@@ -3588,14 +3619,6 @@ function DashboardTileCard({ dashboardId, tile, onRemove }) {
       setLoadedOnce(true);
     }
   }
-
-  useEffect(() => {
-    // Auto-load on open: fetch live data the moment a refreshable tile is
-    // shown, instead of requiring a manual click every time the board opens.
-    // The manual Refresh button below still works for an on-demand re-fetch.
-    if (tile.refreshable) doRefresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tile.id]);
 
   async function saveQuestion() {
     if (!questionDraft.trim()) {
@@ -3654,6 +3677,10 @@ function DashboardTileCard({ dashboardId, tile, onRemove }) {
       {tileError && <div style={{ fontSize: 10.5, color: palette.danger, marginBottom: 8 }}>{tileError}</div>}
       {tile.refreshable && busy && !loadedOnce ? (
         <div style={{ color: palette.textSecondary, fontSize: 12, padding: "8px 0" }}>Loading…</div>
+      ) : tile.refreshable && !loadedOnce ? (
+        <div style={{ color: palette.textSecondary, fontSize: 12, padding: "8px 0", textAlign: "center" }}>
+          Click <RefreshCw size={11} style={{ verticalAlign: "middle" }} /> Refresh above to load this tile's data.
+        </div>
       ) : (
         <ResultTable columns={data.columns} rows={data.rows} visualization={data.visualization} />
       )}
@@ -4017,6 +4044,7 @@ export default function App() {
       } else {
         setMessages((m) => [...m, {
           role: "assistant",
+          question,
           text: res.summary || summarizeResultClientSide(res.columns, res.rows),
           sql: res.sql,
           columns: res.columns,

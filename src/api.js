@@ -97,6 +97,8 @@ export const api = {
     request(`/users/${userId}/group`, { method: "PATCH", body: JSON.stringify({ group }) }),
   updateUserRole: (userId, role) =>
     request(`/users/${userId}/role`, { method: "PATCH", body: JSON.stringify({ role }) }),
+  updateUserStatus: (userId, isActive) =>
+    request(`/users/${userId}/status`, { method: "PATCH", body: JSON.stringify({ is_active: isActive }) }),
   createUser: (data) => request("/users", { method: "POST", body: JSON.stringify(data) }),
   listIdentityMaps: (connectionId) => request(`/identity-map/${connectionId}`),
   addIdentityMap: (data) => request("/identity-map", { method: "POST", body: JSON.stringify(data) }),

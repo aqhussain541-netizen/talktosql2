@@ -1336,10 +1336,16 @@ def delete_connection(connection_id: int, current_user: User = Depends(require_a
 def refresh_schema(connection_id: int, current_user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Forces a fresh schema fetch, bypassing the Metadata Store's cache — use
     this after altering the customer's DB structure (new table/column added)
-    rather than waiting for METADATA_CACHE_TTL_MINUTES to expire on its own."""
+    rather than waiting for METADATA_CACHE_TTL_MINUTES to expire on its own.
+
+    Also clears this connection's query cache — a cached SQL query was
+    generated against the OLD schema shape, and letting it survive means a
+    real fix here would silently do nothing until the cache's TTL happens to
+    expire on its own."""
     conn = get_owned_connection(connection_id, current_user, db)
     engine = engine_for_connection(conn)
     schema = metadata_store.get_schema(db, connection_id, engine, force_refresh=True)
+    clear_cache(db, connection_id)
     return {"refreshed": True, "table_count": len(schema)}
 
 
@@ -1466,6 +1472,10 @@ def review_relationship(relationship_id: int, payload: RelationshipReviewIn, cur
     get_owned_connection(r.connection_id, current_user, db)
     r.status = payload.status
     db.commit()
+    # A confirmed/rejected relationship changes what the LLM is told about
+    # this connection's joins — a cached SQL query predates that and must not
+    # keep being served as if nothing changed.
+    clear_cache(db, r.connection_id)
     return _relationship_out(r)
 
 
@@ -1532,6 +1542,10 @@ def review_table_description(description_id: int, payload: TableDescriptionRevie
     if payload.description is not None and payload.description.strip():
         td.description = payload.description.strip()
     db.commit()
+    # Confirmed table descriptions feed the LLM's semantic context — see the
+    # relationship review endpoint's cache-clear for why a stale cache can't
+    # be allowed to survive this.
+    clear_cache(db, td.connection_id)
     return _table_description_out(td)
 
 
@@ -2702,6 +2716,9 @@ def add_glossary_term(payload: GlossaryTermIn, current_user: User = Depends(requ
     )
     db.add(gt)
     db.commit()
+    # A new confirmed term changes what the LLM is told about this
+    # connection's vocabulary — see review_relationship's cache-clear comment.
+    clear_cache(db, payload.connection_id)
     return _glossary_out(gt)
 
 
@@ -2717,6 +2734,7 @@ def update_glossary_term(term_id: int, payload: GlossaryTermIn, current_user: Us
     gt.column_name = payload.column_name
     gt.description = payload.description
     db.commit()
+    clear_cache(db, gt.connection_id)
     return _glossary_out(gt)
 
 
@@ -2734,6 +2752,7 @@ def review_glossary_term(term_id: int, payload: GlossaryReviewIn, current_user: 
     get_owned_connection(gt.connection_id, current_user, db)
     gt.status = payload.status
     db.commit()
+    clear_cache(db, gt.connection_id)
     return _glossary_out(gt)
 
 
@@ -2743,8 +2762,10 @@ def delete_glossary_term(term_id: int, current_user: User = Depends(require_admi
     if not gt:
         raise HTTPException(404, "Glossary term not found")
     get_owned_connection(gt.connection_id, current_user, db)
+    connection_id = gt.connection_id
     db.delete(gt)
     db.commit()
+    clear_cache(db, connection_id)
     return {"deleted": True}
 
 
@@ -2823,6 +2844,9 @@ def add_metric(payload: MetricIn, current_user: User = Depends(require_admin), d
     )
     db.add(m)
     db.commit()
+    # A new confirmed metric changes what canonical formula the LLM is told to
+    # reuse — see review_relationship's cache-clear comment.
+    clear_cache(db, payload.connection_id)
     return _metric_out(m)
 
 
@@ -2849,6 +2873,7 @@ def update_metric(metric_id: int, payload: MetricIn, current_user: User = Depend
     m.table_name = payload.table_name
     m.description = description
     db.commit()
+    clear_cache(db, m.connection_id)
     return _metric_out(m)
 
 
@@ -2862,6 +2887,7 @@ def review_metric(metric_id: int, payload: MetricReviewIn, current_user: User = 
     get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
     m.status = payload.status
     db.commit()
+    clear_cache(db, m.connection_id)
     return _metric_out(m)
 
 
@@ -2871,8 +2897,10 @@ def delete_metric(metric_id: int, current_user: User = Depends(require_admin), d
     if not m:
         raise HTTPException(404, "Metric not found")
     get_owned_connection(m.connection_id, current_user, db)  # fetch-then-ownership
+    connection_id = m.connection_id
     db.delete(m)
     db.commit()
+    clear_cache(db, connection_id)
     return {"deleted": True}
 
 
