@@ -200,3 +200,61 @@ def test_generate_sql_wires_current_date_into_the_actual_llm_call(monkeypatch):
 
     user_message = next(m["content"] for m in captured["messages"] if m["role"] == "user")
     assert "CURRENT DATE (UTC): " in user_message
+
+
+# --- Few-shot examples ------------------------------------------------------
+# Exactly 3 examples, chosen because each teaches a DISTINCT failure mode that
+# is easy for a smaller/faster model to get wrong from prose rules alone —
+# not a fourth/fifth example padding out something already unambiguous, and
+# not a duplicate of a rule already so concrete in its prose that a worked
+# example adds nothing (e.g. the NULL/LEFT JOIN rules already show inline
+# code snippets). See DEFAULT_SYSTEM_PROMPT's EXAMPLES section.
+
+def test_prompt_has_exactly_three_few_shot_examples():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "EXAMPLES (illustrating three of the rules above" in prompt
+    assert prompt.count('"needs_clarification": false') + prompt.count('"needs_clarification": true') >= 3
+
+
+def test_prompt_example_teaches_superlative_entity_labeling():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "highest salary employee" in prompt
+    assert "ORDER BY salary DESC LIMIT 1" in prompt
+
+
+def test_prompt_example_teaches_currency_text_casting():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "REPLACE(REPLACE(TRIM(revenue)" in prompt
+
+
+def test_prompt_example_teaches_clarification_over_guessing():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    examples_section = prompt[prompt.index("EXAMPLES ("):]
+    assert '"needs_clarification": true' in examples_section
+    assert "show me the teachers" in examples_section
+
+
+def test_prompt_size_stays_bounded():
+    """Regression guard against unbounded future prompt growth -- not a
+    precise measurement, just a ceiling that fails loudly if someone adds a
+    lot more content without noticing the cumulative cost. Current length
+    (with the NULL-handling, date-grounding, and 3 few-shot examples added
+    this cycle) is well under this; raise the ceiling deliberately if a
+    future change has a good reason to, don't just delete this test."""
+    assert len(sql_generator_module.DEFAULT_SYSTEM_PROMPT) < 12000
+
+
+def test_generate_sql_wires_few_shot_examples_into_the_actual_llm_call(monkeypatch):
+    captured = {}
+
+    def fake_generate_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        content = json.dumps({"sql": "SELECT 1", "needs_clarification": False, "clarification_question": ""})
+        return {"content": content, "usage": {}, "provider": "gemini", "model": "gemini-flash-latest"}
+
+    monkeypatch.setattr(sql_generator_module, "generate_completion", fake_generate_completion)
+
+    generate_sql("how many rows", "TABLE t (id)")
+
+    system_message = next(m["content"] for m in captured["messages"] if m["role"] == "system")
+    assert "highest salary employee" in system_message

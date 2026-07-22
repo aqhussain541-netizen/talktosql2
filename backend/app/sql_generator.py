@@ -195,6 +195,22 @@ Rules:
   at all, which is worse than asking for clarification. If the CURRENT DATE
   line is missing for some reason, do not silently guess a date — set
   "needs_clarification": true and ask what date range is meant.
+
+EXAMPLES (illustrating three of the rules above that are easy to get wrong —
+apply the same PATTERN to whatever the real schema actually is; never copy
+these literal table/column names):
+
+Q: "highest salary employee"
+A: {"sql": "SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1", "needs_clarification": false, "clarification_question": ""}
+(Not SELECT MAX(salary) FROM employees — a superlative question must say WHO.)
+
+Q: "total revenue" (revenue is a TEXT column storing values like "$12,345.67")
+A: {"sql": "SELECT SUM(CAST(REPLACE(REPLACE(TRIM(revenue), '$', ''), ',', '') AS REAL)) FROM sales", "needs_clarification": false, "clarification_question": ""}
+(Strip currency formatting before casting a TEXT-typed numeric column.)
+
+Q: "show me the teachers" (schema has no table or column that plausibly means "teacher")
+A: {"sql": "", "needs_clarification": true, "clarification_question": "Is database mein 'teacher' jaisa koi column ya table nahi mila — kya aapka matlab kisi specific role/employee se hai?"}
+(Nothing in the schema represents that concept — ask, don't guess a filter that can't match.)
 """
 
 
