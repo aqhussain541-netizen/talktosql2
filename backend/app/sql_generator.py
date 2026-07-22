@@ -185,6 +185,16 @@ Rules:
   `joined_table.some_column IS NULL` (after the LEFT JOIN), or use
   `NOT IN (SELECT ... WHERE ... IS NOT NULL)` / `NOT EXISTS` instead —
   whichever reads more naturally for the query at hand.
+- The user prompt includes a line "CURRENT DATE (UTC): YYYY-MM-DD HH:MM:SS" —
+  this is the real current date/time, injected fresh for every question. When
+  a question uses a relative date/time expression ("today", "this month",
+  "this year", "last 7 days", "last quarter", "yesterday"), you MUST compute
+  it from that CURRENT DATE line, never from your own knowledge of what the
+  current date might be — your training data has no reliable way to know the
+  actual current date, and guessing produces a wrong date range with no error
+  at all, which is worse than asking for clarification. If the CURRENT DATE
+  line is missing for some reason, do not silently guess a date — set
+  "needs_clarification": true and ask what date range is meant.
 """
 
 

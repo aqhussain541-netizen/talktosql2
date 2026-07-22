@@ -168,3 +168,35 @@ def test_generate_sql_passes_through_left_join_is_null_query(monkeypatch):
         "SELECT c.id, c.name FROM customers c LEFT JOIN orders o "
         "ON o.customer_id = c.id WHERE o.id IS NULL"
     )
+
+
+# --- Date/timezone grounding prompt rule -----------------------------------
+# The actual current-date injection is prompt_builder.build_messages's job
+# (see test_prompt_builder.py for that) -- what belongs here is (1) the
+# system prompt actually instructing the model to use it, and (2) proving
+# generate_sql's real call into build_messages results in that CURRENT DATE
+# line reaching generate_completion, not just that the two pieces exist in
+# isolation.
+
+def test_prompt_instructs_grounding_relative_dates_to_current_date_line():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "CURRENT DATE" in prompt
+    # the missing-date fallback should appear somewhere after the rule starts
+    assert "needs_clarification" in prompt[prompt.index("CURRENT DATE"):]
+
+
+def test_generate_sql_wires_current_date_into_the_actual_llm_call(monkeypatch):
+    captured = {}
+
+    def fake_generate_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        content = json.dumps({"sql": "SELECT SUM(amt) FROM sales WHERE month = 'this'",
+                               "needs_clarification": False, "clarification_question": ""})
+        return {"content": content, "usage": {}, "provider": "gemini", "model": "gemini-flash-latest"}
+
+    monkeypatch.setattr(sql_generator_module, "generate_completion", fake_generate_completion)
+
+    generate_sql("sales this month", "TABLE sales (id, amt, month)")
+
+    user_message = next(m["content"] for m in captured["messages"] if m["role"] == "user")
+    assert "CURRENT DATE (UTC): " in user_message
