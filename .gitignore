@@ -28,6 +28,11 @@ backend/.env
 backend/*.log
 backend/debug_log_export.txt
 
+# Benchmark suite: fixture databases rebuilt fresh on every run -- see
+# backend/benchmarks/README.md. Never real customer data.
+backend/benchmarks/benchmark_fixture.db
+backend/benchmarks/external/_fixture_cache/
+
 # docker-compose secrets (copy .env.example -> .env and fill in real values)
 .env
 

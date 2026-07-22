@@ -17,6 +17,23 @@ Entry shape:
     order_matters         -- True only for ranking/window-function questions
                              where row ORDER is itself part of the answer
                              ("top 3" implies a sequence, not just a set)
+    source                -- always "synthetic" here. Distinguishes this
+                             dataset's entries from the external-benchmark
+                             adapters' entries (benchmarks/external/) once
+                             benchmarks/loader.py combines them -- see that
+                             module for why (Synthetic/Public/Combined
+                             reports in report.py key off this field).
+    db_path                -- always None here: every entry in this file
+                             shares the one fixture_schema.py fixture, built
+                             once per run rather than per-entry.
+    schema_text            -- always None here, meaning "use the caller's
+                             default (fixture_schema.SCHEMA_TEXT)" -- only
+                             the external adapters need a per-entry value,
+                             since each of their questions targets a
+                             different source database.
+    has_execution_data     -- always True here: the synthetic fixture always
+                             has real seeded rows, so result_correctness is
+                             always meaningful to compute.
 
 Every expected_sql in this file is verified (see verify_dataset() at the
 bottom, and run it directly: `python3 -m benchmarks.dataset`) to actually
@@ -37,6 +54,7 @@ def _q(id, category, question, expected_sql=None, expects_clarification=False, o
         "id": id, "category": category, "question": question,
         "expected_sql": expected_sql, "expects_clarification": expects_clarification,
         "order_matters": order_matters,
+        "source": "synthetic", "db_path": None, "schema_text": None, "has_execution_data": True,
     }
 
 

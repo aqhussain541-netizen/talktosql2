@@ -19,11 +19,60 @@ LLM/network dependency, which is a normal part of the `tests/` suite).
 | File | Purpose |
 |---|---|
 | `fixture_schema.py` | Builds a small, realistic, fully-deterministic SQLite database (8 tables: departments, employees, customers, categories, products, orders, order_items, reviews) with real NULLs, real dates, real multi-table relationships — everything the dataset needs to have a genuine right answer. |
-| `dataset.py` | 211 questions across all 14 required categories. Every `expected_sql` is checked to actually execute against the fixture via `verify_dataset()` — run `python3 -m benchmarks.dataset` any time to re-check this. |
+| `dataset.py` | 211 synthetic questions across all 14 required categories. Every `expected_sql` is checked to actually execute against the fixture via `verify_dataset()` — run `python3 -m benchmarks.dataset` any time to re-check this. |
+| `external/` | Adapters that convert three public text-to-SQL benchmark datasets (Spider, BIRD, WikiSQL) into this suite's own entry format — see "External public benchmarks" below. |
+| `loader.py` | Combines `dataset.py`'s synthetic entries with whichever `external/` adapters are requested into one list, behind `load_entries(sources)` — this is what `run_benchmark.py`'s `--source` flag drives. |
 | `comparator.py` | Execution-based correctness — compares what two queries **return**, not their SQL text (the same principle Spider/BIRD-style text-to-SQL benchmarks use). Column order and row order are both treated as insignificant unless the question is a ranking question, where row order **is** the answer. |
-| `run_benchmark.py` | The runner. Calls the real `generate_sql` for each question, validates and executes the result against the fixture, and records everything. |
-| `report.py` | Turns a results file into the summary report (accuracy, execution success, clarification accuracy, latency, tokens — overall and per category). |
-| `results/` | Where run outputs land (`run_<label>.json`). Not gitignored — keep a run here any time you want a permanent baseline to diff future runs against. |
+| `run_benchmark.py` | The runner. Calls the real `generate_sql` for each question, validates and executes the result against that question's own fixture, and records everything. |
+| `report.py` | Turns a results file into the summary report — Accuracy, SQL Validity, Execution Accuracy, Clarification Accuracy, average latency/tokens, and a Failure Categories breakdown, both overall and per category — plus, when the results file spans more than one dataset, separate **Synthetic / Public / Combined** report sections (see below). |
+| `results/` | Where run outputs land (`run_<label>.json`). Not gitignored — keep a run here any time you want a permanent baseline to diff future runs against. Fixture `.db` files themselves (`benchmark_fixture.db`, `external/_fixture_cache/`) ARE gitignored — they're rebuilt fresh from code/sample data every run. |
+
+## External public benchmarks (Spider / BIRD / WikiSQL)
+
+`external/` adds three adapters that convert a slice of well-known public
+text-to-SQL benchmarks into the exact entry shape `dataset.py` already uses,
+so they run through the identical `run_benchmark.py` → `report.py` pipeline.
+**What's real data varies per dataset** — this environment's network policy
+allows plain `raw.githubusercontent.com` file fetches but blocks GitHub
+Pages sites and Hugging Face, which is where each dataset actually hosts
+its row-level data:
+
+| Dataset | Questions | Real data? | `has_execution_data` | Why |
+|---|---|---|---|---|
+| **Spider** | 15 (`SPIDER-01`..`15`, 2 real databases: `concert_singer`, `pets_1`) | Real questions + real gold SQL + real schema (fetched from `taoyds/spider`'s GitHub repo) | `False` | Spider's actual per-database SQLite files with real rows are hosted via a Yale Google Drive link (`yale-lily.github.io`), blocked (403) from this environment. Fixtures are schema-only (real tables/columns/FKs, zero rows) — still enough to check SQL validity and whether the generated SQL executes against the real schema, just not enough to grade whether the *answer* is right. |
+| **WikiSQL** | 15 (`WIKISQL-01`..`15`, 14 real Wikipedia tables) | Real questions + real `{sel, agg, conds}` + real row data (fetched from `salesforce/WikiSQL`'s GitHub repo) | `True` | WikiSQL's real dev-split data, including actual rows, is a plain repo file and downloads fine. Fixtures are rebuilt with the **real header names** (`sanitize_identifier()`), not WikiSQL's own official `.db` files, which anonymize every column to `col0..colN`. Two real-data quirks this adapter corrects for — see `wikisql_adapter.py`'s docstring — condition values are sometimes lowercased relative to the real cell text (fixed with `COLLATE NOCASE`, matching WikiSQL's own case-insensitive evaluator) and "real"-typed cells sometimes contain thousands-separated text like `"21,500"` (comma-stripped before insertion so aggregates compute correctly). |
+| **BIRD** | 10 (`BIRD-01`..`10`, synthetic `school_finance_synthetic` db) | **Synthetic, NOT real BIRD data** — BIRD's actual data (33.4GB) is Google-Drive-gated via `bird-bench.github.io`, and every path tried returned 403; only `bird/README.md` is reachable in the `AlibabaResearch/DAMO-ConvAI` repo | `False` | Hand-authored in BIRD's exact documented shape (`db_id`/`question`/`evidence`/`SQL`, including the `evidence` external-knowledge-hint field Spider/WikiSQL don't have), against an invented schema — format-accurate, not a substitute for real BIRD questions. If real BIRD data becomes reachable later, only `bird_adapter.py`'s `load()` needs to change. |
+
+Every entry, real or schema-only, was individually verified to actually
+execute against its own fixture before being committed (`loader.verify_entries()`,
+also exercised by `tests/test_benchmark_loader.py` and
+`tests/test_benchmark_external.py`) — and every WikiSQL entry's answer was
+checked against the real row data, not just "ran without error" (see that
+adapter's real-answer spot-checks in `test_benchmark_external.py`).
+
+### Running a subset
+
+```bash
+python3 -m benchmarks.run_benchmark --source synthetic            # default, unchanged from before
+python3 -m benchmarks.run_benchmark --source public --mock         # spider + bird + wikisql only
+python3 -m benchmarks.run_benchmark --source spider bird wikisql   # same, spelled out
+python3 -m benchmarks.run_benchmark --source all --label combined_2026_07
+```
+
+`report.py` then looks at each result's `source` field and prints whichever
+of **Synthetic / Public / Combined** sections actually apply to that
+results file — a `--source all` run produces all three in one report,
+each with its own Accuracy/SQL Validity/Execution Accuracy/Clarification
+Accuracy/latency/tokens/Failure Categories breakdown (Public also gets a
+by-source sub-breakdown: Spider vs. BIRD vs. WikiSQL).
+
+**Accuracy is computed only over gradable questions.** Spider/BIRD entries
+have `has_execution_data=False` — comparing two queries against an empty
+schema-only fixture would trivially "match" (both return nothing)
+regardless of whether the generated SQL is actually correct, so those
+entries are excluded from the Accuracy denominator entirely rather than
+counted as either a pass or a fail. They still count toward SQL Validity
+and Execution Accuracy, which don't need real rows to be meaningful.
 
 ## Running it
 

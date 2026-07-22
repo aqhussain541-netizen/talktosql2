@@ -1,0 +1,77 @@
+[
+  {
+    "db_id": "concert_singer",
+    "question": "How many singers do we have?",
+    "query": "SELECT count(*) FROM singer"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "What is the average, minimum, and maximum age of all singers from France?",
+    "query": "SELECT avg(age) ,  min(age) ,  max(age) FROM singer WHERE country  =  'France'"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "What are all distinct countries where singers above age 20 are from?",
+    "query": "SELECT DISTINCT country FROM singer WHERE age  >  20"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "How many concerts are there in year 2014 or 2015?",
+    "query": "SELECT count(*) FROM concert WHERE YEAR  =  2014 OR YEAR  =  2015"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "Show the stadium name and the number of concerts in each stadium.",
+    "query": "SELECT T2.name ,  count(*) FROM concert AS T1 JOIN stadium AS T2 ON T1.stadium_id  =  T2.stadium_id GROUP BY T1.stadium_id"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "Which year has most number of concerts?",
+    "query": "SELECT YEAR FROM concert GROUP BY YEAR ORDER BY count(*) DESC LIMIT 1"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "Show the name and theme for all concerts and the number of singers in each concert.",
+    "query": "SELECT T2.concert_name ,  T2.theme ,  count(*) FROM singer_in_concert AS T1 JOIN concert AS T2 ON T1.concert_id  =  T2.concert_id GROUP BY T2.concert_id"
+  },
+  {
+    "db_id": "concert_singer",
+    "question": "what is the name and nation of the singer who have a song having 'Hey' in its name?",
+    "query": "SELECT name ,  country FROM singer WHERE song_name LIKE '%Hey%'"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the number of pets whose weight is heavier than 10.",
+    "query": "SELECT count(*) FROM pets WHERE weight  >  10"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the maximum weight for each type of pet. List the maximum weight and pet type.",
+    "query": "SELECT max(weight) ,  petType FROM pets GROUP BY petType"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the number of dog pets that are raised by female students (with sex F).",
+    "query": "SELECT count(*) FROM student AS T1 JOIN has_pet AS T2 ON T1.stuid  =  T2.stuid JOIN pets AS T3 ON T2.petid  =  T3.petid WHERE T1.sex  =  'F' AND T3.pettype  =  'dog'"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the number of distinct type of pets.",
+    "query": "SELECT count(DISTINCT pettype) FROM pets"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the type and weight of the youngest pet.",
+    "query": "SELECT pettype ,  weight FROM pets ORDER BY pet_age LIMIT 1"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the first name and age of students who have a pet.",
+    "query": "SELECT DISTINCT T1.fname ,  T1.age FROM student AS T1 JOIN has_pet AS T2 ON T1.stuid  =  T2.stuid"
+  },
+  {
+    "db_id": "pets_1",
+    "question": "Find the first name and gender of student who have more than one pet.",
+    "query": "SELECT T1.fname ,  T1.sex FROM student AS T1 JOIN has_pet AS T2 ON T1.stuid  =  T2.stuid GROUP BY T1.stuid HAVING count(*)  >  1"
+  }
+]

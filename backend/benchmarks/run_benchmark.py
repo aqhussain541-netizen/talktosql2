@@ -12,12 +12,29 @@ WHAT THIS DOES NOT DO
 - Does not modify anything under app/. It imports generate_sql,
   validate_select_only, and execute_query from the real application code
   and calls them exactly as chat_query does, but never edits them.
-- Does not touch any customer database. Every question runs against the
-  synthetic fixture database in fixture_schema.py, rebuilt fresh on every
-  invocation.
+- Does not touch any customer database. Every question runs against either
+  the synthetic fixture database in fixture_schema.py (rebuilt fresh every
+  invocation) or, for an external-dataset question (--source spider/bird/
+  wikisql), that question's own fixture built by its adapter under
+  external/_fixture_cache/ -- never a real customer database either way.
 - Does not change any application configuration or behavior as a side
   effect of running -- it is a read-only consumer of the pipeline, the same
   relationship export_query_log.py has to a customer's app_data.db.
+
+EXTERNAL DATASETS (--source)
+-----------------------------
+By default this runs the synthetic dataset only (dataset.py, 211
+questions), exactly as before external-dataset support existed. Pass
+--source to run some mix of the external adapters instead or as well:
+    --source synthetic              (default)
+    --source spider bird wikisql    (only the public datasets)
+    --source public                 (shorthand for spider+bird+wikisql)
+    --source all                    (synthetic + every public dataset)
+See benchmarks/external/*_adapter.py and benchmarks/README.md for what's
+real data vs. a labeled synthetic sample per dataset, and why (Spider/BIRD
+don't have real row data reachable in every environment -- their entries
+run with has_execution_data=False, so result_correctness is left None for
+them rather than comparing two queries against empty tables).
 
 HOW CORRECTNESS IS MEASURED
 ----------------------------
@@ -48,6 +65,13 @@ USAGE
     python3 -m benchmarks.run_benchmark --delay 3              # seconds between LLM
                                                                 # calls, for providers
                                                                 # with a low rate limit
+    python3 -m benchmarks.run_benchmark --source public --mock # spider+bird+wikisql only
+    python3 -m benchmarks.run_benchmark --source all --label combined_2026_07
+                                                                # synthetic + every public
+                                                                # dataset in one run/results
+                                                                # file -- report.py will then
+                                                                # print Synthetic, Public, AND
+                                                                # Combined sections for it
 
 Run from inside backend/ (so the `app` package resolves the same way it
 does for pytest and every other script in this repo).
@@ -68,31 +92,38 @@ from app.sql_validator import validate_select_only, SQLValidationError
 from app.query_executor import execute_query, QueryExecutionError
 
 from benchmarks.fixture_schema import build_fixture, SCHEMA_TEXT
-from benchmarks.dataset import DATASET, verify_dataset
 from benchmarks.comparator import results_match
+from benchmarks.loader import load_entries, verify_entries
 
 RESULTS_DIR = Path(__file__).parent / "results"
 
 
-def _mock_generate_sql(question, schema_text, model=None, provider=None, **kwargs):
-    """--mock mode: no network call at all. Looks up the dataset entry for
-    this exact question and echoes back its own expected_sql (or a
-    clarification response), so the harness's scoring/reporting logic can be
-    verified completely independent of any live provider being reachable."""
-    entry = next((e for e in DATASET if e["question"] == question), None)
-    if entry is None:
-        return {"sql": "", "needs_clarification": True, "clarification_question": "unknown",
-                "input_tokens": 0, "output_tokens": 0, "model": "mock", "provider": "mock"}
-    if entry["expects_clarification"]:
-        return {"sql": "", "needs_clarification": True, "clarification_question": "mock clarification",
-                "input_tokens": 10, "output_tokens": 5, "model": "mock", "provider": "mock"}
-    return {"sql": entry["expected_sql"], "needs_clarification": False, "clarification_question": "",
-            "input_tokens": 50, "output_tokens": 20, "model": "mock", "provider": "mock"}
+def _make_mock_generate_sql(entries):
+    """--mock mode: no network call at all. Looks up the entry for this
+    exact question (across whichever sources this run loaded) and echoes
+    back its own expected_sql (or a clarification response), so the
+    harness's scoring/reporting logic can be verified completely
+    independent of any live provider being reachable."""
+    by_question = {e["question"]: e for e in entries}
+
+    def _mock_generate_sql(question, schema_text, model=None, provider=None, **kwargs):
+        entry = by_question.get(question)
+        if entry is None:
+            return {"sql": "", "needs_clarification": True, "clarification_question": "unknown",
+                    "input_tokens": 0, "output_tokens": 0, "model": "mock", "provider": "mock"}
+        if entry["expects_clarification"]:
+            return {"sql": "", "needs_clarification": True, "clarification_question": "mock clarification",
+                    "input_tokens": 10, "output_tokens": 5, "model": "mock", "provider": "mock"}
+        return {"sql": entry["expected_sql"], "needs_clarification": False, "clarification_question": "",
+                "input_tokens": 50, "output_tokens": 20, "model": "mock", "provider": "mock"}
+
+    return _mock_generate_sql
 
 
-def run_one(entry, engine, generate_fn, provider, model):
+def run_one(entry, engine, schema_text, generate_fn, provider, model):
     result = {
         "id": entry["id"], "category": entry["category"], "question": entry["question"],
+        "source": entry.get("source", "synthetic"), "has_execution_data": entry.get("has_execution_data", True),
         "expected_sql": entry["expected_sql"], "generated_sql": None,
         "sql_validity": None, "execution_success": None, "result_correctness": None,
         "clarification_expected": entry["expects_clarification"], "clarification_actual": None,
@@ -102,7 +133,7 @@ def run_one(entry, engine, generate_fn, provider, model):
 
     start = time.perf_counter()
     try:
-        generation = generate_fn(entry["question"], SCHEMA_TEXT, model=model, provider=provider)
+        generation = generate_fn(entry["question"], schema_text, model=model, provider=provider)
     except LLMGenerationError as e:
         result["error"] = f"LLM call failed: {e}"
         result["latency_ms"] = int((time.perf_counter() - start) * 1000)
@@ -153,9 +184,20 @@ def run_one(entry, engine, generate_fn, provider, model):
     try:
         expected_result = execute_query(engine, entry["expected_sql"])
     except QueryExecutionError as e:
-        # Should never happen -- dataset.verify_dataset() checks this ahead
+        # Should never happen -- loader.verify_entries() checks this ahead
         # of time -- but never let a bad "expected" answer crash the run.
         result["error"] = f"expected_sql itself failed to execute (dataset bug): {e}"
+        return result
+
+    if not entry.get("has_execution_data", True):
+        # Schema-only fixture (Spider/BIRD in this environment -- see
+        # external/*_adapter.py): both queries just ran against empty
+        # tables, so "they returned the same (empty) rows" would be true
+        # for almost ANY syntactically plausible query, not just a correct
+        # one. Deliberately left None rather than reporting a comparison
+        # that isn't actually trustworthy -- execution_success above still
+        # reflects whether the SQL was valid against the real schema.
+        result["result_correctness"] = None
         return result
 
     result["result_correctness"] = results_match(
@@ -164,33 +206,58 @@ def run_one(entry, engine, generate_fn, provider, model):
     return result
 
 
-def run_benchmark(limit=None, category=None, provider=None, model=None, mock=False, delay=0.0):
-    dataset_failures = verify_dataset()
-    if dataset_failures:
-        print("REFUSING TO RUN: the dataset itself has broken expected_sql entries:", file=sys.stderr)
-        for id_, err in dataset_failures:
+def run_benchmark(limit=None, category=None, provider=None, model=None, mock=False, delay=0.0, sources=None):
+    entries, resolved_sources = load_entries(sources)
+
+    failures = verify_entries(entries)
+    if failures:
+        print("REFUSING TO RUN: some entries have broken expected_sql:", file=sys.stderr)
+        for id_, err in failures:
             print(f"  {id_}: {err}", file=sys.stderr)
         sys.exit(1)
 
-    fixture_path = build_fixture()
-    engine = create_engine(f"sqlite:///{fixture_path}")
-
-    entries = DATASET
     if category:
         entries = [e for e in entries if e["category"] == category]
     if limit:
         entries = entries[:limit]
 
-    generate_fn = _mock_generate_sql if mock else generate_sql
+    generate_fn = _make_mock_generate_sql(entries) if mock else generate_sql
+
+    # One shared engine for the synthetic fixture (db_path=None), rebuilt
+    # once for this run; external entries each carry their own db_path
+    # (already-built by their adapter's load()), cached here by path so
+    # entries sharing a database don't rebuild/reopen it per question.
+    synthetic_engine = None
+    engine_cache = {}
+
+    def resolve_engine(entry):
+        nonlocal synthetic_engine
+        db_path = entry.get("db_path")
+        if db_path is None:
+            if synthetic_engine is None:
+                fixture_path = build_fixture()
+                synthetic_engine = create_engine(f"sqlite:///{fixture_path}")
+            return synthetic_engine
+        key = str(db_path)
+        if key not in engine_cache:
+            engine_cache[key] = create_engine(f"sqlite:///{key}")
+        return engine_cache[key]
 
     results = []
     for i, entry in enumerate(entries):
         if i > 0 and delay:
             time.sleep(delay)
-        r = run_one(entry, engine, generate_fn, provider, model)
+        engine = resolve_engine(entry)
+        schema_text = entry.get("schema_text") or SCHEMA_TEXT
+        r = run_one(entry, engine, schema_text, generate_fn, provider, model)
         results.append(r)
-        status = "OK" if (r["result_correctness"] or r["clarification_correct"]) else "MISS"
-        print(f"[{i+1}/{len(entries)}] {entry['id']:<10} {status:<5} {entry['question'][:60]}")
+        if r["clarification_expected"]:
+            status = "OK" if r["clarification_correct"] else "MISS"
+        elif r["result_correctness"] is None:
+            status = "N/A"  # has_execution_data=False -- not gradable, see run_one
+        else:
+            status = "OK" if r["result_correctness"] else "MISS"
+        print(f"[{i+1}/{len(entries)}] {entry['id']:<12} {status:<5} [{entry.get('source','synthetic'):<9}] {entry['question'][:55]}")
 
     return results
 
@@ -217,10 +284,16 @@ def main():
     parser.add_argument("--mock", action="store_true", help="No LLM calls -- verify the harness itself using each question's own expected answer.")
     parser.add_argument("--delay", type=float, default=0.0, help="Seconds to sleep between questions (use for rate-limited providers).")
     parser.add_argument("--label", default=None, help="Label for the results file (default: UTC timestamp).")
+    parser.add_argument("--source", nargs="+", default=None,
+                         choices=["synthetic", "spider", "bird", "wikisql", "public", "all"],
+                         help="Which dataset(s) to run (default: synthetic only, i.e. this suite's "
+                              "original 211-question dataset). 'public' = spider+bird+wikisql. "
+                              "'all' = synthetic+public. Pass multiple names to mix specific ones, "
+                              "e.g. --source synthetic wikisql.")
     args = parser.parse_args()
 
     results = run_benchmark(limit=args.limit, category=args.category, provider=args.provider,
-                            model=args.model, mock=args.mock, delay=args.delay)
+                            model=args.model, mock=args.mock, delay=args.delay, sources=args.source)
     path = save_results(results, label=args.label)
     print(f"\nSaved {len(results)} results to {path}")
     print("Run `python3 -m benchmarks.report <path>` to generate the summary report.")
