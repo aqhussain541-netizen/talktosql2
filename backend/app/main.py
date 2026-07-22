@@ -1115,17 +1115,21 @@ def list_connections(organization_id: int | None = None, current_user: User = De
     connections (org_scoped ignores organization_id for anyone but
     super_admin, same as stamp_organization_id elsewhere).
 
-    For super_admin: with NO organization_id, returns an empty list rather
-    than eagerly loading every connection across every organization on the
-    platform — with many organizations/connections that unconditional
-    cross-org query gets slow and returns an unusably huge list for no
+    For super_admin: with NO organization_id, returns only connections with
+    NO organization (organization_id IS NULL) — the platform owner's own
+    directly-created connections from a simple single-tenant bootstrap that
+    never created a separate Organization (the classic "just signed up and
+    added a connection" flow, still fully supported) — rather than eagerly
+    loading every connection across every REAL CUSTOMER organization on the
+    platform, which gets slow and returns an unusably huge list for no
     benefit. Pass organization_id (an org-switcher UI — see GET
-    /organizations for the picker source) to load just that one
-    organization's connections on demand.
+    /organizations for the picker source) to load one specific
+    organization's connections on demand instead.
     """
     if current_user.role == "super_admin" and organization_id is None:
-        return []
-    conns = org_scoped(db.query(Connection), Connection, current_user, requested_org_id=organization_id).all()
+        conns = db.query(Connection).filter(Connection.organization_id.is_(None)).all()
+    else:
+        conns = org_scoped(db.query(Connection), Connection, current_user, requested_org_id=organization_id).all()
     is_admin = current_user.role in {"org_admin", "super_admin"}
     restricted = _restricted_connection_groups(db)
     out = []
