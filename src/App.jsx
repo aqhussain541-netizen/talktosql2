@@ -462,7 +462,7 @@ function SaveToDashboard({ msg }) {
   const [dashboards, setDashboards] = useState([]);
   const [selectedId, setSelectedId] = useState("");
   const [newName, setNewName] = useState("");
-  const [title, setTitle] = useState((msg.text || "Saved result").slice(0, 120));
+  const [title, setTitle] = useState((msg.question || msg.text || "Saved result").slice(0, 120));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [savedNote, setSavedNote] = useState("");
@@ -4044,6 +4044,7 @@ export default function App() {
       } else {
         setMessages((m) => [...m, {
           role: "assistant",
+          question,
           text: res.summary || summarizeResultClientSide(res.columns, res.rows),
           sql: res.sql,
           columns: res.columns,
