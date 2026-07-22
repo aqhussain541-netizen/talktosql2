@@ -1,3 +1,5 @@
+import json
+
 from app.sql_generator import format_result_for_chat
 
 
@@ -54,3 +56,115 @@ def test_generate_sql_parses_markdown_fenced_gemini_response(monkeypatch):
 
     assert result["needs_clarification"] is False
     assert result["sql"] == "SELECT SUM(amt) AS total_revenue FROM orders WHERE LOWER(Status) = 'shipped'"
+
+
+# --- NULL handling prompt rule ---------------------------------------------
+# Two things are checked per scenario below: (1) DEFAULT_SYSTEM_PROMPT actually
+# contains guidance addressing it (the real content of this change), and (2) a
+# realistic LLM response using that exact construct flows through generate_sql
+# unmangled (the existing markdown-fence test above establishes this same
+# response-parsing pattern). Neither of these proves a given model will always
+# choose the right construct on its own — that can only be verified against a
+# live provider, which is not something a fast, deterministic unit test can
+# assert on. What IS verified here: the instruction is actually in the prompt,
+# and the generation pipeline itself never strips or corrupts IS NULL,
+# IS NOT NULL, COALESCE, COUNT(*)/COUNT(column), or a LEFT JOIN's NULL-bearing
+# columns once the model produces them.
+
+def _fake_response(sql):
+    def fake_generate_completion(**kwargs):
+        content = json.dumps({"sql": sql, "needs_clarification": False, "clarification_question": ""})
+        return {"content": content, "usage": {}, "provider": "gemini", "model": "gemini-flash-latest"}
+    return fake_generate_completion
+
+
+def test_prompt_instructs_is_null_for_missing_values():
+    assert "IS NULL" in sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "column = NULL" in sql_generator_module.DEFAULT_SYSTEM_PROMPT  # the trap it warns against
+
+
+def test_generate_sql_passes_through_is_null_query(monkeypatch):
+    monkeypatch.setattr(
+        sql_generator_module, "generate_completion",
+        _fake_response("SELECT id, name FROM customers WHERE phone IS NULL"),
+    )
+    result = generate_sql("which customers have no phone number", "TABLE customers (id, name, phone)")
+    assert result["sql"] == "SELECT id, name FROM customers WHERE phone IS NULL"
+
+
+def test_prompt_instructs_is_not_null_for_present_values():
+    assert "IS NOT NULL" in sql_generator_module.DEFAULT_SYSTEM_PROMPT
+
+
+def test_generate_sql_passes_through_is_not_null_query(monkeypatch):
+    monkeypatch.setattr(
+        sql_generator_module, "generate_completion",
+        _fake_response("SELECT id, name, phone FROM customers WHERE phone IS NOT NULL"),
+    )
+    result = generate_sql("which customers have a phone number on file", "TABLE customers (id, name, phone)")
+    assert result["sql"] == "SELECT id, name, phone FROM customers WHERE phone IS NOT NULL"
+
+
+def test_prompt_instructs_coalesce_only_when_asked():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "COALESCE" in prompt
+    assert "only when the question explicitly asks" in prompt
+
+
+def test_generate_sql_passes_through_coalesce_query(monkeypatch):
+    monkeypatch.setattr(
+        sql_generator_module, "generate_completion",
+        _fake_response("SELECT name, COALESCE(phone, 'not provided') AS phone FROM customers"),
+    )
+    result = generate_sql(
+        "show each customer's name and phone number, using 'not provided' when missing",
+        "TABLE customers (id, name, phone)",
+    )
+    assert result["sql"] == "SELECT name, COALESCE(phone, 'not provided') AS phone FROM customers"
+
+
+def test_prompt_distinguishes_count_column_from_count_star():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "COUNT(*)" in prompt
+    assert "COUNT(column)" in prompt
+    assert "COUNT(specific_column)" in prompt
+
+
+def test_generate_sql_passes_through_count_column_query(monkeypatch):
+    monkeypatch.setattr(
+        sql_generator_module, "generate_completion",
+        _fake_response("SELECT COUNT(phone) FROM customers"),
+    )
+    result = generate_sql("how many customers have provided a phone number", "TABLE customers (id, name, phone)")
+    assert result["sql"] == "SELECT COUNT(phone) FROM customers"
+
+
+def test_generate_sql_passes_through_count_star_query(monkeypatch):
+    monkeypatch.setattr(
+        sql_generator_module, "generate_completion",
+        _fake_response("SELECT COUNT(*) FROM customers"),
+    )
+    result = generate_sql("how many customers are there in total", "TABLE customers (id, name, phone)")
+    assert result["sql"] == "SELECT COUNT(*) FROM customers"
+
+
+def test_prompt_warns_left_join_filter_turns_it_into_inner_join():
+    prompt = sql_generator_module.DEFAULT_SYSTEM_PROMPT
+    assert "LEFT JOIN" in prompt
+    assert "INNER JOIN" in prompt
+    assert "NOT EXISTS" in prompt
+
+
+def test_generate_sql_passes_through_left_join_is_null_query(monkeypatch):
+    monkeypatch.setattr(
+        sql_generator_module, "generate_completion",
+        _fake_response(
+            "SELECT c.id, c.name FROM customers c LEFT JOIN orders o "
+            "ON o.customer_id = c.id WHERE o.id IS NULL"
+        ),
+    )
+    result = generate_sql("which customers have never placed an order", "TABLE customers (id, name)\nTABLE orders (id, customer_id)")
+    assert result["sql"] == (
+        "SELECT c.id, c.name FROM customers c LEFT JOIN orders o "
+        "ON o.customer_id = c.id WHERE o.id IS NULL"
+    )

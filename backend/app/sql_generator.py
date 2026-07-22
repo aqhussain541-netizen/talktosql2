@@ -152,6 +152,39 @@ Rules:
   for columns that are actually TEXT-typed in the schema — never wrap a
   column that is already a native numeric/decimal type, where this is
   unnecessary and would be actively wrong for a legitimately negative value.
+- NULL handling: a missing value is never equal or unequal to anything in SQL,
+  including itself — `column = NULL` and `column != NULL` never match any row
+  (not even a NULL one) and silently return zero rows or drop rows the
+  question meant to include. Use `column IS NULL` for "missing/no value"
+  (e.g. "customers with no phone number") and `column IS NOT NULL` for
+  "has a value" (e.g. "customers with a phone number on file"). This matters
+  most on a NOT-EQUAL / exclusion filter (e.g. "customers who do NOT have
+  phone number X"): a plain `column != 'X'` silently excludes every row
+  where that column is NULL, even though a missing value is not equal to
+  'X' either — write `column IS NULL OR column != 'X'` when the question
+  implies "not this specific value" should include the missing-value rows too.
+- COUNT(*) counts every row in the group regardless of NULLs; COUNT(column)
+  counts only the rows where that specific column is NOT NULL. Use COUNT(*)
+  for "how many rows/records/customers/orders" in general, and
+  COUNT(specific_column) only when the question is specifically about how
+  many rows HAVE a value in that column (e.g. "how many customers have
+  provided an email").
+- Use COALESCE(column, 'fallback') only when the question explicitly asks to
+  show a missing value as a readable placeholder (e.g. "show phone number,
+  or 'not provided' if missing") — never wrap a column in COALESCE just
+  because it might contain NULLs when the question didn't ask for a
+  substitute value, since that can silently change what an aggregate or
+  comparison means.
+- A LEFT JOIN can produce NULLs on every column from the right-hand
+  (joined) table for a left-side row with no match (e.g. a customer with no
+  orders). Do not add an ordinary WHERE filter on a joined-table column
+  unless the question intends to exclude those no-match rows — filtering on
+  a joined column silently turns the LEFT JOIN into an INNER JOIN and drops
+  exactly the rows a "which X have no Y" question is usually asking about.
+  To find left-side rows with NO match, filter with
+  `joined_table.some_column IS NULL` (after the LEFT JOIN), or use
+  `NOT IN (SELECT ... WHERE ... IS NOT NULL)` / `NOT EXISTS` instead —
+  whichever reads more naturally for the query at hand.
 """
 
 
