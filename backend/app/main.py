@@ -55,7 +55,7 @@ from app.access_rules import (
 from app.sql_validator import (
     validate_select_only, enforce_row_limit, check_no_blocked_tables,
     contains_aggregate, has_where_clause, find_unknown_tables, _enforce_blocked_columns,
-    SQLValidationError
+    enforce_null_safe_ranking, SQLValidationError
 )
 from app.capabilities import get_capability, get_all_capabilities_for_group, get_effective_capabilities
 from app.sql_generator import generate_sql, LLMGenerationError, DEFAULT_SYSTEM_PROMPT
@@ -3079,6 +3079,28 @@ def _validate_and_authorize(sql_to_check: str, ctx: _AccessContext, db: Session,
                 )
         if cap.get("max_rows") is not None:
             effective_max_rows = min(effective_max_rows, cap["max_rows"])
+
+    # NULL-safe ranking (Layer 2 of a defense-in-depth fix — Layer 1 is the
+    # prompt rule in app/sql_generator.py). Runs BEFORE enforce_row_limit
+    # deliberately: enforce_row_limit's job is capping an otherwise-unbounded
+    # result set (it adds a generic LIMIT even where the LLM wrote none) —
+    # that's a different concern from "isolate the single extreme row",
+    # which only applies when the LLM's own SQL already asked for one.
+    # Running this first means enforce_row_limit's safety cap is never
+    # mistaken for a ranking query's row cap.
+    try:
+        checked_sql = enforce_null_safe_ranking(checked_sql, ctx.full_schema)
+    except SQLValidationError as e:
+        # Unlike every OTHER SQLValidationError raised in this function, this
+        # one is not a security block — it's "this ranking shape is too
+        # structurally complex to safely auto-correct" (see
+        # enforce_null_safe_ranking's docstring). Re-raised as
+        # QueryExecutionError, the same "treat this as a retryable mistake"
+        # convention find_unknown_tables already uses above for a
+        # hallucinated table, so it reaches SQL Repair (chat_query's
+        # `except QueryExecutionError` branch) instead of being surfaced as
+        # an unretryable 400 the way a blocked keyword/table/column is.
+        raise QueryExecutionError(str(e))
 
     return enforce_row_limit(checked_sql, effective_max_rows)
 

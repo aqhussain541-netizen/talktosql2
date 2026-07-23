@@ -26,7 +26,7 @@ def test_expand_sources_passthrough_for_plain_names():
 def test_load_entries_defaults_to_synthetic_only():
     entries, resolved = load_entries()
     assert resolved == ["synthetic"]
-    assert len(entries) == 211
+    assert len(entries) == 213
     assert all(e["source"] == "synthetic" for e in entries)
 
 
@@ -35,7 +35,7 @@ def test_load_entries_combines_requested_sources():
     assert resolved == ["synthetic", "wikisql"]
     sources_seen = {e["source"] for e in entries}
     assert sources_seen == {"synthetic", "wikisql"}
-    assert len(entries) == 211 + 15
+    assert len(entries) == 213 + 15
 
 
 def test_load_entries_public_loads_all_three_external_adapters():

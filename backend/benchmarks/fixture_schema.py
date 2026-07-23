@@ -126,6 +126,7 @@ NOTES:
 - order_items.unit_price is the price AT THE TIME of the order (may differ from products.price today).
 - orders.status is one of: 'completed', 'pending', 'cancelled'.
 - employees.manager_id is NULL for the one employee with no manager (the top of the org).
+- employees.salary is NULL for one employee (a new hire whose pay isn't finalized yet).
 - customers.phone is NULL for customers who signed up without providing one.
 - products.description is NULL for a few products that have never been described.
 - All dates are stored as 'YYYY-MM-DD' text.
@@ -150,6 +151,12 @@ def build_fixture(path: Path = FIXTURE_PATH) -> Path:
     conn.executemany("INSERT INTO departments VALUES (?,?,?)", departments)
 
     # employees.manager_id: id 1 (Aisha) has NO manager (NULL) -- the top exec.
+    # employees.salary: id 11 (Zoya) has NO recorded salary (NULL) -- a new
+    # Marketing hire whose pay hasn't been finalized yet. This is the exact
+    # real-world shape of the reported production bug ("Who has the highest
+    # salary?" returning a NULL-salary row) -- see RANK-06/RANK-16/RANK-17/
+    # WIN-03 in dataset.py, which specifically exercise ranking questions
+    # over this column now that it can genuinely be NULL.
     employees = [
         (1, "Aisha Khan", 2, None, 220000.0, "2015-01-10", "aisha@company.com"),
         (2, "Ravi Mehta", 1, 1, 95000.0, "2018-03-15", "ravi@company.com"),
@@ -161,6 +168,7 @@ def build_fixture(path: Path = FIXTURE_PATH) -> Path:
         (8, "Yusuf Khan", 4, 1, 62000.0, "2022-01-15", "yusuf@company.com"),
         (9, "Zara Sheikh", 4, 8, 58000.0, "2022-05-20", "zara@company.com"),
         (10, "Imran Qureshi", 1, 1, 99000.0, "2016-08-08", "imran@company.com"),
+        (11, "Zoya Malik", 3, 7, None, "2024-04-01", "zoya@company.com"),
     ]
     conn.executemany("INSERT INTO employees VALUES (?,?,?,?,?,?,?)", employees)
 
